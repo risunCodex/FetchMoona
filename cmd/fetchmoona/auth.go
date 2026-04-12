@@ -77,12 +77,13 @@ func setupAuthRoutes(cfg config.Config, baseHandler http.Handler) (http.Handler,
 
 	root := http.NewServeMux()
 	root.Handle("/", baseHandler)
+	webSessionLimiter := newFixedWindowLimiter(cfg.Auth.WebSessionRateLimit, cfg.Auth.WebSessionRateWindow)
 
 	if mode.EnableAPIKey {
 		root.Handle("/api/v1/", auth.APIKeyMiddleware(keyStore)(withRoutePrefix(baseHandler, "/api/v1", "/api/v1")))
 	}
 	if mode.EnableJWT {
-		root.HandleFunc("POST /api/web/session", handleSessionBootstrap(jwtAuth, cfg.Auth.WebBootstrapSecret))
+		root.HandleFunc("POST /api/web/session", handleSessionBootstrap(jwtAuth, cfg.Auth.WebBootstrapSecret, webSessionLimiter))
 		root.Handle("/api/web/", auth.JWTMiddleware(jwtAuth)(withRoutePrefix(baseHandler, "/api/web", "/api/v1")))
 	}
 
@@ -119,7 +120,7 @@ func normalizePrefix(prefix string) string {
 	return prefix
 }
 
-func handleSessionBootstrap(jwtAuth *auth.JWTAuthenticator, bootstrapSecret string) http.HandlerFunc {
+func handleSessionBootstrap(jwtAuth *auth.JWTAuthenticator, bootstrapSecret string, limiter *fixedWindowLimiter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeSessionError(w, r, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
@@ -127,6 +128,10 @@ func handleSessionBootstrap(jwtAuth *auth.JWTAuthenticator, bootstrapSecret stri
 		}
 		if strings.TrimSpace(r.Header.Get(webBootstrapHeader)) != strings.TrimSpace(bootstrapSecret) {
 			writeSessionError(w, r, http.StatusUnauthorized, "invalid_web_key", "invalid web bootstrap key")
+			return
+		}
+		if !limiter.Allow(clientIPFromRequest(r), time.Now()) {
+			writeSessionError(w, r, http.StatusTooManyRequests, "web_session_rate_limited", "too many session bootstrap requests")
 			return
 		}
 

@@ -78,7 +78,7 @@ Key fields:
 - `dependencies.yt_dlp`
 - `dependencies.ffmpeg`
 - `dependencies.ffprobe`
-- `dependencies.aria2c`
+- `dependencies.grab`
 
 Example:
 
@@ -88,7 +88,7 @@ curl http://localhost:8080/health
 
 ### `POST /api/web/session`
 
-Creates a JWT session token for web API access. No authentication required.
+Creates a JWT session token for web API access. Requires the shared web bootstrap key.
 
 Request:
 
@@ -218,7 +218,7 @@ Request:
 
 Behavior:
 
-- for direct media URLs, prefers `aria2c` when available and falls back to pooled direct HTTP
+- for direct media URLs, prefers native pooled Go downloading via `grab`
 - for source page URLs, automatically extracts candidates and escalates to merge when separate audio/video is required
 - for audio-only or conversion requests, automatically uses the convert pipeline
 - can automatically escalate to async job mode and return `202 Accepted` when requested with `async: true`, `Prefer: respond-async`, or when the request is likely long-running
@@ -226,7 +226,7 @@ Behavior:
 - enforces URL and size policy
 - returns attachment stream synchronously
 - sets `X-Fetchmoona-Mode` to the resolved execution path such as `direct`, `progressive`, `separate`, `fallback`, `convert`, `audio_direct`, `audio_convert`, or `explicit_pair`
-- sets `X-Fetchmoona-Downloader` to the backend downloader path when known, such as `aria2`, `direct`, `ytdlp`, `ffmpeg`, or a combined pair like `aria2+direct`
+- sets `X-Fetchmoona-Downloader` to the backend downloader path when known, such as `grab`, `ytdlp`, `ffmpeg`, or a combined pair like `grab+ytdlp`
 
 Example:
 

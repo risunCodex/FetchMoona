@@ -142,10 +142,10 @@ func newServer(cfg config.Config) (*http.Server, *slog.Logger, error) {
 		"yt_dlp":  dependencyStatus(cfg.YTDLP.BinaryPath, "yt-dlp", "yt-dlp.exe"),
 		"ffmpeg":  dependencyStatus("ffmpeg", "ffmpeg.exe"),
 		"ffprobe": dependencyStatus("ffprobe", "ffprobe.exe"),
-		"aria2c":  dependencyStatus("aria2c", "aria2c.exe"),
+		"grab":    "native",
 	}
 	logging.PrintStartupBanner(os.Stdout, cfg.HTTP.Addr, dependencies, cfg.Logging.Format)
-	logger.Info("dependency_readiness", "yt_dlp", dependencies["yt_dlp"], "ffmpeg", dependencies["ffmpeg"], "ffprobe", dependencies["ffprobe"], "aria2c", dependencies["aria2c"])
+	logger.Info("dependency_readiness", "yt_dlp", dependencies["yt_dlp"], "ffmpeg", dependencies["ffmpeg"], "ffprobe", dependencies["ffprobe"], "grab", dependencies["grab"])
 
 	baseHandler := api.NewMux(logger, service, downloadSvc, convertSvc, mergeSvc, api.RouterOptions{Health: api.HealthOptions{Dependencies: dependencies, Cache: cache, TempDir: runtimepaths.Root(), ActiveJobs: jobManager.ActiveCount}, Security: api.SecurityOptions{Guard: guard, MaxOutputBytes: cfg.Security.MaxOutputBytes}, Jobs: jobManager, ArtifactStore: artifactStore})
 

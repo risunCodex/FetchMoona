@@ -53,7 +53,7 @@ go run ./cmd/fetchmoona
 - `yt-dlp` does not override native extractor ownership
 - primary client flow is `extract -> download`; `/download` automatically escalates to merge, convert, or async job mode when needed
 - when `/download` returns `202 Accepted`, clients should poll the returned job URLs instead of creating jobs manually first
-- `aria2c` is used when available and falls back to direct HTTP
+- native media downloads use pooled Go HTTP via `grab`
 - direct hot-link sources can carry `Referer`/`Origin`, are preflighted before full download, and may fall back to `yt-dlp` when stale
 - request cookies are validated against real request hosts and never forwarded across host boundaries
 - outbound protection is based on blocked/private network rejection plus redirect revalidation, not per-platform allowlists

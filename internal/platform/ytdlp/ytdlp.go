@@ -313,11 +313,18 @@ func normalizeDirectProgressiveVideos(media []extract.MediaItem) []extract.Media
 			source.HasVideo = true
 			if codec := strings.TrimSpace(source.AudioCodec); codec != "" && !strings.EqualFold(codec, "none") {
 				source.HasAudio = true
+			} else if shouldAssumeDirectProgressiveAudio(*source) {
+				source.HasAudio = true
 			}
 			source.IsProgressive = source.HasVideo && source.HasAudio
 		}
 	}
 	return media
+}
+
+func shouldAssumeDirectProgressiveAudio(source extract.MediaSource) bool {
+	value := strings.ToLower(strings.TrimSpace(firstNonEmpty(source.URL, source.Referer, source.Origin)))
+	return !strings.Contains(value, "googlevideo.com") && !strings.Contains(value, "youtube.com") && !strings.Contains(value, "youtu.be")
 }
 
 func isLikelyDirectProgressiveVideo(source extract.MediaSource, mediaType string) bool {

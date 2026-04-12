@@ -370,28 +370,26 @@ func (p *prettyPrinter) httpLine(fields map[string]string) string {
 
 func (p *prettyPrinter) downloadLine(fields map[string]string) string {
 	stage := strings.TrimSpace(fields["stage"])
-	event := humanizeStageEvent(stage, map[string]string{"aria2_attempt": "Download Start", "aria2_failed": "Download Fallback", "direct_attempt": "Download Start", "direct_upstream_status": "Download Failed", "direct_failed": "Download Failed", "completed": "Download Complete", "ytdlp_format_download": "Download Start", "direct_preflight_failed_fallback": "Download Fallback", "ytdlp_direct_attempt": "Download Start", "ytdlp_direct_failed": "Download Failed", "ytdlp_direct_completed": "Download Complete"})
+	event := humanizeStageEvent(stage, map[string]string{"grab_attempt": "Download Start", "grab_failed": "Download Failed", "grab_upstream_status": "Download Failed", "completed": "Download Complete", "ytdlp_format_download": "Download Start", "direct_preflight_failed_fallback": "Download Fallback", "ytdlp_direct_attempt": "Download Start", "ytdlp_direct_failed": "Download Failed", "ytdlp_direct_completed": "Download Complete"})
 	parts := []string{p.message(event)}
 	if id := shortRequestID(fields["request_id"]); id != "" {
 		parts = append(parts, p.dim("id="+id))
 	}
 	switch stage {
-	case "aria2_failed":
-		parts = append(parts, p.plain("method=aria2 -> direct"))
 	case "direct_preflight_failed_fallback":
 		parts = append(parts, p.plain("method=direct -> ytdlp"))
 	case "ytdlp_direct_attempt":
-		parts = append(parts, p.plain("method=direct -> ytdlp"))
-	case "direct_upstream_status":
+		parts = append(parts, p.plain("method=ytdlp"))
+	case "grab_upstream_status":
 		if status := strings.TrimSpace(fields["status"]); status != "" {
-			parts = append(parts, p.httpStatus(status), p.plain("source=direct"))
+			parts = append(parts, p.httpStatus(status), p.plain("source=grab"))
 		}
-	case "completed", "aria2_completed", "ytdlp_direct_completed":
+	case "completed", "ytdlp_direct_completed":
 		if bytes := strings.TrimSpace(fields["bytes"]); bytes != "" {
 			parts = append(parts, p.color("34", bytes+" B"))
 		}
 	}
-	if stage != "aria2_failed" && stage != "direct_preflight_failed_fallback" && stage != "direct_upstream_status" && stage != "ytdlp_direct_attempt" {
+	if stage != "direct_preflight_failed_fallback" && stage != "grab_upstream_status" && stage != "ytdlp_direct_attempt" {
 		if rawURL := strings.TrimSpace(firstNonEmpty(fields["source_url"], fields["url"])); rawURL != "" {
 			parts = append(parts, p.plain(compactURL(rawURL)))
 		}

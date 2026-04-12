@@ -49,12 +49,12 @@ func TestPrettyLoggerHumanizesHTTPRequest(t *testing.T) {
 
 func TestPrintStartupBannerPrettyWritesBanner(t *testing.T) {
 	buf := new(bytes.Buffer)
-	PrintStartupBanner(buf, ":8090", map[string]string{"aria2c": "ok"}, "pretty")
+	PrintStartupBanner(buf, ":8090", map[string]string{"grab": "native"}, "pretty")
 	out := buf.String()
 	if !strings.Contains(out, "FetchMoona") && !strings.Contains(out, "API") {
 		t.Fatalf("banner output = %q", out)
 	}
-	if !strings.Contains(out, "aria2c=ok") {
+	if !strings.Contains(out, "grab=native") {
 		t.Fatalf("banner output = %q", out)
 	}
 }

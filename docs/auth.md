@@ -71,6 +71,7 @@ curl -b "session=<token>" \
 
 - **HS256 signing**: Symmetric key signature
 - **Bootstrap secret**: Only DownAria server can mint web JWT sessions
+- **Bootstrap throttling**: Session minting is rate limited per client IP
 - **Audience validation**: Whitelist-based client ID check
 - **Issuer validation**: Prevents token reuse from other systems
 - **Subject validation**: `/api/web/*` tokens must be `sub=web-session`
@@ -83,6 +84,8 @@ curl -b "session=<token>" \
 # .env
 JWT_SECRET=your-secret-key-min-32-chars
 WEB_BOOTSTRAP_SECRET=shared-secret-between-downaria-and-fetchmoona
+WEB_SESSION_RATE_LIMIT=20
+WEB_SESSION_RATE_WINDOW=1m
 JWT_ISSUER=fetchmoona
 JWT_EXPIRY=1h
 WEB_CLIENT_IDS=downaria-web

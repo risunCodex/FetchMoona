@@ -44,6 +44,13 @@ type Client struct {
 	guard      *Guard
 }
 
+func (c *Client) HTTPClient() *http.Client {
+	if c == nil || c.httpClient == nil {
+		return http.DefaultClient
+	}
+	return c.httpClient
+}
+
 func NewGuard(resolver Resolver, opts Options) (*Guard, error) {
 	if resolver == nil {
 		resolver = net.DefaultResolver

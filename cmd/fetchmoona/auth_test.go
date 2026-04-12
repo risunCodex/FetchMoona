@@ -116,14 +116,16 @@ func TestResolveAuthMode(t *testing.T) {
 func TestAuthFlowEndToEnd(t *testing.T) {
 	baseHandler := api.NewMux(slog.New(slog.NewTextHandler(bytes.NewBuffer(nil), nil)), &mockExtractService{}, &mockDownloadService{}, nil, &mockMergeService{}, api.RouterOptions{})
 	handler, mode, err := setupAuthRoutes(config.Config{Auth: config.AuthConfig{
-		APIKeysJSON:        `[{"key":"test-key","secret":"test-secret","name":"Test"}]`,
-		JWTSecret:          "test-secret-key-256-bits-long-enough",
-		WebBootstrapSecret: "web-bootstrap-secret",
-		JWTIssuer:          "fetchmoona",
-		JWTExpiry:          time.Hour,
-		WebClientIDs:       []string{"downaria-web"},
-		NonceTTL:           5 * time.Minute,
-		TimestampMaxAge:    5 * time.Minute,
+		APIKeysJSON:          `[{"key":"test-key","secret":"test-secret","name":"Test"}]`,
+		JWTSecret:            "test-secret-key-256-bits-long-enough",
+		WebBootstrapSecret:   "web-bootstrap-secret",
+		WebSessionRateLimit:  2,
+		WebSessionRateWindow: time.Minute,
+		JWTIssuer:            "fetchmoona",
+		JWTExpiry:            time.Hour,
+		WebClientIDs:         []string{"downaria-web"},
+		NonceTTL:             5 * time.Minute,
+		TimestampMaxAge:      5 * time.Minute,
 	}}, baseHandler)
 	if err != nil {
 		t.Fatalf("setupAuthRoutes() error = %v", err)
@@ -244,6 +246,32 @@ func TestAuthFlowEndToEnd(t *testing.T) {
 
 		if sessionResp.StatusCode != http.StatusUnauthorized {
 			t.Errorf("expected status 401, got %d", sessionResp.StatusCode)
+		}
+	})
+
+	t.Run("JWT bootstrap rate limited", func(t *testing.T) {
+		for i := 0; i < 2; i++ {
+			req, _ := http.NewRequest("POST", server.URL+"/api/web/session", bytes.NewReader([]byte(`{"client_id":"downaria-web"}`)))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set(webBootstrapHeader, "web-bootstrap-secret")
+			req.Header.Set("X-Forwarded-For", "198.51.100.10")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("session request failed: %v", err)
+			}
+			resp.Body.Close()
+		}
+		req, _ := http.NewRequest("POST", server.URL+"/api/web/session", bytes.NewReader([]byte(`{"client_id":"downaria-web"}`)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(webBootstrapHeader, "web-bootstrap-secret")
+		req.Header.Set("X-Forwarded-For", "198.51.100.10")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("session request failed: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusTooManyRequests {
+			t.Errorf("expected status 429, got %d", resp.StatusCode)
 		}
 	})
 }

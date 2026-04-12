@@ -3,7 +3,6 @@ package media
 import (
 	"context"
 	"fmt"
-	"io"
 	"log/slog"
 	"mime"
 	"net/http"
@@ -12,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/cavaliergopher/grab/v3"
 
 	"fetchmoona/internal/api/middleware"
 	"fetchmoona/internal/extract"
@@ -45,21 +46,19 @@ type PreflightResult struct {
 
 type Downloader struct {
 	client    *outbound.Client
-	aria2Path string
 	ytdlpPath string
 	logger    *slog.Logger
 	maxBytes  int64
 }
 
 func NewDownloader(client *outbound.Client, maxBytes int64, ytdlpBinary string, loggers ...*slog.Logger) *Downloader {
-	aria2Path, _ := exec.LookPath("aria2c")
 	ytdlpPath := strings.TrimSpace(ytdlpBinary)
 	if ytdlpPath == "" {
 		ytdlpPath = resolveBinary("yt-dlp", "yt-dlp.exe")
 	} else if resolved, _ := exec.LookPath(ytdlpPath); resolved != "" {
 		ytdlpPath = resolved
 	}
-	return &Downloader{client: client, aria2Path: aria2Path, ytdlpPath: ytdlpPath, logger: newDownloadLogger(loggers...), maxBytes: maxBytes}
+	return &Downloader{client: client, ytdlpPath: ytdlpPath, logger: newDownloadLogger(loggers...), maxBytes: maxBytes}
 }
 
 func (s *Downloader) Download(ctx context.Context, req DownloadRequest) (*DownloadResult, error) {
@@ -82,17 +81,8 @@ func (s *Downloader) Download(ctx context.Context, req DownloadRequest) (*Downlo
 		s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "ytdlp_direct_failed"), slog.String("url", targetURL), slog.String("error", err.Error()))
 		return nil, err
 	}
-	if s.aria2Path != "" {
-		s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "aria2_attempt"), slog.String("url", targetURL))
-		result, err := s.downloadWithAria2(ctx, req, filename)
-		if err == nil {
-			s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "aria2_completed"), slog.String("url", targetURL), slog.Int64("bytes", result.ContentBytes))
-			return result, nil
-		}
-		s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "aria2_failed"), slog.String("url", targetURL), slog.String("error", err.Error()))
-	}
-	s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "direct_attempt"), slog.String("url", targetURL))
-	result, err := s.downloadDirect(ctx, req, filename)
+	s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "grab_attempt"), slog.String("url", targetURL))
+	result, err := s.downloadWithGrab(ctx, req, filename)
 	if err == nil {
 		return result, nil
 	}
@@ -105,6 +95,7 @@ func (s *Downloader) Download(ctx context.Context, req DownloadRequest) (*Downlo
 		}
 		s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "ytdlp_direct_failed"), slog.String("url", targetURL), slog.String("error", fallbackErr.Error()))
 	}
+	s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "grab_failed"), slog.String("url", targetURL), slog.String("error", err.Error()))
 	return nil, err
 }
 
@@ -203,94 +194,68 @@ func (s *Downloader) DownloadPair(ctx context.Context, videoReq DownloadRequest,
 	return videoResult, audioResult, nil
 }
 
-func (s *Downloader) downloadDirect(ctx context.Context, req DownloadRequest, filename string) (*DownloadResult, error) {
-	headers := buildHeaders(req)
-	resp, err := s.client.Get(ctx, req.URL, headers)
-	if err != nil {
-		s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "direct_failed"), slog.String("url", req.URL), slog.String("error", err.Error()))
-		return nil, extract.WrapCode(extract.KindUpstreamFailure, "download_request_failed", "download request failed", true, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= http.StatusBadRequest {
-		s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "direct_upstream_status"), slog.String("url", req.URL), slog.Int("status", resp.StatusCode))
-		return nil, extract.WrapCode(extract.KindUpstreamFailure, "download_upstream_status", fmt.Sprintf("upstream returned status %d", resp.StatusCode), resp.StatusCode >= http.StatusInternalServerError, nil)
+func (s *Downloader) downloadWithGrab(ctx context.Context, req DownloadRequest, filename string) (*DownloadResult, error) {
+	if err := s.client.ValidateURL(ctx, req.URL); err != nil {
+		return nil, extract.WrapCode(extract.KindUpstreamFailure, "download_request_failed", "download request failed", false, err)
 	}
 	downloadRoot, err := ensureDownloadRoot(req.TempRoot)
 	if err != nil {
 		return nil, extract.WrapCode(extract.KindInternal, "download_temp_create_failed", "failed to create temp file", false, err)
 	}
-	tmpDir, err := os.MkdirTemp(downloadRoot, "download-*")
+	tmpDir, err := os.MkdirTemp(downloadRoot, "grab-*")
 	if err != nil {
 		return nil, extract.WrapCode(extract.KindInternal, "download_temp_create_failed", "failed to create temp file", false, err)
 	}
-	file, err := os.Create(filepath.Join(tmpDir, filepath.Base(filename)))
+	targetPath := filepath.Join(tmpDir, filepath.Base(filename))
+	grabClient := grab.NewClient()
+	grabClient.HTTPClient = s.client.HTTPClient()
+	grabReq, err := grab.NewRequest(targetPath, req.URL)
 	if err != nil {
 		_ = os.RemoveAll(tmpDir)
-		return nil, extract.WrapCode(extract.KindInternal, "download_temp_create_failed", "failed to create temp file", false, err)
+		return nil, extract.WrapCode(extract.KindInvalidInput, "download_url_required", "url is required", false, err)
 	}
-	if length := resp.ContentLength; s.maxBytes > 0 && length > s.maxBytes {
-		_ = file.Close()
+	if grabReq.HTTPRequest != nil {
+		grabReq.HTTPRequest = grabReq.HTTPRequest.WithContext(ctx)
+		for key, value := range buildHeaders(req) {
+			if strings.TrimSpace(key) != "" && strings.TrimSpace(value) != "" {
+				grabReq.HTTPRequest.Header.Set(key, value)
+			}
+		}
+	}
+	resp := grabClient.Do(grabReq)
+	select {
+	case <-ctx.Done():
 		_ = os.RemoveAll(tmpDir)
-		return nil, extract.WrapCode(extract.KindDownloadFailed, "download_too_large", "download exceeds configured size limit", false, nil)
+		return nil, extract.WrapCode(extract.KindDownloadFailed, "download_request_failed", "download request failed", true, ctx.Err())
+	case <-resp.Done:
 	}
-	defer file.Close()
-	reader := io.Reader(resp.Body)
-	if s.maxBytes > 0 {
-		reader = &io.LimitedReader{R: resp.Body, N: s.maxBytes + 1}
-	}
-	written, err := io.Copy(file, reader)
-	if err != nil {
+	if err := resp.Err(); err != nil {
 		_ = os.RemoveAll(tmpDir)
-		s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "save_failed"), slog.String("url", req.URL), slog.String("error", err.Error()))
+		if resp.HTTPResponse != nil && resp.HTTPResponse.StatusCode >= http.StatusBadRequest {
+			s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "grab_upstream_status"), slog.String("url", req.URL), slog.Int("status", resp.HTTPResponse.StatusCode))
+			return nil, extract.WrapCode(extract.KindUpstreamFailure, "download_upstream_status", fmt.Sprintf("upstream returned status %d", resp.HTTPResponse.StatusCode), resp.HTTPResponse.StatusCode >= http.StatusInternalServerError, err)
+		}
+		s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "grab_failed"), slog.String("url", req.URL), slog.String("error", err.Error()))
 		return nil, extract.WrapCode(extract.KindDownloadFailed, "download_save_failed", "failed to save download", true, err)
 	}
-	if s.maxBytes > 0 && written > s.maxBytes {
-		_ = os.RemoveAll(tmpDir)
-		return nil, extract.WrapCode(extract.KindDownloadFailed, "download_too_large", "download exceeds configured size limit", false, nil)
-	}
-	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
-	if contentType == "" || contentType == "application/octet-stream" {
-		contentType = detectContentType(file.Name(), filename)
-	}
-	s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "completed"), slog.String("url", req.URL), slog.Int64("bytes", written), slog.String("content_type", contentType))
-	return &DownloadResult{FilePath: file.Name(), Filename: filename, ContentType: contentType, ContentBytes: written, Method: "direct"}, nil
-}
-
-func (s *Downloader) downloadWithAria2(ctx context.Context, req DownloadRequest, filename string) (*DownloadResult, error) {
-	ariaRoot, err := ensureDownloadRoot(req.TempRoot)
-	if err != nil {
-		return nil, err
-	}
-	tmpDir, err := os.MkdirTemp(ariaRoot, "aria2-*")
-	if err != nil {
-		return nil, err
-	}
-	outName := filepath.Base(filename)
-	args := []string{"--check-certificate=true", "--allow-overwrite=true", "--auto-file-renaming=false", "--summary-interval=0", "--console-log-level=warn", "--max-tries=4", "--retry-wait=2", "--timeout=30", "--connect-timeout=10", "--split=16", "--max-connection-per-server=16", "--min-split-size=1M", "--file-allocation=none", "--dir", tmpDir, "--out", outName}
-	for key, value := range buildHeaders(req) {
-		if strings.TrimSpace(key) == "" || strings.TrimSpace(value) == "" {
-			continue
-		}
-		args = append(args, "--header", key+": "+value)
-	}
-	args = append(args, "--", req.URL)
-	cmd := exec.CommandContext(ctx, s.aria2Path, args...)
-	cmd.Env = downloadMinimalEnv()
-	if output, err := cmd.CombinedOutput(); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return nil, fmt.Errorf("aria2c failed: %s", strings.TrimSpace(string(output)))
-	}
-	path := filepath.Join(tmpDir, outName)
-	info, err := os.Stat(path)
+	info, err := os.Stat(resp.Filename)
 	if err != nil {
 		_ = os.RemoveAll(tmpDir)
-		return nil, err
+		return nil, extract.WrapCode(extract.KindInternal, "download_temp_create_failed", "failed to stat download file", false, err)
 	}
 	if s.maxBytes > 0 && info.Size() > s.maxBytes {
 		_ = os.RemoveAll(tmpDir)
 		return nil, extract.WrapCode(extract.KindDownloadFailed, "download_too_large", "download exceeds configured size limit", false, nil)
 	}
-	return &DownloadResult{FilePath: path, Filename: filename, ContentType: detectContentType(path, filename), ContentBytes: info.Size(), Method: "aria2"}, nil
+	contentType := ""
+	if resp.HTTPResponse != nil {
+		contentType = strings.TrimSpace(resp.HTTPResponse.Header.Get("Content-Type"))
+	}
+	if contentType == "" || contentType == "application/octet-stream" {
+		contentType = detectContentType(resp.Filename, filename)
+	}
+	s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "completed"), slog.String("url", req.URL), slog.Int64("bytes", info.Size()), slog.String("content_type", contentType))
+	return &DownloadResult{FilePath: resp.Filename, Filename: filename, ContentType: contentType, ContentBytes: info.Size(), Method: "grab"}, nil
 }
 
 func (s *Downloader) downloadWithYTDLP(ctx context.Context, req DownloadRequest, filename string) (*DownloadResult, error) {

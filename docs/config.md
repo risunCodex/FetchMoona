@@ -24,6 +24,8 @@
 | `OUTBOUND_BLOCKED_CIDRS` | built-in list | extra blocked ranges for outbound security |
 | `JWT_SECRET` | _(empty)_ | JWT signing secret for web API authentication (optional) |
 | `WEB_BOOTSTRAP_SECRET` | _(empty)_ | Shared secret required to mint `/api/web/session` tokens |
+| `WEB_SESSION_RATE_LIMIT` | `20` | max `/api/web/session` requests per IP within the configured window |
+| `WEB_SESSION_RATE_WINDOW` | `1m` | rate limit window for `/api/web/session` |
 | `JWT_ISSUER` | `fetchmoona` | JWT issuer claim |
 | `JWT_EXPIRY` | `1h` | JWT token expiration duration |
 | `WEB_CLIENT_IDS` | _(empty)_ | Comma-separated list of allowed JWT client IDs |
@@ -46,7 +48,7 @@
 | `yt-dlp` | universal extraction and source-page download/selection | source-page merge/extraction unavailable without it |
 | `ffmpeg` | convert and merge pipeline | convert/merge endpoints fail if missing |
 | `ffprobe` | merged artifact verification | merge validation reduced if missing |
-| `aria2c` | segmented accelerated download | downloader falls back to pooled direct HTTP |
+| `grab` | native pooled HTTP downloader for direct media | YouTube-like or source-page flows still prefer `yt-dlp` when needed |
 
 ## Health Endpoint
 
