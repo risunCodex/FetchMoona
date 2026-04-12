@@ -46,13 +46,20 @@ type PreflightResult struct {
 type Downloader struct {
 	client    *outbound.Client
 	aria2Path string
+	ytdlpPath string
 	logger    *slog.Logger
 	maxBytes  int64
 }
 
-func NewDownloader(client *outbound.Client, maxBytes int64, loggers ...*slog.Logger) *Downloader {
-	path, _ := exec.LookPath("aria2c")
-	return &Downloader{client: client, aria2Path: path, logger: newDownloadLogger(loggers...), maxBytes: maxBytes}
+func NewDownloader(client *outbound.Client, maxBytes int64, ytdlpBinary string, loggers ...*slog.Logger) *Downloader {
+	aria2Path, _ := exec.LookPath("aria2c")
+	ytdlpPath := strings.TrimSpace(ytdlpBinary)
+	if ytdlpPath == "" {
+		ytdlpPath = resolveBinary("yt-dlp", "yt-dlp.exe")
+	} else if resolved, _ := exec.LookPath(ytdlpPath); resolved != "" {
+		ytdlpPath = resolved
+	}
+	return &Downloader{client: client, aria2Path: aria2Path, ytdlpPath: ytdlpPath, logger: newDownloadLogger(loggers...), maxBytes: maxBytes}
 }
 
 func (s *Downloader) Download(ctx context.Context, req DownloadRequest) (*DownloadResult, error) {
@@ -75,7 +82,20 @@ func (s *Downloader) Download(ctx context.Context, req DownloadRequest) (*Downlo
 		s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "aria2_failed"), slog.String("url", targetURL), slog.String("error", err.Error()))
 	}
 	s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "direct_attempt"), slog.String("url", targetURL))
-	return s.downloadDirect(ctx, req, filename)
+	result, err := s.downloadDirect(ctx, req, filename)
+	if err == nil {
+		return result, nil
+	}
+	if s.shouldFallbackToYTDLP(targetURL, err) {
+		s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "ytdlp_direct_attempt"), slog.String("url", targetURL))
+		fallback, fallbackErr := s.downloadWithYTDLP(ctx, req, filename)
+		if fallbackErr == nil {
+			s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "ytdlp_direct_completed"), slog.String("url", targetURL), slog.Int64("bytes", fallback.ContentBytes))
+			return fallback, nil
+		}
+		s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "ytdlp_direct_failed"), slog.String("url", targetURL), slog.String("error", fallbackErr.Error()))
+	}
+	return nil, err
 }
 
 func (s *Downloader) Preflight(ctx context.Context, req DownloadRequest) (*PreflightResult, error) {
@@ -263,6 +283,46 @@ func (s *Downloader) downloadWithAria2(ctx context.Context, req DownloadRequest,
 	return &DownloadResult{FilePath: path, Filename: filename, ContentType: detectContentType(path, filename), ContentBytes: info.Size(), Method: "aria2"}, nil
 }
 
+func (s *Downloader) downloadWithYTDLP(ctx context.Context, req DownloadRequest, filename string) (*DownloadResult, error) {
+	if s.ytdlpPath == "" {
+		return nil, extract.WrapCode(extract.KindInternal, "ytdlp_unavailable", "yt-dlp is unavailable", false, nil)
+	}
+	root, err := ensureDownloadRoot(req.TempRoot)
+	if err != nil {
+		return nil, err
+	}
+	tmpDir, err := os.MkdirTemp(root, "ytdlp-*")
+	if err != nil {
+		return nil, err
+	}
+	outName := filepath.Base(filename)
+	outPath := filepath.Join(tmpDir, outName)
+	args := []string{"--no-playlist", "--no-warnings", "--no-mtime", "--no-cache-dir", "--no-part", "--force-overwrites", "-o", outPath}
+	for key, value := range buildHeaders(req) {
+		if strings.TrimSpace(key) == "" || strings.TrimSpace(value) == "" {
+			continue
+		}
+		args = append(args, "--add-header", key+": "+value)
+	}
+	args = append(args, "--", req.URL)
+	cmd := exec.CommandContext(ctx, s.ytdlpPath, args...)
+	cmd.Env = downloadMinimalEnv()
+	if output, err := cmd.CombinedOutput(); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return nil, fmt.Errorf("yt-dlp failed: %s", strings.TrimSpace(string(output)))
+	}
+	path, info, err := resolveDownloadedFile(tmpDir, outPath)
+	if err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return nil, err
+	}
+	if s.maxBytes > 0 && info.Size() > s.maxBytes {
+		_ = os.RemoveAll(tmpDir)
+		return nil, extract.WrapCode(extract.KindDownloadFailed, "download_too_large", "download exceeds configured size limit", false, nil)
+	}
+	return &DownloadResult{FilePath: path, Filename: filename, ContentType: detectContentType(path, filename), ContentBytes: info.Size(), Method: "ytdlp"}, nil
+}
+
 func buildHeaders(req DownloadRequest) map[string]string {
 	headers := map[string]string{}
 	if ua := strings.TrimSpace(req.UserAgent); ua != "" {
@@ -307,6 +367,43 @@ func cleanupResult(result *DownloadResult) error {
 		return nil
 	}
 	return os.RemoveAll(filepath.Dir(result.FilePath))
+}
+
+func (s *Downloader) shouldFallbackToYTDLP(targetURL string, err error) bool {
+	if s == nil || s.ytdlpPath == "" {
+		return false
+	}
+	appErr := extract.AsAppError(err)
+	if appErr == nil {
+		return false
+	}
+	if appErr.Code != "download_save_failed" && appErr.Code != "download_request_failed" {
+		return false
+	}
+	urlLower := strings.ToLower(strings.TrimSpace(targetURL))
+	return strings.Contains(urlLower, "googlevideo.com") || strings.Contains(urlLower, "youtube.com") || strings.Contains(urlLower, "youtu.be")
+}
+
+func resolveDownloadedFile(dir string, expected string) (string, os.FileInfo, error) {
+	if info, err := os.Stat(expected); err == nil {
+		return expected, info, nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", nil, err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		return path, info, nil
+	}
+	return "", nil, fmt.Errorf("yt-dlp output missing")
 }
 
 func detectContentType(path string, fallbackName string) string {

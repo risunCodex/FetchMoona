@@ -105,7 +105,7 @@ func newServer(cfg config.Config) (*http.Server, *slog.Logger, error) {
 	}
 
 	httpClient := outbound.NewHTTPClient(guard, outbound.HTTPClientOptions{Timeout: cfg.Extraction.Timeout})
-	downloadSvc := media.NewDownloader(httpClient, cfg.Security.MaxDownloadBytes, logger)
+	downloadSvc := media.NewDownloader(httpClient, cfg.Security.MaxDownloadBytes, cfg.YTDLP.BinaryPath, logger)
 	convertSvc := media.NewConverter(logger)
 	twitterClient := twitterplatform.NewClient(httpClient, "")
 	twitterExtractor := twitterplatform.NewExtractor(twitterClient)

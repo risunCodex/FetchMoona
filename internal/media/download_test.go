@@ -31,7 +31,7 @@ func TestPreflightReturnsFinalURL(t *testing.T) {
 	}))
 	defer redirect.Close()
 	client := outbound.NewHTTPClient(nil, outbound.HTTPClientOptions{Client: redirect.Client()})
-	dl := NewDownloader(client, 0)
+	dl := NewDownloader(client, 0, "")
 	result, err := dl.Preflight(context.Background(), DownloadRequest{URL: redirect.URL})
 	if err != nil {
 		t.Fatalf("Preflight() error = %v", err)
