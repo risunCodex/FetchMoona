@@ -89,7 +89,16 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, extract.Wrap(extract.KindUpstreamFailure, fmt.Sprintf("unexpected instagram status: %d", resp.StatusCode), nil)
+		switch resp.StatusCode {
+		case http.StatusUnauthorized, http.StatusForbidden:
+			return nil, extract.WrapCode(extract.KindAuthRequired, "instagram_auth_required", "instagram requires authentication for this content", false, nil)
+		case http.StatusNotFound:
+			return nil, extract.WrapCode(extract.KindExtractionFailed, "instagram_media_not_found", "instagram media is unavailable or no longer exists", false, nil)
+		case http.StatusTooManyRequests:
+			return nil, extract.WrapCode(extract.KindUpstreamFailure, "instagram_rate_limited", "instagram temporarily rate limited the request", true, nil)
+		default:
+			return nil, extract.WrapCode(extract.KindUpstreamFailure, "instagram_upstream_status", fmt.Sprintf("instagram upstream returned status %d", resp.StatusCode), resp.StatusCode >= http.StatusInternalServerError, nil)
+		}
 	}
 	var payload struct {
 		Data struct {

@@ -10,6 +10,9 @@ func Root() string {
 	if value := strings.TrimSpace(os.Getenv("FETCHMOONA_RUNTIME_DIR")); value != "" {
 		return value
 	}
+	if cwd, err := os.Getwd(); err == nil && strings.TrimSpace(cwd) != "" {
+		return filepath.Join(cwd, ".fetchmoona-runtime")
+	}
 	return filepath.Join(os.TempDir(), "fetchmoona")
 }
 
