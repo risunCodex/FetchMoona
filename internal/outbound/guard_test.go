@@ -1,0 +1,60 @@
+package outbound
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"net/url"
+	"testing"
+)
+
+type resolverStub struct {
+	results []net.IPAddr
+	err     error
+}
+
+func (r resolverStub) LookupIPAddr(context.Context, string) ([]net.IPAddr, error) {
+	return r.results, r.err
+}
+
+func TestGuardBlocksPrivateIP(t *testing.T) {
+	guard, err := NewGuard(resolverStub{results: []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}}, Options{})
+	if err != nil {
+		t.Fatalf("NewGuard() error = %v", err)
+	}
+	if _, err := guard.Validate(context.Background(), "https://example.com"); err == nil {
+		t.Fatal("expected validation error for blocked ip")
+	}
+}
+
+func TestGuardAllowsPublicIP(t *testing.T) {
+	guard, err := NewGuard(resolverStub{results: []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}}, Options{})
+	if err != nil {
+		t.Fatalf("NewGuard() error = %v", err)
+	}
+	if _, err := guard.Validate(context.Background(), "https://example.com"); err != nil {
+		t.Fatalf("Validate() error = %v", err)
+	}
+}
+
+func TestGuardValidateForPlatformUsesCoreValidation(t *testing.T) {
+	guard, err := NewGuard(resolverStub{results: []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}}, Options{})
+	if err != nil {
+		t.Fatalf("NewGuard() error = %v", err)
+	}
+	if _, err := guard.ValidateForPlatform(context.Background(), "https://example.com", "twitter"); err != nil {
+		t.Fatalf("ValidateForPlatform() error = %v", err)
+	}
+}
+
+func TestHTTPClientCheckRedirectValidatesTarget(t *testing.T) {
+	guard, err := NewGuard(resolverStub{results: []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}}, Options{})
+	if err != nil {
+		t.Fatalf("NewGuard() error = %v", err)
+	}
+	client := NewHTTPClient(guard, HTTPClientOptions{Client: &http.Client{}})
+	req := &http.Request{URL: &url.URL{Scheme: "http", Host: "127.0.0.1:8080"}}
+	if err := client.httpClient.CheckRedirect(req, nil); err == nil {
+		t.Fatal("expected redirect validation error")
+	}
+}

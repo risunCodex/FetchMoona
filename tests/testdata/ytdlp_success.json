@@ -1,0 +1,39 @@
+{
+  "id": "demo123",
+  "extractor": "Youtube",
+  "extractor_key": "Youtube",
+  "webpage_url": "https://www.youtube.com/watch?v=demo123",
+  "webpage_url_domain": "www.youtube.com",
+  "title": "Demo Video",
+  "uploader": "Fetchmoona",
+  "uploader_id": "fetchmoona",
+  "thumbnail": "https://i.ytimg.com/vi/demo123/maxresdefault.jpg",
+  "formats": [
+    {
+      "format_id": "18",
+      "url": "https://video.example.com/360.mp4",
+      "ext": "mp4",
+      "height": 360,
+      "vcodec": "avc1",
+      "acodec": "mp4a",
+      "mime_type": "video/mp4"
+    },
+    {
+      "format_id": "22",
+      "url": "https://video.example.com/720.mp4",
+      "ext": "mp4",
+      "height": 720,
+      "vcodec": "avc1",
+      "acodec": "mp4a",
+      "mime_type": "video/mp4"
+    },
+    {
+      "format_id": "140",
+      "url": "https://video.example.com/audio.m4a",
+      "ext": "m4a",
+      "vcodec": "none",
+      "acodec": "mp4a",
+      "mime_type": "audio/mp4"
+    }
+  ]
+}

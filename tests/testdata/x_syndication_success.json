@@ -1,0 +1,30 @@
+{
+  "text": "demo tweet",
+  "full_text": "demo tweet full text",
+  "user": {
+    "name": "Fetchmoona",
+    "screen_name": "fetchmoona"
+  },
+  "media_details": [
+    {
+      "type": "photo",
+      "media_url_https": "https://pbs.twimg.com/media/demo.jpg"
+    },
+    {
+      "type": "video",
+      "media_url_https": "https://pbs.twimg.com/media/demo-thumb.jpg",
+      "video_info": {
+        "variants": [
+          {
+            "bitrate": 832000,
+            "url": "https://video.twimg.com/ext/demo/vid/640x360/demo.mp4"
+          },
+          {
+            "bitrate": 2176000,
+            "url": "https://video.twimg.com/ext/demo/vid/1280x720/demo.mp4"
+          }
+        ]
+      }
+    }
+  ]
+}
