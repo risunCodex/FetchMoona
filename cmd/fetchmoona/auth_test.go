@@ -72,7 +72,7 @@ func TestResolveAuthMode(t *testing.T) {
 	})
 
 	t.Run("jwt only", func(t *testing.T) {
-		mode, err := resolveAuthMode(config.AuthConfig{JWTSecret: "secret", WebClientIDs: []string{"downaria-web"}, JWTExpiry: time.Hour})
+		mode, err := resolveAuthMode(config.AuthConfig{JWTSecret: "secret", WebBootstrapSecret: "web-secret", WebClientIDs: []string{"downaria-web"}, JWTExpiry: time.Hour})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -92,7 +92,14 @@ func TestResolveAuthMode(t *testing.T) {
 	})
 
 	t.Run("jwt without clients", func(t *testing.T) {
-		_, err := resolveAuthMode(config.AuthConfig{JWTSecret: "secret", JWTExpiry: time.Hour})
+		_, err := resolveAuthMode(config.AuthConfig{JWTSecret: "secret", WebBootstrapSecret: "web-secret", JWTExpiry: time.Hour})
+		if err == nil {
+			t.Fatal("expected error")
+		}
+	})
+
+	t.Run("jwt without bootstrap secret", func(t *testing.T) {
+		_, err := resolveAuthMode(config.AuthConfig{JWTSecret: "secret", WebClientIDs: []string{"downaria-web"}, JWTExpiry: time.Hour})
 		if err == nil {
 			t.Fatal("expected error")
 		}
@@ -109,13 +116,14 @@ func TestResolveAuthMode(t *testing.T) {
 func TestAuthFlowEndToEnd(t *testing.T) {
 	baseHandler := api.NewMux(slog.New(slog.NewTextHandler(bytes.NewBuffer(nil), nil)), &mockExtractService{}, &mockDownloadService{}, nil, &mockMergeService{}, api.RouterOptions{})
 	handler, mode, err := setupAuthRoutes(config.Config{Auth: config.AuthConfig{
-		APIKeysJSON:     `[{"key":"test-key","secret":"test-secret","name":"Test"}]`,
-		JWTSecret:       "test-secret-key-256-bits-long-enough",
-		JWTIssuer:       "fetchmoona",
-		JWTExpiry:       time.Hour,
-		WebClientIDs:    []string{"downaria-web"},
-		NonceTTL:        5 * time.Minute,
-		TimestampMaxAge: 5 * time.Minute,
+		APIKeysJSON:        `[{"key":"test-key","secret":"test-secret","name":"Test"}]`,
+		JWTSecret:          "test-secret-key-256-bits-long-enough",
+		WebBootstrapSecret: "web-bootstrap-secret",
+		JWTIssuer:          "fetchmoona",
+		JWTExpiry:          time.Hour,
+		WebClientIDs:       []string{"downaria-web"},
+		NonceTTL:           5 * time.Minute,
+		TimestampMaxAge:    5 * time.Minute,
 	}}, baseHandler)
 	if err != nil {
 		t.Fatalf("setupAuthRoutes() error = %v", err)
@@ -176,6 +184,7 @@ func TestAuthFlowEndToEnd(t *testing.T) {
 		sessionReq, _ := http.NewRequest("POST", server.URL+"/api/web/session",
 			bytes.NewReader([]byte(`{"client_id":"downaria-web"}`)))
 		sessionReq.Header.Set("Content-Type", "application/json")
+		sessionReq.Header.Set(webBootstrapHeader, "web-bootstrap-secret")
 
 		sessionResp, err := http.DefaultClient.Do(sessionReq)
 		if err != nil {
@@ -219,6 +228,22 @@ func TestAuthFlowEndToEnd(t *testing.T) {
 
 		if extractResp.StatusCode != http.StatusOK {
 			t.Errorf("expected status 200, got %d", extractResp.StatusCode)
+		}
+	})
+
+	t.Run("JWT bootstrap key required", func(t *testing.T) {
+		sessionReq, _ := http.NewRequest("POST", server.URL+"/api/web/session",
+			bytes.NewReader([]byte(`{"client_id":"downaria-web"}`)))
+		sessionReq.Header.Set("Content-Type", "application/json")
+
+		sessionResp, err := http.DefaultClient.Do(sessionReq)
+		if err != nil {
+			t.Fatalf("session request failed: %v", err)
+		}
+		defer sessionResp.Body.Close()
+
+		if sessionResp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("expected status 401, got %d", sessionResp.StatusCode)
 		}
 	})
 }

@@ -13,6 +13,8 @@ import (
 	"fetchmoona/internal/config"
 )
 
+const webBootstrapHeader = "X-Web-Key"
+
 type authMode struct {
 	EnableJWT    bool
 	EnableAPIKey bool
@@ -32,6 +34,9 @@ func resolveAuthMode(cfg config.AuthConfig) (authMode, error) {
 	}
 	if mode.EnableJWT && len(cfg.WebClientIDs) == 0 {
 		return mode, fmt.Errorf("JWT_SECRET requires WEB_CLIENT_IDS")
+	}
+	if mode.EnableJWT && strings.TrimSpace(cfg.WebBootstrapSecret) == "" {
+		return mode, fmt.Errorf("JWT_SECRET requires WEB_BOOTSTRAP_SECRET")
 	}
 	if mode.EnableJWT && cfg.JWTExpiry <= 0 {
 		return mode, fmt.Errorf("JWT_EXPIRY must be positive when JWT auth is enabled")
@@ -77,7 +82,7 @@ func setupAuthRoutes(cfg config.Config, baseHandler http.Handler) (http.Handler,
 		root.Handle("/api/v1/", auth.APIKeyMiddleware(keyStore)(withRoutePrefix(baseHandler, "/api/v1", "/api/v1")))
 	}
 	if mode.EnableJWT {
-		root.HandleFunc("POST /api/web/session", handleSessionBootstrap(jwtAuth))
+		root.HandleFunc("POST /api/web/session", handleSessionBootstrap(jwtAuth, cfg.Auth.WebBootstrapSecret))
 		root.Handle("/api/web/", auth.JWTMiddleware(jwtAuth)(withRoutePrefix(baseHandler, "/api/web", "/api/v1")))
 	}
 
@@ -114,10 +119,14 @@ func normalizePrefix(prefix string) string {
 	return prefix
 }
 
-func handleSessionBootstrap(jwtAuth *auth.JWTAuthenticator) http.HandlerFunc {
+func handleSessionBootstrap(jwtAuth *auth.JWTAuthenticator, bootstrapSecret string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeSessionError(w, r, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+			return
+		}
+		if strings.TrimSpace(r.Header.Get(webBootstrapHeader)) != strings.TrimSpace(bootstrapSecret) {
+			writeSessionError(w, r, http.StatusUnauthorized, "invalid_web_key", "invalid web bootstrap key")
 			return
 		}
 

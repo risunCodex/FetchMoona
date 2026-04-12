@@ -30,6 +30,7 @@ var (
 	ErrInvalidToken       = errors.New("invalid token")
 	ErrInvalidIssuer      = errors.New("invalid issuer")
 	ErrInvalidAudience    = errors.New("invalid audience")
+	ErrInvalidSubject     = errors.New("invalid subject")
 	ErrInvalidClientID    = errors.New("invalid client ID")
 )
 
@@ -265,6 +266,9 @@ func (a *JWTAuthenticator) Verify(tokenString string) (*jwt.RegisteredClaims, er
 
 	if len(claims.Audience) == 0 || !a.allowedAuds[claims.Audience[0]] {
 		return nil, ErrInvalidAudience
+	}
+	if claims.Subject != "web-session" {
+		return nil, ErrInvalidSubject
 	}
 
 	return claims, nil

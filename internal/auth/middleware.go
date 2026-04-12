@@ -114,6 +114,8 @@ func authErrorCode(err error) string {
 		return "invalid_issuer"
 	case ErrInvalidAudience:
 		return "invalid_audience"
+	case ErrInvalidSubject:
+		return "invalid_subject"
 	default:
 		return "unauthorized"
 	}

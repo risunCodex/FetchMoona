@@ -23,6 +23,7 @@
 | `LOG_FORMAT` | `json` | `json` or `text` |
 | `OUTBOUND_BLOCKED_CIDRS` | built-in list | extra blocked ranges for outbound security |
 | `JWT_SECRET` | _(empty)_ | JWT signing secret for web API authentication (optional) |
+| `WEB_BOOTSTRAP_SECRET` | _(empty)_ | Shared secret required to mint `/api/web/session` tokens |
 | `JWT_ISSUER` | `fetchmoona` | JWT issuer claim |
 | `JWT_EXPIRY` | `1h` | JWT token expiration duration |
 | `WEB_CLIENT_IDS` | _(empty)_ | Comma-separated list of allowed JWT client IDs |
@@ -33,7 +34,7 @@
 ## Authentication Modes
 
 - no auth config: `/api/v1/*` stays public and `/api/web/*` is unavailable
-- `JWT_SECRET` + `WEB_CLIENT_IDS`: `/api/web/session` is public bootstrap and the rest of `/api/web/*` is JWT-protected
+- `JWT_SECRET` + `WEB_CLIENT_IDS` + `WEB_BOOTSTRAP_SECRET`: `/api/web/session` requires `X-Web-Key` and the rest of `/api/web/*` is JWT-protected
 - `API_KEYS_JSON`: `/api/v1/*` is API-key protected (`X-API-Key`)
 - both JWT and API key config: both protected surfaces are enabled at the same time
 - partial invalid auth config fails startup instead of silently changing router behavior

@@ -7,7 +7,7 @@ Fetchmoona supports JWT authentication for DownAria web integration and optional
 | Endpoint | Auth Required | Use Case |
 |----------|---------------|----------|
 | `/api/v1/*` | No by default, API key when configured | Public API and optional protected API mode |
-| `/api/web/session` | No | JWT bootstrap for DownAria |
+| `/api/web/session` | Yes (`X-Web-Key`) | JWT bootstrap for DownAria server |
 | `/api/web/*` | Yes (JWT) | DownAria frontend integration |
 | `/health` | No | Service health check |
 
@@ -19,6 +19,7 @@ Fetchmoona supports JWT authentication for DownAria web integration and optional
 ```bash
 POST /api/web/session
 Content-Type: application/json
+X-Web-Key: <shared-web-secret>
 
 {
   "client_id": "downaria-web"
@@ -69,8 +70,10 @@ curl -b "session=<token>" \
 ### Security Features
 
 - **HS256 signing**: Symmetric key signature
+- **Bootstrap secret**: Only DownAria server can mint web JWT sessions
 - **Audience validation**: Whitelist-based client ID check
 - **Issuer validation**: Prevents token reuse from other systems
+- **Subject validation**: `/api/web/*` tokens must be `sub=web-session`
 - **Expiry validation**: 1-hour default lifetime
 - **HttpOnly cookie support**: XSS protection
 
@@ -79,6 +82,7 @@ curl -b "session=<token>" \
 ```bash
 # .env
 JWT_SECRET=your-secret-key-min-32-chars
+WEB_BOOTSTRAP_SECRET=shared-secret-between-downaria-and-fetchmoona
 JWT_ISSUER=fetchmoona
 JWT_EXPIRY=1h
 WEB_CLIENT_IDS=downaria-web

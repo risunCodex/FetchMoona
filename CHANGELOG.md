@@ -40,24 +40,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Configuration**
   - Added JWT configuration variables (JWT_SECRET, JWT_ISSUER, JWT_EXPIRY, WEB_CLIENT_IDS)
   - Auth configuration is optional for backward compatibility
+- **Authentication Model**
+  - `/api/v1/*` now uses API key-only protection when `API_KEYS_JSON` is configured
+  - `/api/web/session` now requires a shared `WEB_BOOTSTRAP_SECRET` header before minting JWT web sessions
+  - JWT web tokens are now additionally scoped by `sub=web-session`
 - **Documentation**
   - Added comprehensive authentication guide (`docs/auth.md`)
   - Updated API reference with JWT session endpoint
   - Updated configuration reference with auth variables
   - Updated AGENTS.md with auth implementation details
 
+### Improved
+- Added smarter YouTube download behavior by preferring `yt-dlp` for YouTube/Googlevideo paths instead of wasting time on fragile direct saves first.
+- Added fallback from direct media save failures into `yt-dlp` for unstable YouTube-like sources.
+- Improved Instagram error taxonomy with stable platform-specific codes such as `instagram_auth_required`, `instagram_media_not_found`, and `instagram_rate_limited`.
+- Changed runtime stats persistence to a local project runtime directory instead of temp storage so counters do not reset as easily on restarts.
+
 ### Fixed
 - Windows build compatibility with proper syscall isolation
 - Removed unused imports and duplicate code
+- Fixed downloader failures where direct Googlevideo saves could stall or fail before a better downloader path was tried.
+- Fixed spoofable web bootstrap flow by requiring a shared server-side bootstrap secret instead of trusting `client_id` alone.
 
 ### Security
 - JWT HS256 signing with configurable secret
 - Audience validation against client ID whitelist
 - Issuer validation to prevent token reuse
+- Subject validation for web-session JWT scope
 - Token expiry validation (default 1 hour)
 - HttpOnly cookie support for XSS protection
-- Replay attack prevention via nonce store (HMAC, not exposed)
-- Timestamp validation for request freshness (HMAC, not exposed)
+- Shared bootstrap secret required for `/api/web/session`
 
 ### Technical Details
 - **Test Coverage**: 13 tests (11 auth unit tests + 2 integration tests)
@@ -66,10 +78,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Dependencies**: Added `github.com/golang-jwt/jwt/v5`
 
 ### Notes
-- HMAC authentication code exists but is not exposed in configuration
 - Standalone mode available when JWT config is not provided
-- `/api/v1/*` endpoints remain unauthenticated for backward compatibility
+- `/api/v1/*` endpoints remain public unless `API_KEYS_JSON` is configured
 - `/api/web/*` endpoints require JWT when auth is configured
+- `/api/web/session` is now intended only for the DownAria server bridge and must present `X-Web-Key`
 
 ---
 

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"os"
+	"strings"
 	"time"
 
 	"fetchmoona/internal/api"
@@ -92,6 +94,12 @@ type mergeRequest struct {
 
 func (r *Router) handleSession(w http.ResponseWriter, req *http.Request) {
 	start := time.Now()
+	if expected := strings.TrimSpace(os.Getenv("WEB_BOOTSTRAP_SECRET")); expected != "" {
+		if strings.TrimSpace(req.Header.Get("X-Web-Key")) != expected {
+			api.WriteError(w, http.StatusUnauthorized, "invalid web bootstrap key", start)
+			return
+		}
+	}
 
 	var body sessionRequest
 	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
