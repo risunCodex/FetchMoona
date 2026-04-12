@@ -72,6 +72,16 @@ func (s *Downloader) Download(ctx context.Context, req DownloadRequest) (*Downlo
 	}
 	s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "start"), slog.String("url", targetURL), slog.String("platform", strings.TrimSpace(req.Platform)))
 	filename := sanitizeFilename(req.Filename, targetURL)
+	if s.shouldPreferYTDLP(targetURL) {
+		s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "ytdlp_direct_attempt"), slog.String("url", targetURL))
+		result, err := s.downloadWithYTDLP(ctx, req, filename)
+		if err == nil {
+			s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "ytdlp_direct_completed"), slog.String("url", targetURL), slog.Int64("bytes", result.ContentBytes))
+			return result, nil
+		}
+		s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "ytdlp_direct_failed"), slog.String("url", targetURL), slog.String("error", err.Error()))
+		return nil, err
+	}
 	if s.aria2Path != "" {
 		s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "aria2_attempt"), slog.String("url", targetURL))
 		result, err := s.downloadWithAria2(ctx, req, filename)
@@ -378,6 +388,14 @@ func (s *Downloader) shouldFallbackToYTDLP(targetURL string, err error) bool {
 		return false
 	}
 	if appErr.Code != "download_save_failed" && appErr.Code != "download_request_failed" {
+		return false
+	}
+	urlLower := strings.ToLower(strings.TrimSpace(targetURL))
+	return strings.Contains(urlLower, "googlevideo.com") || strings.Contains(urlLower, "youtube.com") || strings.Contains(urlLower, "youtu.be")
+}
+
+func (s *Downloader) shouldPreferYTDLP(targetURL string) bool {
+	if s == nil || s.ytdlpPath == "" {
 		return false
 	}
 	urlLower := strings.ToLower(strings.TrimSpace(targetURL))

@@ -501,8 +501,16 @@ func (s *Merger) shouldUseDirectCandidate(candidate *Candidate) bool {
 	if candidate == nil || strings.TrimSpace(candidate.URL) == "" {
 		return false
 	}
+	if strings.TrimSpace(candidate.FormatID) != "" && prefersYTDLPCandidateURL(candidate.URL) {
+		return false
+	}
 	protocol := strings.ToLower(strings.TrimSpace(candidate.Protocol))
 	return protocol == "" || protocol == "https" || protocol == "http"
+}
+
+func prefersYTDLPCandidateURL(rawURL string) bool {
+	value := strings.ToLower(strings.TrimSpace(rawURL))
+	return strings.Contains(value, "googlevideo.com") || strings.Contains(value, "youtube.com") || strings.Contains(value, "youtu.be")
 }
 
 func cleanupDownloadedPath(path string) {

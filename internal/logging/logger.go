@@ -370,7 +370,7 @@ func (p *prettyPrinter) httpLine(fields map[string]string) string {
 
 func (p *prettyPrinter) downloadLine(fields map[string]string) string {
 	stage := strings.TrimSpace(fields["stage"])
-	event := humanizeStageEvent(stage, map[string]string{"aria2_attempt": "Download Start", "aria2_failed": "Download Fallback", "direct_attempt": "Download Start", "direct_upstream_status": "Download Failed", "direct_failed": "Download Failed", "completed": "Download Complete", "ytdlp_format_download": "Download Start", "direct_preflight_failed_fallback": "Download Fallback", "ytdlp_direct_attempt": "Download Fallback", "ytdlp_direct_failed": "Download Failed", "ytdlp_direct_completed": "Download Complete"})
+	event := humanizeStageEvent(stage, map[string]string{"aria2_attempt": "Download Start", "aria2_failed": "Download Fallback", "direct_attempt": "Download Start", "direct_upstream_status": "Download Failed", "direct_failed": "Download Failed", "completed": "Download Complete", "ytdlp_format_download": "Download Start", "direct_preflight_failed_fallback": "Download Fallback", "ytdlp_direct_attempt": "Download Start", "ytdlp_direct_failed": "Download Failed", "ytdlp_direct_completed": "Download Complete"})
 	parts := []string{p.message(event)}
 	if id := shortRequestID(fields["request_id"]); id != "" {
 		parts = append(parts, p.dim("id="+id))
