@@ -159,6 +159,12 @@ func collectMediaItems(dump *Dump) []extract.MediaItem {
 		}
 		hasVideo := hasVideo(format)
 		hasAudio := hasAudio(format)
+		// YouTube muxed format heuristic (format 18, 22, etc)
+		isYoutubeMuxed := platform == "youtube" && (format.FormatID == "18" || format.FormatID == "22")
+		if isYoutubeMuxed {
+			hasVideo = true
+			hasAudio = true
+		}
 		source := extract.MediaSource{FormatID: strings.TrimSpace(format.FormatID), Quality: variantLabel(format), URL: variantURL, Referer: sourceReferer(dump), Origin: extract.SourceOrigin(sourceReferer(dump)), MIMEType: variantMIMEType(format), Protocol: strings.TrimSpace(format.Protocol), Container: strings.ToLower(strings.TrimSpace(format.Ext)), VideoCodec: strings.TrimSpace(format.VCodec), AudioCodec: strings.TrimSpace(format.ACodec), Width: inferredWidth(format), Height: inferredHeight(format), DurationSeconds: formatDuration(dump, format), FileSizeBytes: formatSize(format), HasAudio: hasAudio, HasVideo: hasVideo, IsProgressive: hasVideo && hasAudio}
 		if strings.HasPrefix(source.MIMEType, "image/") {
 			imageSources = append(imageSources, source)

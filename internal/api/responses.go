@@ -61,6 +61,8 @@ type sourceResp struct {
 	MIMEType      string                `json:"mime_type,omitempty"`
 	FileSizeBytes int64                 `json:"file_size_bytes,omitempty"`
 	StreamProfile extract.StreamProfile `json:"stream_profile,omitempty"`
+	IsProgressive bool                  `json:"is_progressive"`
+	NeedsMerge    bool                  `json:"needs_merge"`
 }
 
 type jobResponseData struct {
@@ -167,6 +169,8 @@ func filterAndMapMedia(items []extract.MediaItem) []mediaItemResp {
 				MIMEType:      source.MIMEType,
 				FileSizeBytes: source.FileSizeBytes,
 				StreamProfile: source.StreamProfile,
+				IsProgressive: source.IsProgressive,
+				NeedsMerge:    source.NeedsProxy || (source.HasVideo && !source.HasAudio), // Simplified needsMerge logic for response
 			})
 			itemTotal += source.FileSizeBytes
 		}
