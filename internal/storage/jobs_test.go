@@ -17,7 +17,7 @@ func TestManagerCompletesJobAndPersistsArtifact(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	job, err := manager.Create("download", func(context.Context, func(string)) (*Artifact, JobMetadata, *JobError) {
+	job, err := manager.Create("download", func(context.Context, func(JobUpdate)) (*Artifact, JobMetadata, *JobError) {
 		path := filepath.Join(t.TempDir(), "result.bin")
 		if err := os.WriteFile(path, []byte("demo"), 0o644); err != nil {
 			t.Fatal(err)
@@ -62,7 +62,7 @@ func TestManagerTracksActiveJobs(t *testing.T) {
 	}
 	started := make(chan struct{})
 	finish := make(chan struct{})
-	_, err = manager.Create("merge", func(context.Context, func(string)) (*Artifact, JobMetadata, *JobError) {
+	_, err = manager.Create("merge", func(context.Context, func(JobUpdate)) (*Artifact, JobMetadata, *JobError) {
 		close(started)
 		<-finish
 		return nil, JobMetadata{}, &JobError{Code: "failed", Message: "failed"}
@@ -90,7 +90,7 @@ func TestManagerMarksPanicAsFailed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	job, err := manager.Create("merge", func(context.Context, func(string)) (*Artifact, JobMetadata, *JobError) {
+	job, err := manager.Create("merge", func(context.Context, func(JobUpdate)) (*Artifact, JobMetadata, *JobError) {
 		panic("boom")
 	})
 	if err != nil {

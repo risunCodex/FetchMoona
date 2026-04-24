@@ -79,7 +79,6 @@ type Merger struct {
 	ffprobePath    string
 	downloader     *Downloader
 	ytdlpPath      string
-	aria2Path      string
 	metadata       extract.UniversalExtractor
 	extractor      SourceExtractor
 	logger         *slog.Logger
@@ -311,8 +310,7 @@ func NewMerger(dl *Downloader, ytdlpBinary string, sourceExtractor SourceExtract
 	}
 	workspaceRoot := runtimepaths.Subdir("workspaces")
 	_ = os.MkdirAll(workspaceRoot, 0o755)
-	aria2Path := resolveBinary("aria2c", "aria2c.exe")
-	return &Merger{ffmpegPath: ffmpegPath, ffprobePath: ffprobePath, downloader: dl, ytdlpPath: ytdlpPath, aria2Path: aria2Path, metadata: metadata, extractor: sourceExtractor, logger: fallbackLogger(loggers...), maxOutputBytes: maxOutputBytes, maxDuration: maxDuration, workspaceRoot: workspaceRoot, workspaceTTL: 30 * time.Minute}
+	return &Merger{ffmpegPath: ffmpegPath, ffprobePath: ffprobePath, downloader: dl, ytdlpPath: ytdlpPath, metadata: metadata, extractor: sourceExtractor, logger: fallbackLogger(loggers...), maxOutputBytes: maxOutputBytes, maxDuration: maxDuration, workspaceRoot: workspaceRoot, workspaceTTL: 30 * time.Minute}
 }
 
 func (s *Merger) Merge(ctx context.Context, req MergeRequest, update func(storage.JobUpdate)) (*MergeResult, error) {
@@ -597,12 +595,7 @@ func (s *Merger) downloadWithYTDLP(ctx context.Context, rawURL string, selectorV
 }
 
 func (s *Merger) buildYTDLPDownloadArgs(rawURL string, selectorValue string, outputTemplate string, req MergeRequest, candidate *Candidate) []string {
-	args := []string{"--ignore-config", "--no-config-locations", "--no-progress", "--continue", "--retries", "5", "--fragment-retries", "5", "--http-chunk-size", "10M"}
-	if s.aria2Path != "" {
-		args = append(args, "--downloader", s.aria2Path, "--downloader-args", "aria2c:-x 16 -s 16 -k 1M")
-	} else {
-		args = append(args, "--downloader", "native", "--concurrent-fragments", "16")
-	}
+	args := []string{"--ignore-config", "--no-config-locations", "--no-progress", "--continue", "--retries", "5", "--fragment-retries", "5", "--downloader", "native", "--concurrent-fragments", "16", "--http-chunk-size", "10M"}
 	if ua := strings.TrimSpace(req.UserAgent); ua != "" {
 		args = append(args, "--user-agent", ua)
 	}

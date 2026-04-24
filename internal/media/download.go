@@ -51,7 +51,6 @@ type PreflightResult struct {
 type Downloader struct {
 	client     *outbound.Client
 	ytdlpPath  string
-	aria2Path  string
 	logger     *slog.Logger
 	maxBytes   int64
 }
@@ -64,9 +63,7 @@ func NewDownloader(client *outbound.Client, maxBytes int64, ytdlpBinary string, 
 		ytdlpPath = resolved
 	}
 
-	aria2Path := resolveBinary("aria2c", "aria2c.exe")
-
-	return &Downloader{client: client, ytdlpPath: ytdlpPath, aria2Path: aria2Path, logger: fallbackLogger(loggers...), maxBytes: maxBytes}
+	return &Downloader{client: client, ytdlpPath: ytdlpPath, logger: fallbackLogger(loggers...), maxBytes: maxBytes}
 }
 
 func (s *Downloader) Download(ctx context.Context, req DownloadRequest, update func(storage.JobUpdate)) (*DownloadResult, error) {
@@ -294,11 +291,7 @@ func (s *Downloader) downloadWithYTDLP(ctx context.Context, req DownloadRequest,
 	}
 
 	// Add concurrent download flags
-	if s.aria2Path != "" {
-		args = append(args, "--downloader", s.aria2Path, "--downloader-args", "aria2c:-x 16 -s 16 -k 1M")
-	} else {
-		args = append(args, "--concurrent-fragments", "16")
-	}
+	args = append(args, "--concurrent-fragments", "16")
 
 	for key, value := range buildHeaders(req) {
 		if strings.TrimSpace(key) == "" || strings.TrimSpace(value) == "" {

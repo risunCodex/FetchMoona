@@ -115,7 +115,8 @@ func TestValidateProbeStreamsRejectsMissingVideo(t *testing.T) {
 }
 
 func TestBuildYTDLPDownloadArgsPropagatesHeaders(t *testing.T) {
-	args := buildYTDLPDownloadArgs("https://example.com/post", "18", "out.%(ext)s", MergeRequest{UserAgent: "ua", CookieHeader: "sid=1"}, &Candidate{Referer: "https://example.com/post", Origin: "https://example.com"})
+	merger := &Merger{}
+	args := merger.buildYTDLPDownloadArgs("https://example.com/post", "18", "out.%(ext)s", MergeRequest{UserAgent: "ua", CookieHeader: "sid=1"}, &Candidate{Referer: "https://example.com/post", Origin: "https://example.com"})
 	joined := strings.Join(args, " ")
 	for _, want := range []string{"--user-agent ua", "Cookie: sid=1", "Referer: https://example.com/post", "Origin: https://example.com"} {
 		if !strings.Contains(joined, want) {

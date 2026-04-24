@@ -32,13 +32,13 @@ func (m *mockExtractService) Extract(ctx context.Context, url string, opts extra
 
 type mockDownloadService struct{}
 
-func (m *mockDownloadService) Download(ctx context.Context, req media.DownloadRequest) (*media.DownloadResult, error) {
+func (m *mockDownloadService) Download(ctx context.Context, req media.DownloadRequest, update func(storage.JobUpdate)) (*media.DownloadResult, error) {
 	return nil, fmt.Errorf("not implemented in test")
 }
 
 type mockMergeService struct{}
 
-func (m *mockMergeService) Merge(ctx context.Context, req media.MergeRequest) (*media.MergeResult, error) {
+func (m *mockMergeService) Merge(ctx context.Context, req media.MergeRequest, update func(storage.JobUpdate)) (*media.MergeResult, error) {
 	return nil, fmt.Errorf("not implemented in test")
 }
 

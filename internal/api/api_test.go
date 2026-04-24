@@ -43,7 +43,10 @@ func (g guardStub) ValidateForPlatform(context.Context, string, string) (*url.UR
 
 type downloadStub struct{}
 
-func (downloadStub) Download(context.Context, media.DownloadRequest) (*media.DownloadResult, error) {
+func (downloadStub) Download(ctx context.Context, req media.DownloadRequest, update func(storage.JobUpdate)) (*media.DownloadResult, error) {
+	if update != nil {
+		update(storage.JobUpdate{Message: "downloading stub"})
+	}
 	file, err := os.CreateTemp("", "api-download-stub-*.bin")
 	if err != nil {
 		return nil, err
@@ -61,7 +64,10 @@ func (downloadStub) Download(context.Context, media.DownloadRequest) (*media.Dow
 
 type mergeStub struct{}
 
-func (mergeStub) Merge(context.Context, media.MergeRequest) (*media.MergeResult, error) {
+func (mergeStub) Merge(ctx context.Context, req media.MergeRequest, update func(storage.JobUpdate)) (*media.MergeResult, error) {
+	if update != nil {
+		update(storage.JobUpdate{Message: "merging stub"})
+	}
 	file, err := os.CreateTemp("", "api-merge-stub-*.mp4")
 	if err != nil {
 		return nil, err
