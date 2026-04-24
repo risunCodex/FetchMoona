@@ -55,7 +55,6 @@ Available when `JWT_SECRET`, `WEB_CLIENT_IDS`, and `WEB_BOOTSTRAP_SECRET` are co
 - `POST /api/web/extract` - Extract media metadata
 - `POST /api/web/download` - Download media (sync/async)
 - `POST /api/web/merge` - Merge video + audio
-- `GET /api/web/proxy` - Proxy media streams (supports Range)
 - `GET /api/web/jobs/{id}` - Get job status
 - `GET /api/web/jobs/{id}/artifact` - Download job artifact
 

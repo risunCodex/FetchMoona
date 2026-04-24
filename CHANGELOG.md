@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [2.2.0] - 2026-04-25
 
 ### Added
-- **Backend Media Proxy** (`/api/v1/proxy`, `/api/web/proxy`)
+- **Backend Media Proxy** (`/api/v1/proxy`)
   - Supports **Range requests** for smooth media seeking in browsers
   - SSRF protection via outbound guard
   - CORS support for direct browser access

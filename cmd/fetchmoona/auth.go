@@ -159,6 +159,11 @@ func withRoutePrefix(next http.Handler, publicPrefix, targetPrefix string) http.
 			clone.URL = &copiedURL
 		}
 		if publicPrefix != targetPrefix && strings.HasPrefix(clone.URL.Path, publicPrefix) {
+			// Explicitly block /api/web/proxy to force usage of /api/v1/proxy
+			if publicPrefix == "/api/web" && strings.HasSuffix(strings.TrimRight(clone.URL.Path, "/"), "/proxy") {
+				http.Error(w, "Endpoint not available under this prefix. Use /api/v1/proxy instead.", http.StatusNotFound)
+				return
+			}
 			clone.URL.Path = targetPrefix + strings.TrimPrefix(clone.URL.Path, publicPrefix)
 		}
 		next.ServeHTTP(w, clone)
