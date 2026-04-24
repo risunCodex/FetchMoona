@@ -75,7 +75,6 @@ func (s *Downloader) Download(ctx context.Context, req DownloadRequest, update f
 	if targetURL == "" {
 		return nil, extract.WrapCode(extract.KindInvalidInput, "download_url_required", "url is required", false, nil)
 	}
-	s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "start"), slog.String("url", targetURL), slog.String("platform", strings.TrimSpace(req.Platform)))
 	filename := sanitizeFilename(req.Filename, targetURL)
 	if s.shouldPreferYTDLP(targetURL) {
 		s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "ytdlp_direct_attempt"), slog.String("url", targetURL))
@@ -87,7 +86,6 @@ func (s *Downloader) Download(ctx context.Context, req DownloadRequest, update f
 		s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "ytdlp_direct_failed"), slog.String("url", targetURL), slog.String("error", err.Error()))
 		return nil, err
 	}
-	s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "grab_attempt"), slog.String("url", targetURL))
 	result, err := s.downloadWithGrab(ctx, req, filename, update)
 	if err == nil {
 		return result, nil
@@ -101,7 +99,6 @@ func (s *Downloader) Download(ctx context.Context, req DownloadRequest, update f
 		}
 		s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "ytdlp_direct_failed"), slog.String("url", targetURL), slog.String("error", fallbackErr.Error()))
 	}
-	s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "grab_failed"), slog.String("url", targetURL), slog.String("error", err.Error()))
 	return nil, err
 }
 
@@ -228,6 +225,7 @@ func (s *Downloader) downloadWithGrab(ctx context.Context, req DownloadRequest, 
 	grabClient := grab.NewClient()
 	grabClient.HTTPClient = s.client.HTTPClient()
 
+	s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "grab_start"), slog.String("url", req.URL))
 	resp := grabClient.Do(grabReq.WithContext(ctx))
 
 	if update != nil {
@@ -253,6 +251,7 @@ func (s *Downloader) downloadWithGrab(ctx context.Context, req DownloadRequest, 
 
 	if err := resp.Err(); err != nil {
 		_ = os.RemoveAll(tmpDir)
+		s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "grab_failed"), slog.String("url", req.URL), slog.String("error", err.Error()))
 		return nil, extract.WrapCode(extract.KindDownloadFailed, "download_save_failed", fmt.Sprintf("failed to save download: %v", err), true, err)
 	}
 
@@ -270,7 +269,7 @@ func (s *Downloader) downloadWithGrab(ctx context.Context, req DownloadRequest, 
 	if contentType == "" || contentType == "application/octet-stream" {
 		contentType = detectContentType(targetPath, filename)
 	}
-	s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "completed"), slog.String("url", req.URL), slog.Int64("bytes", info.Size()), slog.String("content_type", contentType))
+	s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "grab_complete"), slog.String("url", req.URL), slog.Int64("bytes", info.Size()), slog.String("content_type", contentType))
 	return &DownloadResult{FilePath: targetPath, Filename: filename, ContentType: contentType, ContentBytes: info.Size(), Method: "grab"}, nil
 }
 
