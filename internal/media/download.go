@@ -246,6 +246,9 @@ func (s *Downloader) downloadWithGrab(ctx context.Context, req DownloadRequest, 
 				break loop
 			}
 		}
+	} else {
+		// Wait for completion even if no update function is provided
+		<-resp.Done
 	}
 
 	if err := resp.Err(); err != nil {
