@@ -22,6 +22,17 @@ import (
 
 type Kind string
 
+type StreamProfile string
+
+const (
+	StreamProfileImage             StreamProfile = "image"
+	StreamProfileAudioOnly         StreamProfile = "audio_only"
+	StreamProfileVideoOnlyAdaptive StreamProfile = "video_only_adaptive"
+	StreamProfileVideoOnlyProg     StreamProfile = "video_only_progressive"
+	StreamProfileMuxedProg         StreamProfile = "muxed_progressive"
+	StreamProfileMuxedAdaptive     StreamProfile = "muxed_adaptive"
+)
+
 const (
 	KindInvalidInput        Kind = "invalid_input"
 	KindUnsupportedPlatform Kind = "unsupported_platform"
@@ -105,9 +116,10 @@ type MediaSource struct {
 	AudioCodec      string  `json:"audio_codec,omitempty"`
 	Width           int     `json:"width,omitempty"`
 	Height          int     `json:"height,omitempty"`
-	DurationSeconds float64 `json:"duration_seconds,omitempty"`
-	FileSizeBytes   int64   `json:"file_size_bytes,omitempty"`
-	HasAudio        bool    `json:"has_audio"`
+	DurationSeconds float64       `json:"duration_seconds,omitempty"`
+	FileSizeBytes   int64         `json:"file_size_bytes,omitempty"`
+	StreamProfile   StreamProfile `json:"stream_profile,omitempty"`
+	HasAudio        bool          `json:"has_audio"`
 	HasVideo        bool    `json:"has_video"`
 	IsProgressive   bool    `json:"is_progressive"`
 	NeedsProxy      bool    `json:"needs_proxy,omitempty"`
@@ -410,6 +422,14 @@ func finalizeResult(result *Result, rawURL, platform, extractProfile string) (*R
 	if result.Media == nil {
 		result.Media = []MediaItem{}
 	}
+	for i := range result.Media {
+		for j := range result.Media[i].Sources {
+			s := &result.Media[i].Sources[j]
+			if s.StreamProfile == "" {
+				s.StreamProfile = inferStreamProfile(result.Media[i].Type, s)
+			}
+		}
+	}
 	result.ContentType = normalizeContentType(result.ContentType, result.Media)
 	applyFilename(result)
 	return result, nil
@@ -444,6 +464,25 @@ func normalizeSizeValue(size int64) int64 {
 		return 0
 	}
 	return size
+}
+
+func inferStreamProfile(itemType string, s *MediaSource) StreamProfile {
+	if strings.ToLower(itemType) == "image" || strings.HasPrefix(strings.ToLower(s.MIMEType), "image/") {
+		return StreamProfileImage
+	}
+	if s.HasVideo {
+		if s.HasAudio {
+			return StreamProfileMuxedProg
+		}
+		if s.IsProgressive {
+			return StreamProfileVideoOnlyProg
+		}
+		return StreamProfileVideoOnlyAdaptive
+	}
+	if s.HasAudio {
+		return StreamProfileAudioOnly
+	}
+	return ""
 }
 
 func FinalizeResult(result *Result, rawURL, platform, extractProfile string) (*Result, error) {

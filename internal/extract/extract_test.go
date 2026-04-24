@@ -100,6 +100,28 @@ func TestNormalizeFileSizesDropsBogusTinyValues(t *testing.T) {
 	}
 }
 
+func TestInferStreamProfile(t *testing.T) {
+	tests := []struct {
+		name     string
+		itemType string
+		source   MediaSource
+		want     StreamProfile
+	}{
+		{"image", "image", MediaSource{MIMEType: "image/jpeg"}, StreamProfileImage},
+		{"audio_only", "audio", MediaSource{HasAudio: true}, StreamProfileAudioOnly},
+		{"video_only_adaptive", "video", MediaSource{HasVideo: true}, StreamProfileVideoOnlyAdaptive},
+		{"video_only_prog", "video", MediaSource{HasVideo: true, IsProgressive: true}, StreamProfileVideoOnlyProg},
+		{"muxed_prog", "video", MediaSource{HasVideo: true, HasAudio: true}, StreamProfileMuxedProg},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := inferStreamProfile(tt.itemType, &tt.source); got != tt.want {
+				t.Errorf("inferStreamProfile() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestInferExtensionPrefersMP4WhenVideoSourcesMixed(t *testing.T) {
 	result := &Result{ContentType: "post", Media: []MediaItem{
 		{Type: "video", Sources: []MediaSource{

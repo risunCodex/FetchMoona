@@ -13,6 +13,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
+
+	"github.com/cavaliergopher/grab/v3"
 
 	"fetchmoona/internal/api/middleware"
 	"fetchmoona/internal/extract"
@@ -47,11 +50,10 @@ type PreflightResult struct {
 }
 
 type Downloader struct {
-	client     *outbound.Client
-	ytdlpPath  string
-	axelPath   string
-	logger     *slog.Logger
-	maxBytes   int64
+	client    *outbound.Client
+	ytdlpPath string
+	logger    *slog.Logger
+	maxBytes  int64
 }
 
 func NewDownloader(client *outbound.Client, maxBytes int64, ytdlpBinary string, loggers ...*slog.Logger) *Downloader {
@@ -62,9 +64,7 @@ func NewDownloader(client *outbound.Client, maxBytes int64, ytdlpBinary string, 
 		ytdlpPath = resolved
 	}
 
-	axelPath := resolveBinary("axel", "axel.exe")
-
-	return &Downloader{client: client, ytdlpPath: ytdlpPath, axelPath: axelPath, logger: fallbackLogger(loggers...), maxBytes: maxBytes}
+	return &Downloader{client: client, ytdlpPath: ytdlpPath, logger: fallbackLogger(loggers...), maxBytes: maxBytes}
 }
 
 func (s *Downloader) Download(ctx context.Context, req DownloadRequest, update func(storage.JobUpdate)) (*DownloadResult, error) {
@@ -87,8 +87,8 @@ func (s *Downloader) Download(ctx context.Context, req DownloadRequest, update f
 		s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "ytdlp_direct_failed"), slog.String("url", targetURL), slog.String("error", err.Error()))
 		return nil, err
 	}
-	s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "axel_attempt"), slog.String("url", targetURL))
-	result, err := s.downloadWithAxel(ctx, req, filename, update)
+	s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "grab_attempt"), slog.String("url", targetURL))
+	result, err := s.downloadWithGrab(ctx, req, filename, update)
 	if err == nil {
 		return result, nil
 	}
@@ -101,7 +101,7 @@ func (s *Downloader) Download(ctx context.Context, req DownloadRequest, update f
 		}
 		s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "ytdlp_direct_failed"), slog.String("url", targetURL), slog.String("error", fallbackErr.Error()))
 	}
-	s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "axel_failed"), slog.String("url", targetURL), slog.String("error", err.Error()))
+	s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "grab_failed"), slog.String("url", targetURL), slog.String("error", err.Error()))
 	return nil, err
 }
 
@@ -200,71 +200,56 @@ func (s *Downloader) DownloadPair(ctx context.Context, videoReq DownloadRequest,
 	return videoResult, audioResult, nil
 }
 
-func (s *Downloader) downloadWithAxel(ctx context.Context, req DownloadRequest, filename string, update func(storage.JobUpdate)) (*DownloadResult, error) {
-	if s.axelPath == "" {
-		return nil, extract.WrapCode(extract.KindInternal, "axel_unavailable", "axel is unavailable", false, nil)
-	}
+func (s *Downloader) downloadWithGrab(ctx context.Context, req DownloadRequest, filename string, update func(storage.JobUpdate)) (*DownloadResult, error) {
 	if err := s.client.ValidateURL(ctx, req.URL); err != nil {
 		return nil, extract.WrapCode(extract.KindUpstreamFailure, "download_request_failed", "download request failed", false, err)
 	}
 
-	// Preflight check
-	reqHTTP, err := http.NewRequestWithContext(ctx, http.MethodGet, req.URL, nil)
-	if err != nil {
-		return nil, extract.WrapCode(extract.KindInternal, "download_request_build_failed", "failed to build request", false, err)
-	}
-	reqHTTP.Header.Set("Range", "bytes=0-0")
-	for k, v := range buildHeaders(req) {
-		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
-			reqHTTP.Header.Set(k, v)
-		}
-	}
-	resp, err := s.client.HTTPClient().Do(reqHTTP)
-	if err != nil {
-		return nil, extract.WrapCode(extract.KindDownloadFailed, "download_request_failed", "download request failed", true, err)
-	}
-	resp.Body.Close()
-
-	if resp.StatusCode >= http.StatusBadRequest {
-		s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "axel_upstream_status"), slog.String("url", req.URL), slog.Int("status", resp.StatusCode))
-		return nil, extract.WrapCode(extract.KindUpstreamFailure, "download_upstream_status", fmt.Sprintf("upstream returned status %d", resp.StatusCode), resp.StatusCode >= http.StatusInternalServerError, nil)
-	}
-
-	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
-
 	downloadRoot, err := ensureDownloadRoot(req.TempRoot)
 	if err != nil {
-		return nil, extract.WrapCode(extract.KindInternal, "download_temp_create_failed", "failed to create temp file", false, err)
+		return nil, extract.WrapCode(extract.KindInternal, "download_temp_create_failed", "failed to create temp directory", false, err)
 	}
-	tmpDir, err := os.MkdirTemp(downloadRoot, "axel-*")
+	tmpDir, err := os.MkdirTemp(downloadRoot, "grab-*")
 	if err != nil {
-		return nil, extract.WrapCode(extract.KindInternal, "download_temp_create_failed", "failed to create temp file", false, err)
+		return nil, extract.WrapCode(extract.KindInternal, "download_temp_create_failed", "failed to create temp directory", false, err)
 	}
 	targetPath := filepath.Join(tmpDir, filepath.Base(filename))
 
-	args := []string{"-n", "16", "-q", "-o", targetPath}
+	grabReq, err := grab.NewRequest(targetPath, req.URL)
+	if err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return nil, extract.WrapCode(extract.KindInternal, "download_request_build_failed", "failed to build grab request", false, err)
+	}
+
 	for k, v := range buildHeaders(req) {
-		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
-			if strings.ToLower(k) == "user-agent" {
-				args = append(args, "-U", v)
-			} else {
-				args = append(args, "-H", k+": "+v)
+		grabReq.HTTPRequest.Header.Set(k, v)
+	}
+
+	grabClient := grab.NewClient()
+	grabClient.HTTPClient = s.client.HTTPClient()
+
+	resp := grabClient.Do(grabReq.WithContext(ctx))
+
+	if update != nil {
+		t := time.NewTicker(500 * time.Millisecond)
+		defer t.Stop()
+
+	loop:
+		for {
+			select {
+			case <-t.C:
+				pct := 100 * resp.Progress()
+				update(storage.JobUpdate{
+					Message: fmt.Sprintf("Downloading with Grab: %.2f%% (%.2f MB/s)", pct, resp.BytesPerSecond()/1024/1024),
+				})
+			case <-resp.Done:
+				break loop
 			}
 		}
 	}
-	args = append(args, req.URL)
 
-	cmd := exec.CommandContext(ctx, s.axelPath, args...)
-	cmd.Env = procenv.MinimalEnv()
-
-	if update != nil {
-		update(storage.JobUpdate{Message: "Downloading with Axel..."})
-	}
-
-	output, err := cmd.CombinedOutput()
-	if err != nil {
+	if err := resp.Err(); err != nil {
 		_ = os.RemoveAll(tmpDir)
-		s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "axel_failed"), slog.String("url", req.URL), slog.String("error", err.Error()), slog.String("output", string(output)))
 		return nil, extract.WrapCode(extract.KindDownloadFailed, "download_save_failed", fmt.Sprintf("failed to save download: %v", err), true, err)
 	}
 
@@ -278,11 +263,12 @@ func (s *Downloader) downloadWithAxel(ctx context.Context, req DownloadRequest, 
 		return nil, extract.WrapCode(extract.KindDownloadFailed, "download_too_large", "download exceeds configured size limit", false, nil)
 	}
 
+	contentType := resp.HTTPResponse.Header.Get("Content-Type")
 	if contentType == "" || contentType == "application/octet-stream" {
 		contentType = detectContentType(targetPath, filename)
 	}
 	s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "completed"), slog.String("url", req.URL), slog.Int64("bytes", info.Size()), slog.String("content_type", contentType))
-	return &DownloadResult{FilePath: targetPath, Filename: filename, ContentType: contentType, ContentBytes: info.Size(), Method: "axel"}, nil
+	return &DownloadResult{FilePath: targetPath, Filename: filename, ContentType: contentType, ContentBytes: info.Size(), Method: "grab"}, nil
 }
 
 func (s *Downloader) downloadWithYTDLP(ctx context.Context, req DownloadRequest, filename string, update func(storage.JobUpdate)) (*DownloadResult, error) {

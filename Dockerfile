@@ -21,7 +21,6 @@ RUN apk add --no-cache \
   ca-certificates \
   tzdata \
   ffmpeg \
-  axel \
   python3 \
   py3-pip \
   curl \

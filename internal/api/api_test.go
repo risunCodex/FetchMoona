@@ -228,9 +228,7 @@ func TestExtractResponseIncludesExtractProfileAndResponseTime(t *testing.T) {
 		Success        bool  `json:"success"`
 		ResponseTimeMS int64 `json:"response_time_ms"`
 		Data           struct {
-			Source struct {
-				ExtractProfile string `json:"extract_profile"`
-			} `json:"source"`
+			ExtractProfile string `json:"extract_profile"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
@@ -239,8 +237,8 @@ func TestExtractResponseIncludesExtractProfileAndResponseTime(t *testing.T) {
 	if !payload.Success {
 		t.Fatal("expected success response")
 	}
-	if payload.Data.Source.ExtractProfile != "generic" {
-		t.Fatalf("extract_profile = %q, want generic", payload.Data.Source.ExtractProfile)
+	if payload.Data.ExtractProfile != "generic" {
+		t.Fatalf("extract_profile = %q, want generic", payload.Data.ExtractProfile)
 	}
 	if payload.ResponseTimeMS < 0 {
 		t.Fatalf("response_time_ms = %d", payload.ResponseTimeMS)
@@ -248,16 +246,79 @@ func TestExtractResponseIncludesExtractProfileAndResponseTime(t *testing.T) {
 }
 
 func TestBuildExtractResponseUsesSourceMetadataAndMediaShape(t *testing.T) {
-	result := &extract.Result{SourceURL: "https://example.com/post", Platform: "facebook", ExtractProfile: "native", ContentType: "image", Visibility: "public", Title: "Demo", Author: extract.Author{Name: "Author"}, Filename: "demo.jpg", Media: []extract.MediaItem{{Index: 0, Type: "image", ThumbnailURL: "https://image.example.com/thumb.jpg"}}}
-	payload := buildExtractResponse(result)
-	if payload.Source.URL != result.SourceURL || payload.Source.Platform != "facebook" || payload.Source.ExtractProfile != "native" || payload.Source.ContentType != "image" {
-		t.Fatalf("source = %#v", payload.Source)
+	result := &extract.Result{
+		SourceURL:      "https://example.com/post",
+		Platform:       "facebook",
+		ExtractProfile: "native",
+		ContentType:    "image",
+		Visibility:     "public",
+		Title:          "Demo",
+		Author:         extract.Author{Name: "Author"},
+		Filename:       "demo.jpg",
+		Media: []extract.MediaItem{{
+			Index:        0,
+			Type:         "image",
+			ThumbnailURL: "https://image.example.com/thumb.jpg",
+			Sources: []extract.MediaSource{
+				{URL: "https://image.example.com/thumb.jpg", FileSizeBytes: 1024, StreamProfile: extract.StreamProfileImage},
+			},
+		}},
 	}
-	if payload.Metadata.Title != "Demo" || payload.Metadata.Author.Name != "Author" || payload.Metadata.Filename != "demo.jpg" || payload.Metadata.ThumbnailURL != "https://image.example.com/thumb.jpg" || payload.Metadata.Visibility != "public" {
-		t.Fatalf("metadata = %#v", payload.Metadata)
+	payload := buildExtractResponse(result)
+	if payload.URL != result.SourceURL || payload.Platform != "facebook" || payload.ExtractProfile != "native" || payload.ContentType != "image" {
+		t.Fatalf("fields = %#v", payload)
+	}
+	if payload.Title != "Demo" || payload.Author.Name != "Author" || payload.Filename != "demo.jpg" || payload.ThumbnailURL != "https://image.example.com/thumb.jpg" || payload.Visibility != "public" {
+		t.Fatalf("metadata fields = %#v", payload)
 	}
 	if len(payload.Media) != 1 || payload.Media[0].Type != "image" {
 		t.Fatalf("media = %#v", payload.Media)
+	}
+	if payload.Media[0].Sources[0].StreamProfile != extract.StreamProfileImage {
+		t.Fatalf("stream profile = %q, want %q", payload.Media[0].Sources[0].StreamProfile, extract.StreamProfileImage)
+	}
+}
+
+func TestBuildExtractResponseSkipsMediaWithoutKnownFileSize(t *testing.T) {
+	result := &extract.Result{
+		SourceURL:      "https://example.com/post",
+		Platform:       "youtube",
+		ExtractProfile: "generic",
+		ContentType:    "post",
+		Media: []extract.MediaItem{
+			{
+				Index: 0,
+				Type:  "video",
+				Sources: []extract.MediaSource{
+					{URL: "https://cdn.example.com/no-size.mp4", FileSizeBytes: 0},
+				},
+			},
+			{
+				Index: 1,
+				Type:  "video",
+				Sources: []extract.MediaSource{
+					{URL: "https://cdn.example.com/known-size.mp4", FileSizeBytes: 2048},
+					{URL: "https://cdn.example.com/unknown-size.mp4", FileSizeBytes: 0},
+				},
+			},
+		},
+	}
+
+	payload := buildExtractResponse(result)
+	if len(payload.Media) != 1 {
+		t.Fatalf("media length = %d, want 1", len(payload.Media))
+	}
+	if payload.Media[0].Index != 1 {
+		t.Fatalf("media[0].index = %d, want 1", payload.Media[0].Index)
+	}
+	if len(payload.Media[0].Sources) != 1 {
+		t.Fatalf("sources length = %d, want 1", len(payload.Media[0].Sources))
+	}
+	if payload.Media[0].Sources[0].FileSizeBytes != 2048 {
+		t.Fatalf("source size = %d, want 2048", payload.Media[0].Sources[0].FileSizeBytes)
+	}
+	if payload.Media[0].FileSizeBytes != 2048 {
+		t.Fatalf("item size = %d, want 2048", payload.Media[0].FileSizeBytes)
 	}
 }
 
