@@ -56,8 +56,6 @@ type mediaItemResp struct {
 type sourceResp struct {
 	Quality       string                `json:"quality,omitempty"`
 	URL           string                `json:"url"`
-	Referer       string                `json:"referer,omitempty"`
-	Origin        string                `json:"origin,omitempty"`
 	MIMEType      string                `json:"mime_type,omitempty"`
 	FileSizeBytes int64                 `json:"file_size_bytes,omitempty"`
 	StreamProfile extract.StreamProfile `json:"stream_profile,omitempty"`
@@ -164,8 +162,6 @@ func filterAndMapMedia(items []extract.MediaItem) []mediaItemResp {
 			sources = append(sources, sourceResp{
 				Quality:       source.Quality,
 				URL:           source.URL,
-				Referer:       source.Referer,
-				Origin:        source.Origin,
 				MIMEType:      source.MIMEType,
 				FileSizeBytes: source.FileSizeBytes,
 				StreamProfile: source.StreamProfile,

@@ -432,7 +432,7 @@ func TestAsyncJobLifecycle(t *testing.T) {
 		statusRec := httptest.NewRecorder()
 		router.ServeHTTP(statusRec, statusReq)
 		if statusRec.Code != http.StatusOK {
-			t.Fatalf("status code = %d", statusRec.Code)
+			t.Fatalf("status code = %d, body = %q", statusRec.Code, statusRec.Body.String())
 		}
 		var statusPayload struct {
 			Success bool `json:"success"`

@@ -236,6 +236,7 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 		stats.recordDownload(1)
 		serveFileDownload(w, r, artifact.Path, artifact.Filename, artifact.ContentType, artifact.ContentBytes)
 	}))
+	mux.Handle("GET /api/v1/proxy", handleProxy(options))
 	mux.Handle("GET /api/v1/stats", http.HandlerFunc(handleStats))
 	mux.Handle("POST /api/v1/stats/log", http.HandlerFunc(handleStatsLog))
 	return mux

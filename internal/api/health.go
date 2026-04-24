@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"fetchmoona/internal/extract"
+	"fetchmoona/internal/outbound"
 )
 
 type CacheStatsProvider interface{ Stats() extract.CacheStats }
@@ -26,10 +27,11 @@ type SecurityOptions struct {
 }
 
 type RouterOptions struct {
-	Health        HealthOptions
-	Security      SecurityOptions
-	Jobs          JobService
-	ArtifactStore ArtifactStore
+	Health         HealthOptions
+	Security       SecurityOptions
+	Jobs           JobService
+	ArtifactStore  ArtifactStore
+	OutboundClient *outbound.Client
 }
 
 type healthData struct {

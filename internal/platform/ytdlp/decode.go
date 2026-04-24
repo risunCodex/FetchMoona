@@ -72,7 +72,7 @@ func MapResult(rawURL string, dump *Dump) (*extract.Result, error) {
 		return nil, extract.Wrap(extract.KindExtractionFailed, "yt-dlp output is empty", nil)
 	}
 	platform := detectPlatform(rawURL, dump)
-	media := collectMediaItems(dump)
+	media := collectMediaItems(dump, platform)
 	media = normalizeDirectProgressiveVideos(media)
 	if len(media) == 0 {
 		return nil, extract.Wrap(extract.KindExtractionFailed, "yt-dlp output has no variants", nil)
@@ -140,14 +140,14 @@ func isLikelyDirectProgressiveVideo(source extract.MediaSource, mediaType string
 	return true
 }
 
-func collectMediaItems(dump *Dump) []extract.MediaItem {
+func collectMediaItems(dump *Dump, platform string) []extract.MediaItem {
 	if dump == nil {
 		return nil
 	}
 	if len(dump.Entries) > 0 {
 		items := make([]extract.MediaItem, 0, len(dump.Entries))
 		for _, entry := range dump.Entries {
-			items = append(items, collectMediaItems(&entry)...)
+			items = append(items, collectMediaItems(&entry, platform)...)
 		}
 		return dedupeMediaItems(items)
 	}

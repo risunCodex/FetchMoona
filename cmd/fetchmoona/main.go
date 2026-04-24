@@ -149,14 +149,14 @@ func newServer(cfg config.Config) (*http.Server, *slog.Logger, error) {
 	logging.PrintStartupBanner(os.Stdout, cfg.HTTP.Addr, dependencies, cfg.Logging.Format)
 	logger.Info("dependency_readiness", "yt_dlp", dependencies["yt_dlp"], "ffmpeg", dependencies["ffmpeg"], "ffprobe", dependencies["ffprobe"], "grab", dependencies["grab"])
 
-	baseHandler := api.NewMux(logger, service, downloadSvc, convertSvc, mergeSvc, api.RouterOptions{Health: api.HealthOptions{Dependencies: dependencies, Cache: cache, TempDir: runtimepaths.Root(), ActiveJobs: jobManager.ActiveCount}, Security: api.SecurityOptions{Guard: guard, MaxOutputBytes: cfg.Security.MaxOutputBytes}, Jobs: jobManager, ArtifactStore: artifactStore})
+	baseHandler := api.NewMux(logger, service, downloadSvc, convertSvc, mergeSvc, api.RouterOptions{Health: api.HealthOptions{Dependencies: dependencies, Cache: cache, TempDir: runtimepaths.Root(), ActiveJobs: jobManager.ActiveCount}, Security: api.SecurityOptions{Guard: guard, MaxOutputBytes: cfg.Security.MaxOutputBytes}, Jobs: jobManager, ArtifactStore: artifactStore, OutboundClient: httpClient})
 
 	// Setup auth routes (new dual authentication)
 	handler, mode, err := setupAuthRoutes(cfg, baseHandler)
 	if err != nil {
 		return nil, nil, err
 	}
-	handler = apimiddleware.Chain(handler, apimiddleware.RequestID(), apimiddleware.Logging(logger), apimiddleware.Recover(logger))
+	handler = apimiddleware.Chain(handler, apimiddleware.RequestID(), apimiddleware.CORS(), apimiddleware.Logging(logger), apimiddleware.Recover(logger))
 
 	switch {
 	case mode.EnableJWT && mode.EnableAPIKey:
