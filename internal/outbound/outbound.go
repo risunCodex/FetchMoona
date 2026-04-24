@@ -51,6 +51,15 @@ func (c *Client) HTTPClient() *http.Client {
 	return c.httpClient
 }
 
+func (c *Client) HTTPClientWithoutTimeout() *http.Client {
+	if c == nil || c.httpClient == nil {
+		return http.DefaultClient
+	}
+	cloned := *c.httpClient
+	cloned.Timeout = 0
+	return &cloned
+}
+
 func NewGuard(resolver Resolver, opts Options) (*Guard, error) {
 	if resolver == nil {
 		resolver = net.DefaultResolver

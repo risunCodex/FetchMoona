@@ -209,7 +209,7 @@ func (s *Downloader) downloadWithGrab(ctx context.Context, req DownloadRequest, 
 	}
 	targetPath := filepath.Join(tmpDir, filepath.Base(filename))
 	grabClient := grab.NewClient()
-	grabClient.HTTPClient = s.client.HTTPClient()
+	grabClient.HTTPClient = s.client.HTTPClientWithoutTimeout()
 	grabReq, err := grab.NewRequest(targetPath, req.URL)
 	if err != nil {
 		_ = os.RemoveAll(tmpDir)
@@ -237,7 +237,7 @@ func (s *Downloader) downloadWithGrab(ctx context.Context, req DownloadRequest, 
 			return nil, extract.WrapCode(extract.KindUpstreamFailure, "download_upstream_status", fmt.Sprintf("upstream returned status %d", resp.HTTPResponse.StatusCode), resp.HTTPResponse.StatusCode >= http.StatusInternalServerError, err)
 		}
 		s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "grab_failed"), slog.String("url", req.URL), slog.String("error", err.Error()))
-		return nil, extract.WrapCode(extract.KindDownloadFailed, "download_save_failed", "failed to save download", true, err)
+		return nil, extract.WrapCode(extract.KindDownloadFailed, "download_save_failed", fmt.Sprintf("failed to save download: %v", err), true, err)
 	}
 	info, err := os.Stat(resp.Filename)
 	if err != nil {
