@@ -1,8 +1,10 @@
 package media
 
 import (
+	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"mime"
 	"net/http"
@@ -19,6 +21,7 @@ import (
 	"fetchmoona/internal/outbound"
 	"fetchmoona/internal/procenv"
 	"fetchmoona/internal/runtimepaths"
+	"fetchmoona/internal/storage"
 )
 
 type DownloadRequest struct {
@@ -46,10 +49,11 @@ type PreflightResult struct {
 }
 
 type Downloader struct {
-	client    *outbound.Client
-	ytdlpPath string
-	logger    *slog.Logger
-	maxBytes  int64
+	client     *outbound.Client
+	ytdlpPath  string
+	aria2Path  string
+	logger     *slog.Logger
+	maxBytes   int64
 }
 
 func NewDownloader(client *outbound.Client, maxBytes int64, ytdlpBinary string, loggers ...*slog.Logger) *Downloader {
@@ -59,10 +63,13 @@ func NewDownloader(client *outbound.Client, maxBytes int64, ytdlpBinary string, 
 	} else if resolved, _ := exec.LookPath(ytdlpPath); resolved != "" {
 		ytdlpPath = resolved
 	}
-	return &Downloader{client: client, ytdlpPath: ytdlpPath, logger: fallbackLogger(loggers...), maxBytes: maxBytes}
+
+	aria2Path := resolveBinary("aria2c", "aria2c.exe")
+
+	return &Downloader{client: client, ytdlpPath: ytdlpPath, aria2Path: aria2Path, logger: fallbackLogger(loggers...), maxBytes: maxBytes}
 }
 
-func (s *Downloader) Download(ctx context.Context, req DownloadRequest) (*DownloadResult, error) {
+func (s *Downloader) Download(ctx context.Context, req DownloadRequest, update func(storage.JobUpdate)) (*DownloadResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -74,7 +81,7 @@ func (s *Downloader) Download(ctx context.Context, req DownloadRequest) (*Downlo
 	filename := sanitizeFilename(req.Filename, targetURL)
 	if s.shouldPreferYTDLP(targetURL) {
 		s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "ytdlp_direct_attempt"), slog.String("url", targetURL))
-		result, err := s.downloadWithYTDLP(ctx, req, filename)
+		result, err := s.downloadWithYTDLP(ctx, req, filename, update)
 		if err == nil {
 			s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "ytdlp_direct_completed"), slog.String("url", targetURL), slog.Int64("bytes", result.ContentBytes))
 			return result, nil
@@ -89,7 +96,7 @@ func (s *Downloader) Download(ctx context.Context, req DownloadRequest) (*Downlo
 	}
 	if s.shouldFallbackToYTDLP(targetURL, err) {
 		s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "ytdlp_direct_attempt"), slog.String("url", targetURL))
-		fallback, fallbackErr := s.downloadWithYTDLP(ctx, req, filename)
+		fallback, fallbackErr := s.downloadWithYTDLP(ctx, req, filename, update)
 		if fallbackErr == nil {
 			s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "ytdlp_direct_completed"), slog.String("url", targetURL), slog.Int64("bytes", fallback.ContentBytes))
 			return fallback, nil
@@ -151,7 +158,7 @@ func (s *Downloader) DownloadPair(ctx context.Context, videoReq DownloadRequest,
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			result, err := s.Download(ctx, req)
+			result, err := s.Download(ctx, req, nil)
 			results <- pairResult{kind: kind, result: result, err: err}
 		}()
 	}
@@ -259,7 +266,7 @@ func (s *Downloader) downloadWithGrab(ctx context.Context, req DownloadRequest, 
 	return &DownloadResult{FilePath: resp.Filename, Filename: filename, ContentType: contentType, ContentBytes: info.Size(), Method: "grab"}, nil
 }
 
-func (s *Downloader) downloadWithYTDLP(ctx context.Context, req DownloadRequest, filename string) (*DownloadResult, error) {
+func (s *Downloader) downloadWithYTDLP(ctx context.Context, req DownloadRequest, filename string, update func(storage.JobUpdate)) (*DownloadResult, error) {
 	if s.ytdlpPath == "" {
 		return nil, extract.WrapCode(extract.KindInternal, "ytdlp_unavailable", "yt-dlp is unavailable", false, nil)
 	}
@@ -273,7 +280,26 @@ func (s *Downloader) downloadWithYTDLP(ctx context.Context, req DownloadRequest,
 	}
 	outName := filepath.Base(filename)
 	outPath := filepath.Join(tmpDir, outName)
-	args := []string{"--no-playlist", "--no-warnings", "--no-mtime", "--no-cache-dir", "--no-part", "--force-overwrites", "-o", outPath}
+	args := []string{
+		"--no-playlist",
+		"--no-warnings",
+		"--no-mtime",
+		"--no-cache-dir",
+		"--no-part",
+		"--force-overwrites",
+		"--newline",
+		"--progress",
+		"--progress-template", "download:[download] %(progress._percent_str)s of %(progress._total_bytes_str)s at %(progress._speed_str)s ETA %(progress._eta_str)s",
+		"-o", outPath,
+	}
+
+	// Add concurrent download flags
+	if s.aria2Path != "" {
+		args = append(args, "--downloader", s.aria2Path, "--downloader-args", "aria2c:-x 16 -s 16 -k 1M")
+	} else {
+		args = append(args, "--concurrent-fragments", "16")
+	}
+
 	for key, value := range buildHeaders(req) {
 		if strings.TrimSpace(key) == "" || strings.TrimSpace(value) == "" {
 			continue
@@ -281,12 +307,41 @@ func (s *Downloader) downloadWithYTDLP(ctx context.Context, req DownloadRequest,
 		args = append(args, "--add-header", key+": "+value)
 	}
 	args = append(args, "--", req.URL)
+
 	cmd := exec.CommandContext(ctx, s.ytdlpPath, args...)
 	cmd.Env = procenv.MinimalEnv()
-	if output, err := cmd.CombinedOutput(); err != nil {
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
 		_ = os.RemoveAll(tmpDir)
-		return nil, fmt.Errorf("yt-dlp failed: %s", strings.TrimSpace(string(output)))
+		return nil, err
 	}
+	cmd.Stderr = cmd.Stdout // Redirect stderr to stdout to capture everything
+
+	if err := cmd.Start(); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return nil, err
+	}
+
+	if update != nil {
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if strings.HasPrefix(line, "download:[download]") {
+				progress := strings.TrimPrefix(line, "download:[download]")
+				update(storage.JobUpdate{Message: strings.TrimSpace(progress)})
+			}
+		}
+	} else {
+		// Drain output if no update func
+		_, _ = io.Copy(io.Discard, stdout)
+	}
+
+	if err := cmd.Wait(); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return nil, fmt.Errorf("yt-dlp failed: %w", err)
+	}
+
 	path, info, err := resolveDownloadedFile(tmpDir, outPath)
 	if err != nil {
 		_ = os.RemoveAll(tmpDir)

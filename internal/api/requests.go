@@ -280,11 +280,11 @@ func executeConvert(ctx context.Context, req MediaRequest, convertSvc ConvertSer
 	return result, nil
 }
 
-func executeMerge(ctx context.Context, req MediaRequest, mergeSvc MergeService, guard URLGuard, maxOutputBytes int64) (*media.MergeResult, error) {
+func executeMerge(ctx context.Context, req MediaRequest, mergeSvc MergeService, guard URLGuard, maxOutputBytes int64, update func(storage.JobUpdate)) (*media.MergeResult, error) {
 	if err := validateMediaRequestURLs(ctx, guard, req.URL, req.VideoURL, req.AudioURL, req.Platform); err != nil {
 		return nil, err
 	}
-	result, err := mergeSvc.Merge(ctx, media.MergeRequest{URL: req.URL, Quality: req.Quality, VideoURL: req.VideoURL, AudioURL: req.AudioURL, Filename: req.Filename, Format: req.Format, UserAgent: req.UserAgent, CookieHeader: req.Auth.Cookie})
+	result, err := mergeSvc.Merge(ctx, media.MergeRequest{URL: req.URL, Quality: req.Quality, VideoURL: req.VideoURL, AudioURL: req.AudioURL, Filename: req.Filename, Format: req.Format, UserAgent: req.UserAgent, CookieHeader: req.Auth.Cookie}, update)
 	if err != nil {
 		return nil, err
 	}
@@ -304,6 +304,7 @@ func buildJobResponse(job *storage.Job, prefix string) jobResponseData {
 	out.ID = job.ID
 	out.Type = job.Type
 	out.State = job.State
+	out.Message = job.Message
 	out.CreatedAt = job.CreatedAt
 	out.UpdatedAt = job.UpdatedAt
 	out.SelectedFormats = job.SelectedFormats
@@ -343,7 +344,7 @@ func createAsyncJob(options RouterOptions, extractSvc ExtractService, downloadSv
 	if options.Jobs == nil || options.ArtifactStore == nil {
 		return nil, extract.WrapCode(extract.KindInternal, "job_service_unavailable", "job service is not configured", false, nil)
 	}
-	runner := func(ctx context.Context, update func(string)) (*storage.Artifact, storage.JobMetadata, *storage.JobError) {
+	runner := func(ctx context.Context, update func(storage.JobUpdate)) (*storage.Artifact, storage.JobMetadata, *storage.JobError) {
 		switch req.Type {
 		case "download":
 			if downloadSvc == nil && mergeSvc == nil && convertSvc == nil {
@@ -354,7 +355,7 @@ func createAsyncJob(options RouterOptions, extractSvc ExtractService, downloadSv
 			}
 			mediaReq := MediaRequest{URL: req.URL, Filename: req.Filename, Platform: req.Platform, Quality: req.Quality, UserAgent: req.UserAgent, Format: req.Format, VideoURL: req.VideoURL, AudioURL: req.AudioURL, AudioOnly: req.AudioOnly}
 			mediaReq.Auth.Cookie = req.Auth.Cookie
-			result, err := handleSmartDownload(ctx, mediaReq, extractSvc, downloadSvc, convertSvc, mergeSvc)
+			result, err := handleSmartDownload(ctx, mediaReq, extractSvc, downloadSvc, convertSvc, mergeSvc, update)
 			if err != nil {
 				return nil, storage.JobMetadata{}, jobError(err)
 			}
@@ -384,7 +385,7 @@ func createAsyncJob(options RouterOptions, extractSvc ExtractService, downloadSv
 			if mergeSvc == nil {
 				return nil, storage.JobMetadata{}, &storage.JobError{Code: "merge_service_unavailable", Message: "merge service is not configured"}
 			}
-			result, err := executeMerge(ctx, req.MediaRequest, mergeSvc, options.Security.Guard, options.Security.MaxOutputBytes)
+			result, err := executeMerge(ctx, req.MediaRequest, mergeSvc, options.Security.Guard, options.Security.MaxOutputBytes, update)
 			if err != nil {
 				return nil, storage.JobMetadata{}, jobError(err)
 			}

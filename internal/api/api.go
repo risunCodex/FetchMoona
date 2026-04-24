@@ -28,7 +28,7 @@ type ExtractService interface {
 }
 
 type DownloadService interface {
-	Download(ctx context.Context, req media.DownloadRequest) (*media.DownloadResult, error)
+	Download(ctx context.Context, req media.DownloadRequest, update func(storage.JobUpdate)) (*media.DownloadResult, error)
 }
 
 type ConvertService interface {
@@ -36,7 +36,7 @@ type ConvertService interface {
 }
 
 type MergeService interface {
-	Merge(ctx context.Context, req media.MergeRequest) (*media.MergeResult, error)
+	Merge(ctx context.Context, req media.MergeRequest, update func(storage.JobUpdate)) (*media.MergeResult, error)
 }
 
 type JobService interface {
@@ -124,7 +124,7 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 			writeSuccess(w, r, http.StatusAccepted, map[string]any{"mode": "async", "job": buildJobResponse(job, routePrefixForRequest(r))})
 			return
 		}
-		result, err := handleSmartDownload(r.Context(), req, service, downloadSvc, convertSvc, mergeSvc)
+		result, err := handleSmartDownload(r.Context(), req, service, downloadSvc, convertSvc, mergeSvc, nil)
 		if err != nil {
 			writeError(w, r, err)
 			return
@@ -181,7 +181,7 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 			writeError(w, r, err)
 			return
 		}
-		result, err := executeMerge(r.Context(), req, mergeSvc, options.Security.Guard, options.Security.MaxOutputBytes)
+		result, err := executeMerge(r.Context(), req, mergeSvc, options.Security.Guard, options.Security.MaxOutputBytes, nil)
 		if err != nil {
 			writeError(w, r, err)
 			return
@@ -241,9 +241,9 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 	return mux
 }
 
-func handleSmartDownload(ctx context.Context, req MediaRequest, extractSvc ExtractService, downloadSvc DownloadService, convertSvc ConvertService, mergeSvc MergeService) (*smartDownloadResult, error) {
+func handleSmartDownload(ctx context.Context, req MediaRequest, extractSvc ExtractService, downloadSvc DownloadService, convertSvc ConvertService, mergeSvc MergeService, update func(storage.JobUpdate)) (*smartDownloadResult, error) {
 	if shouldUseExtractedAudioPath(req, extractSvc) {
-		return handleExtractedAudioDownload(ctx, req, extractSvc, downloadSvc, convertSvc)
+		return handleExtractedAudioDownload(ctx, req, extractSvc, downloadSvc, convertSvc, update)
 	}
 	if shouldUseConvertPath(req) {
 		if convertSvc == nil {
@@ -259,7 +259,7 @@ func handleSmartDownload(ctx context.Context, req MediaRequest, extractSvc Extra
 		if mergeSvc == nil {
 			return nil, extract.WrapCode(extract.KindInternal, "merge_service_unavailable", "merge service is not configured", false, nil)
 		}
-		result, err := mergeSvc.Merge(ctx, media.MergeRequest{URL: req.URL, Quality: req.Quality, VideoURL: req.VideoURL, AudioURL: req.AudioURL, Filename: req.Filename, Format: req.Format, UserAgent: req.UserAgent, CookieHeader: req.Auth.Cookie})
+		result, err := mergeSvc.Merge(ctx, media.MergeRequest{URL: req.URL, Quality: req.Quality, VideoURL: req.VideoURL, AudioURL: req.AudioURL, Filename: req.Filename, Format: req.Format, UserAgent: req.UserAgent, CookieHeader: req.Auth.Cookie}, update)
 		if err != nil {
 			return nil, err
 		}
@@ -268,14 +268,14 @@ func handleSmartDownload(ctx context.Context, req MediaRequest, extractSvc Extra
 	if downloadSvc == nil {
 		return nil, extract.WrapCode(extract.KindInternal, "download_service_unavailable", "download service is not configured", false, nil)
 	}
-	result, err := downloadSvc.Download(ctx, media.DownloadRequest{URL: req.URL, Filename: req.Filename, Platform: req.Platform, UserAgent: req.UserAgent, CookieHeader: req.Auth.Cookie})
+	result, err := downloadSvc.Download(ctx, media.DownloadRequest{URL: req.URL, Filename: req.Filename, Platform: req.Platform, UserAgent: req.UserAgent, CookieHeader: req.Auth.Cookie}, update)
 	if err != nil {
 		return nil, err
 	}
 	return &smartDownloadResult{FilePath: result.FilePath, Filename: result.Filename, ContentType: result.ContentType, ContentBytes: result.ContentBytes, SelectionMode: "direct", DownloadMethod: extract.FirstNonEmpty(strings.TrimSpace(result.Method), "direct")}, nil
 }
 
-func handleExtractedAudioDownload(ctx context.Context, req MediaRequest, extractSvc ExtractService, downloadSvc DownloadService, convertSvc ConvertService) (*smartDownloadResult, error) {
+func handleExtractedAudioDownload(ctx context.Context, req MediaRequest, extractSvc ExtractService, downloadSvc DownloadService, convertSvc ConvertService, update func(storage.JobUpdate)) (*smartDownloadResult, error) {
 	if extractSvc == nil {
 		return nil, extract.WrapCode(extract.KindInternal, "extract_service_unavailable", "extract service is not configured", false, nil)
 	}
@@ -305,7 +305,7 @@ func handleExtractedAudioDownload(ctx context.Context, req MediaRequest, extract
 		return nil, extract.WrapCode(extract.KindInternal, "convert_service_unavailable", "convert service is not configured", false, nil)
 	}
 	if canDirectDownloadAudioSource(strings.TrimSpace(req.Format), source) || convertSvc == nil {
-		downloaded, err := downloadSvc.Download(ctx, media.DownloadRequest{URL: source.URL, Filename: filename, Platform: result.Platform, UserAgent: req.UserAgent, CookieHeader: netutil.CookieForSameHost(req.Auth.Cookie, req.URL, source.URL), Referer: source.Referer, Origin: source.Origin})
+		downloaded, err := downloadSvc.Download(ctx, media.DownloadRequest{URL: source.URL, Filename: filename, Platform: result.Platform, UserAgent: req.UserAgent, CookieHeader: netutil.CookieForSameHost(req.Auth.Cookie, req.URL, source.URL), Referer: source.Referer, Origin: source.Origin}, update)
 		if err != nil {
 			return nil, err
 		}

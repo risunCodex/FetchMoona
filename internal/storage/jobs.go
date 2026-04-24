@@ -35,6 +35,7 @@ type Job struct {
 	State           string    `json:"state"`
 	CreatedAt       time.Time `json:"created_at"`
 	UpdatedAt       time.Time `json:"updated_at"`
+	Message         string    `json:"message,omitempty"`
 	SelectedFormats []string  `json:"selected_formats,omitempty"`
 	Artifact        *Artifact `json:"artifact,omitempty"`
 	Error           *JobError `json:"error,omitempty"`
@@ -51,7 +52,12 @@ type JobManager struct {
 	active    map[string]struct{}
 }
 
-type JobRunner func(context.Context, func(string)) (*Artifact, JobMetadata, *JobError)
+type JobUpdate struct {
+	State   string
+	Message string
+}
+
+type JobRunner func(context.Context, func(JobUpdate)) (*Artifact, JobMetadata, *JobError)
 
 func NewJobManager(dir string, artifactStore *ArtifactStore) (*JobManager, error) {
 	if strings.TrimSpace(dir) == "" {
@@ -94,12 +100,17 @@ func (m *JobManager) run(job *Job, runner JobRunner) {
 			_ = m.save(job)
 		}
 	}()
-	update := func(state string) {
-		job.State = state
+	update := func(u JobUpdate) {
+		if strings.TrimSpace(u.State) != "" {
+			job.State = u.State
+		}
+		if strings.TrimSpace(u.Message) != "" {
+			job.Message = u.Message
+		}
 		job.UpdatedAt = time.Now().UTC()
 		_ = m.save(job)
 	}
-	update(stageForType(job.Type))
+	update(JobUpdate{State: stageForType(job.Type)})
 	artifact, meta, jobErr := runner(context.Background(), update)
 	m.mu.Lock()
 	delete(m.active, job.ID)
