@@ -1,10 +1,8 @@
 package storage
 
 import (
-	"crypto/rand"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -70,7 +68,7 @@ func (s *ArtifactStore) SaveFile(srcPath, filename, contentType string, size int
 	if err := s.cleanupExpiredLocked(time.Now()); err != nil {
 		return nil, err
 	}
-	id, err := randomArtifactID()
+	id, err := randomHexID("")
 	if err != nil {
 		return nil, err
 	}
@@ -196,17 +194,9 @@ func (s *ArtifactStore) Stats() ArtifactStats {
 }
 
 func (s *ArtifactStore) writeManifestLocked(artifact *Artifact) error {
-	data, err := json.MarshalIndent(artifact, "", "  ")
-	if err != nil {
-		return fmt.Errorf("encode artifact manifest: %w", err)
-	}
 	path := filepath.Join(filepath.Dir(artifact.Path), "manifest.json")
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o644); err != nil {
+	if err := writeJSONFile(path, artifact); err != nil {
 		return fmt.Errorf("write artifact manifest: %w", err)
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return fmt.Errorf("commit artifact manifest: %w", err)
 	}
 	return nil
 }
@@ -299,10 +289,3 @@ func sanitizeFilename(filename, fallbackPath string) string {
 	return extract.SanitizeFilename(filename, filepath.Base(strings.TrimSpace(fallbackPath)))
 }
 
-func randomArtifactID() (string, error) {
-	buf := make([]byte, 8)
-	if _, err := rand.Read(buf); err != nil {
-		return "", fmt.Errorf("generate artifact id: %w", err)
-	}
-	return hex.EncodeToString(buf), nil
-}

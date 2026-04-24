@@ -1,34 +1,17 @@
 package ytdlp
 
 import (
-	"bytes"
-	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/url"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 
 	"fetchmoona/internal/extract"
-	"fetchmoona/internal/runtimepaths"
 )
 
-type Output struct{ Stdout, Stderr []byte }
-type Runner interface {
-	Run(ctx context.Context, name string, args ...string) (Output, error)
-}
-type ExecRunner struct{}
-type Extractor struct {
-	binaryPath string
-	runner     Runner
-}
-type CommandOptions struct{ CookieFile string }
 type Dump struct {
 	ID               string   `json:"id"`
 	WebpageURL       string   `json:"webpage_url"`
@@ -53,6 +36,7 @@ type Dump struct {
 	Formats          []Format `json:"formats"`
 	Entries          []Dump   `json:"entries"`
 }
+
 type Format struct {
 	FormatID       string  `json:"format_id"`
 	URL            string  `json:"url"`
@@ -69,211 +53,9 @@ type Format struct {
 	FileSize       int64   `json:"filesize"`
 	FileSizeApprox int64   `json:"filesize_approx"`
 }
-type cookiePair struct{ name, value string }
 
 var nonAlphaNum = regexp.MustCompile(`[^a-z0-9]+`)
 
-const (
-	maxCommandOutputBytes = 8 << 20
-	maxCookieFileBytes    = 16 << 10
-)
-
-func NewExtractor(binaryPath string, runner Runner) *Extractor {
-	if strings.TrimSpace(binaryPath) == "" {
-		binaryPath = "yt-dlp"
-	}
-	if runner == nil {
-		runner = ExecRunner{}
-	}
-	return &Extractor{binaryPath: binaryPath, runner: runner}
-}
-func (ExecRunner) Run(ctx context.Context, name string, args ...string) (Output, error) {
-	if err := validateBinaryPath(name); err != nil {
-		return Output{}, err
-	}
-	cmd := exec.CommandContext(ctx, name, args...)
-	stdout := newLimitedBuffer(maxCommandOutputBytes)
-	stderr := newLimitedBuffer(maxCommandOutputBytes)
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-	cmd.Env = minimalEnv()
-	err := cmd.Run()
-	if stdout.overflowed || stderr.overflowed {
-		return Output{Stdout: stdout.Bytes(), Stderr: stderr.Bytes()}, extract.Wrap(extract.KindExtractionFailed, "yt-dlp output exceeded safe limit", nil)
-	}
-	return Output{Stdout: stdout.Bytes(), Stderr: stderr.Bytes()}, err
-}
-func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.ExtractOptions) (*extract.Result, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	cookieFile, err := writeCookieFile(opts.CookieHeader, rawURL)
-	if err != nil {
-		return nil, extract.Wrap(extract.KindInternal, "failed to prepare cookie file", err)
-	}
-	defer removeCookieFile(cookieFile)
-	output, err := e.runner.Run(ctx, e.binaryPath, buildArgs(rawURL, CommandOptions{CookieFile: cookieFile})...)
-	if err != nil {
-		stderr := strings.TrimSpace(string(output.Stderr))
-		if appErr := classifyCommandError(ctx, stderr, err); appErr != nil {
-			return nil, appErr
-		}
-		if isUnsupportedError(stderr, err) {
-			return nil, extract.Wrap(extract.KindUnsupportedPlatform, "platform is not supported", err)
-		}
-		if stderr == "" {
-			stderr = "yt-dlp command failed"
-		}
-		return nil, extract.Wrap(extract.KindExtractionFailed, stderr, err)
-	}
-	dump, err := DecodeDump(output.Stdout)
-	if err != nil {
-		return nil, extract.Wrap(extract.KindExtractionFailed, "invalid yt-dlp output", err)
-	}
-	return MapResult(rawURL, dump)
-}
-func buildArgs(rawURL string, opts CommandOptions) []string {
-	args := []string{"--ignore-config", "--no-config-locations", "--dump-single-json", "--no-warnings", "--no-playlist", "--skip-download", "--restrict-filenames", "--socket-timeout", "20", "--extractor-retries", "2", "--retry-sleep", "extractor:1", "--", rawURL}
-	if opts.CookieFile != "" {
-		args = append(args[:len(args)-2], "--cookies", opts.CookieFile, "--", rawURL)
-	}
-	return args
-}
-
-func classifyCommandError(ctx context.Context, stderr string, err error) *extract.AppError {
-	lower := strings.ToLower(strings.TrimSpace(stderr))
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) || strings.Contains(lower, "timed out") || strings.Contains(lower, "timeout") {
-		return extract.WrapCode(extract.KindTimeout, "ytdlp_timeout", safeCommandMessage(stderr, "yt-dlp timed out"), true, err)
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
-		return extract.WrapCode(extract.KindTimeout, "ytdlp_cancelled", safeCommandMessage(stderr, "yt-dlp was cancelled"), true, err)
-	}
-	if isAuthError(lower) {
-		return extract.WrapCode(extract.KindAuthRequired, "ytdlp_auth_required", safeCommandMessage(stderr, "authentication is required"), false, err)
-	}
-	if isUpstreamError(lower) {
-		return extract.WrapCode(extract.KindUpstreamFailure, "ytdlp_upstream_failure", safeCommandMessage(stderr, "upstream request failed"), true, err)
-	}
-	return nil
-}
-
-func isAuthError(stderr string) bool {
-	patterns := []string{
-		"sign in to confirm",
-		"sign in to confirm your age",
-		"login required",
-		"authentication required",
-		"this video is private",
-		"members only",
-		"private video",
-	}
-	for _, pattern := range patterns {
-		if strings.Contains(stderr, pattern) {
-			return true
-		}
-	}
-	return false
-}
-
-func isUpstreamError(stderr string) bool {
-	patterns := []string{
-		"unable to download webpage",
-		"unable to download api page",
-		"failed to download",
-		"failed to establish a new connection",
-		"connection refused",
-		"connection reset",
-		"remote end closed connection",
-		"temporarily unavailable",
-		"temporary failure",
-		"name or service not known",
-		"no such host",
-		"429: too many requests",
-		"http error 429",
-		"http error 500",
-		"http error 502",
-		"http error 503",
-		"http error 504",
-	}
-	for _, pattern := range patterns {
-		if strings.Contains(stderr, pattern) {
-			return true
-		}
-	}
-	return false
-}
-
-func safeCommandMessage(stderr string, fallback string) string {
-	trimmed := strings.TrimSpace(stderr)
-	if trimmed == "" {
-		return fallback
-	}
-	return trimmed
-}
-func writeCookieFile(cookieHeader string, rawURL string) (string, error) {
-	if cookieHeader == "" {
-		return "", nil
-	}
-	cookieHeader = sanitizeCookieHeader(cookieHeader)
-	if cookieHeader == "" {
-		return "", fmt.Errorf("cookie header is empty after sanitization")
-	}
-	cookieRoot, err := runtimepaths.EnsureSubdir("runtime")
-	if err != nil {
-		return "", fmt.Errorf("create ytdlp runtime dir: %w", err)
-	}
-	file, err := os.CreateTemp(cookieRoot, "ytdlp-cookies-*.txt")
-	if err != nil {
-		return "", fmt.Errorf("create cookie file: %w", err)
-	}
-	_ = os.Chmod(file.Name(), 0o600)
-	domain := cookieDomain(rawURL)
-	if domain == "" {
-		_ = file.Close()
-		_ = os.Remove(file.Name())
-		return "", fmt.Errorf("unable to derive cookie domain")
-	}
-	content := "# Netscape HTTP Cookie File\n"
-	for _, part := range splitCookies(cookieHeader) {
-		content += fmt.Sprintf("%s\tTRUE\t/\tTRUE\t0\t%s\t%s\n", domain, part.name, part.value)
-		if len(content) > maxCookieFileBytes {
-			_ = file.Close()
-			_ = os.Remove(file.Name())
-			return "", fmt.Errorf("cookie file exceeds safe limit")
-		}
-	}
-	if _, err := file.WriteString(content); err != nil {
-		_ = file.Close()
-		_ = os.Remove(file.Name())
-		return "", fmt.Errorf("write cookie file: %w", err)
-	}
-	if err := file.Close(); err != nil {
-		_ = os.Remove(file.Name())
-		return "", fmt.Errorf("close cookie file: %w", err)
-	}
-	return file.Name(), nil
-}
-func removeCookieFile(path string) {
-	if path != "" {
-		_ = os.Remove(path)
-	}
-}
-func splitCookies(header string) []cookiePair {
-	parts := bytes.Split([]byte(header), []byte(";"))
-	out := make([]cookiePair, 0, len(parts))
-	for _, part := range parts {
-		pair := bytes.SplitN(bytes.TrimSpace(part), []byte("="), 2)
-		if len(pair) == 2 && len(pair[0]) > 0 {
-			name := sanitizeCookieToken(string(bytes.TrimSpace(pair[0])))
-			value := sanitizeCookieValue(string(bytes.TrimSpace(pair[1])))
-			if name == "" || value == "" {
-				continue
-			}
-			out = append(out, cookiePair{name: name, value: value})
-		}
-	}
-	return out
-}
 func DecodeDump(data []byte) (*Dump, error) {
 	var dump Dump
 	if err := json.Unmarshal(data, &dump); err != nil {
@@ -284,6 +66,7 @@ func DecodeDump(data []byte) (*Dump, error) {
 	}
 	return &dump, nil
 }
+
 func MapResult(rawURL string, dump *Dump) (*extract.Result, error) {
 	if dump == nil {
 		return nil, extract.Wrap(extract.KindExtractionFailed, "yt-dlp output is empty", nil)
@@ -297,7 +80,7 @@ func MapResult(rawURL string, dump *Dump) (*extract.Result, error) {
 	for i := range media {
 		media[i].Index = i
 	}
-	return &extract.Result{SourceURL: firstNonEmpty(strings.TrimSpace(dump.WebpageURL), rawURL), Platform: platform, ExtractProfile: "generic", ContentType: "post", Visibility: "public", Title: strings.TrimSpace(dump.Title), Author: extract.Author{Name: strings.TrimSpace(dump.Uploader), Handle: strings.TrimSpace(dump.UploaderID)}, Engagement: extract.Engagement{Views: sanitizeStat(dump.ViewCount), Likes: sanitizeStat(dump.LikeCount), Comments: sanitizeStat(dump.CommentCount), Shares: sanitizeStat(maxInt64(dump.RepostCount, dump.ShareCount)), Bookmarks: sanitizeStat(dump.BookmarkCount)}, FileSizeBytes: sumMediaSizes(media), Media: media}, nil
+	return &extract.Result{SourceURL: extract.FirstNonEmpty(strings.TrimSpace(dump.WebpageURL), rawURL), Platform: platform, ExtractProfile: "generic", ContentType: "post", Visibility: "public", Title: strings.TrimSpace(dump.Title), Author: extract.Author{Name: strings.TrimSpace(dump.Uploader), Handle: strings.TrimSpace(dump.UploaderID)}, Engagement: extract.Engagement{Views: extract.SanitizeStat(dump.ViewCount), Likes: extract.SanitizeStat(dump.LikeCount), Comments: extract.SanitizeStat(dump.CommentCount), Shares: extract.SanitizeStat(maxInt64(dump.RepostCount, dump.ShareCount)), Bookmarks: extract.SanitizeStat(dump.BookmarkCount)}, FileSizeBytes: extract.SumMediaSizes(media), Media: media}, nil
 }
 
 func normalizeDirectProgressiveVideos(media []extract.MediaItem) []extract.MediaItem {
@@ -323,7 +106,7 @@ func normalizeDirectProgressiveVideos(media []extract.MediaItem) []extract.Media
 }
 
 func shouldAssumeDirectProgressiveAudio(source extract.MediaSource) bool {
-	value := strings.ToLower(strings.TrimSpace(firstNonEmpty(source.URL, source.Referer, source.Origin)))
+	value := strings.ToLower(strings.TrimSpace(extract.FirstNonEmpty(source.URL, source.Referer, source.Origin)))
 	return !strings.Contains(value, "googlevideo.com") && !strings.Contains(value, "youtube.com") && !strings.Contains(value, "youtu.be")
 }
 
@@ -356,6 +139,7 @@ func isLikelyDirectProgressiveVideo(source extract.MediaSource, mediaType string
 	}
 	return true
 }
+
 func collectMediaItems(dump *Dump) []extract.MediaItem {
 	if dump == nil {
 		return nil
@@ -375,25 +159,7 @@ func collectMediaItems(dump *Dump) []extract.MediaItem {
 		}
 		hasVideo := hasVideo(format)
 		hasAudio := hasAudio(format)
-		source := extract.MediaSource{
-			FormatID:        strings.TrimSpace(format.FormatID),
-			Quality:         variantLabel(format),
-			URL:             variantURL,
-			Referer:         sourceReferer(dump),
-			Origin:          sourceOrigin(dump),
-			MIMEType:        variantMIMEType(format),
-			Protocol:        strings.TrimSpace(format.Protocol),
-			Container:       strings.ToLower(strings.TrimSpace(format.Ext)),
-			VideoCodec:      strings.TrimSpace(format.VCodec),
-			AudioCodec:      strings.TrimSpace(format.ACodec),
-			Width:           inferredWidth(format),
-			Height:          inferredHeight(format),
-			DurationSeconds: formatDuration(dump, format),
-			FileSizeBytes:   formatSize(format),
-			HasAudio:        hasAudio,
-			HasVideo:        hasVideo,
-			IsProgressive:   hasVideo && hasAudio,
-		}
+		source := extract.MediaSource{FormatID: strings.TrimSpace(format.FormatID), Quality: variantLabel(format), URL: variantURL, Referer: sourceReferer(dump), Origin: extract.SourceOrigin(sourceReferer(dump)), MIMEType: variantMIMEType(format), Protocol: strings.TrimSpace(format.Protocol), Container: strings.ToLower(strings.TrimSpace(format.Ext)), VideoCodec: strings.TrimSpace(format.VCodec), AudioCodec: strings.TrimSpace(format.ACodec), Width: inferredWidth(format), Height: inferredHeight(format), DurationSeconds: formatDuration(dump, format), FileSizeBytes: formatSize(format), HasAudio: hasAudio, HasVideo: hasVideo, IsProgressive: hasVideo && hasAudio}
 		if strings.HasPrefix(source.MIMEType, "image/") {
 			imageSources = append(imageSources, source)
 			continue
@@ -408,18 +174,7 @@ func collectMediaItems(dump *Dump) []extract.MediaItem {
 		videoSources = append(videoSources, source)
 	}
 	if strings.TrimSpace(dump.URL) != "" {
-		fallback := extract.MediaSource{
-			Quality:         strings.ToUpper(strings.TrimSpace(dump.Ext)),
-			URL:             strings.TrimSpace(dump.URL),
-			Referer:         sourceReferer(dump),
-			Origin:          sourceOrigin(dump),
-			MIMEType:        extToMIME(strings.TrimSpace(dump.Ext)),
-			Container:       strings.ToLower(strings.TrimSpace(dump.Ext)),
-			DurationSeconds: dump.Duration,
-			FileSizeBytes:   aggregateDumpSize(dump),
-			HasAudio:        strings.HasPrefix(extToMIME(strings.TrimSpace(dump.Ext)), "audio/"),
-			HasVideo:        strings.HasPrefix(extToMIME(strings.TrimSpace(dump.Ext)), "video/"),
-		}
+		fallback := extract.MediaSource{Quality: strings.ToUpper(strings.TrimSpace(dump.Ext)), URL: strings.TrimSpace(dump.URL), Referer: sourceReferer(dump), Origin: extract.SourceOrigin(sourceReferer(dump)), MIMEType: extToMIME(strings.TrimSpace(dump.Ext)), Container: strings.ToLower(strings.TrimSpace(dump.Ext)), DurationSeconds: dump.Duration, FileSizeBytes: aggregateDumpSize(dump), HasAudio: strings.HasPrefix(extToMIME(strings.TrimSpace(dump.Ext)), "audio/"), HasVideo: strings.HasPrefix(extToMIME(strings.TrimSpace(dump.Ext)), "video/")}
 		fallback.IsProgressive = fallback.HasVideo && fallback.HasAudio
 		switch {
 		case strings.HasPrefix(fallback.MIMEType, "video/") || fallback.MIMEType == "application/vnd.apple.mpegurl":
@@ -444,7 +199,7 @@ func collectMediaItems(dump *Dump) []extract.MediaItem {
 	sort.Slice(imageSources, func(i, j int) bool { return sourceLess(imageSources[i], imageSources[j]) })
 	media := make([]extract.MediaItem, 0, 2)
 	if len(imageSources) > 0 {
-		preview := firstNonEmpty(strings.TrimSpace(dump.Thumbnail), imageSources[0].URL)
+		preview := extract.FirstNonEmpty(strings.TrimSpace(dump.Thumbnail), imageSources[0].URL)
 		media = append(media, extract.MediaItem{Type: "image", ThumbnailURL: preview, FileSizeBytes: sumSourceSizes(imageSources), Sources: imageSources})
 	}
 	if len(videoSources) > 0 {
@@ -455,14 +210,16 @@ func collectMediaItems(dump *Dump) []extract.MediaItem {
 	}
 	return media
 }
+
 func detectPlatform(rawURL string, dump *Dump) string {
-	for _, candidate := range []string{domainPlatform(strings.TrimSpace(dump.WebpageURLDomain)), domainPlatform(parseHost(firstNonEmpty(strings.TrimSpace(dump.WebpageURL), strings.TrimSpace(dump.OriginalURL), rawURL))), extractorPlatform(strings.TrimSpace(dump.ExtractorKey)), extractorPlatform(strings.TrimSpace(dump.Extractor))} {
+	for _, candidate := range []string{domainPlatform(strings.TrimSpace(dump.WebpageURLDomain)), domainPlatform(parseHost(extract.FirstNonEmpty(strings.TrimSpace(dump.WebpageURL), strings.TrimSpace(dump.OriginalURL), rawURL))), extractorPlatform(strings.TrimSpace(dump.ExtractorKey)), extractorPlatform(strings.TrimSpace(dump.Extractor))} {
 		if candidate != "" {
 			return candidate
 		}
 	}
 	return "generic"
 }
+
 func extractorPlatform(value string) string {
 	clean := sanitizePlatformToken(value)
 	if clean == "" || clean == "generic" {
@@ -473,6 +230,7 @@ func extractorPlatform(value string) string {
 	}
 	return clean
 }
+
 func domainPlatform(host string) string {
 	host = strings.ToLower(strings.TrimSpace(host))
 	host = strings.TrimPrefix(host, "www.")
@@ -500,6 +258,7 @@ func domainPlatform(host string) string {
 	}
 	return token
 }
+
 func sanitizePlatformToken(value string) string {
 	value = strings.ToLower(strings.TrimSpace(value))
 	if value == "" {
@@ -508,6 +267,7 @@ func sanitizePlatformToken(value string) string {
 	value = nonAlphaNum.ReplaceAllString(value, "")
 	return value
 }
+
 func isSecondLevelSuffix(value string) bool {
 	switch strings.ToLower(strings.TrimSpace(value)) {
 	case "co", "com", "org", "net", "gov", "ac":
@@ -516,6 +276,7 @@ func isSecondLevelSuffix(value string) bool {
 		return false
 	}
 }
+
 func dedupeMediaItems(items []extract.MediaItem) []extract.MediaItem {
 	seen := map[string]struct{}{}
 	out := make([]extract.MediaItem, 0, len(items))
@@ -532,6 +293,7 @@ func dedupeMediaItems(items []extract.MediaItem) []extract.MediaItem {
 	}
 	return out
 }
+
 func dedupeSources(items []extract.MediaSource) []extract.MediaSource {
 	seen := map[string]struct{}{}
 	out := make([]extract.MediaSource, 0, len(items))
@@ -557,11 +319,9 @@ func dedupeAudioSources(items []extract.MediaSource) []extract.MediaSource {
 			seen[key] = item
 		}
 	}
-
 	if len(seen) == 0 {
 		return items
 	}
-
 	out := make([]extract.MediaSource, 0, len(items))
 	for _, item := range items {
 		key := audioSourceKey(item)
@@ -598,6 +358,7 @@ func audioSourceScore(item extract.MediaSource) int64 {
 	}
 	return score
 }
+
 func variantLabel(format Format) string {
 	if format.Height > 0 {
 		return fmt.Sprintf("%dp", format.Height)
@@ -665,6 +426,7 @@ func inferredWidth(format Format) int {
 		return 0
 	}
 }
+
 func variantMIMEType(format Format) string {
 	if mimeType := strings.TrimSpace(format.MIMEType); mimeType != "" {
 		return mimeType
@@ -681,6 +443,7 @@ func formatDuration(dump *Dump, format Format) float64 {
 	}
 	return 0
 }
+
 func extToMIME(ext string) string {
 	switch strings.ToLower(strings.TrimSpace(ext)) {
 	case "mp4":
@@ -703,6 +466,7 @@ func extToMIME(ext string) string {
 		return ""
 	}
 }
+
 func isAudioOnly(format Format) bool {
 	video := strings.TrimSpace(format.VCodec)
 	audio := strings.TrimSpace(format.ACodec)
@@ -747,6 +511,7 @@ func sourceLess(left, right extract.MediaSource) bool {
 	}
 	return left.URL < right.URL
 }
+
 func sumSourceSizes(items []extract.MediaSource) int64 {
 	var max int64
 	for _, item := range items {
@@ -756,13 +521,7 @@ func sumSourceSizes(items []extract.MediaSource) int64 {
 	}
 	return max
 }
-func sumMediaSizes(items []extract.MediaItem) int64 {
-	var total int64
-	for _, item := range items {
-		total += item.FileSizeBytes
-	}
-	return total
-}
+
 func aggregateDumpSize(dump *Dump) int64 {
 	if dump == nil {
 		return 0
@@ -780,162 +539,11 @@ func aggregateDumpSize(dump *Dump) int64 {
 	}
 	return max
 }
+
 func parseHost(rawURL string) string {
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return ""
 	}
-	return strings.ToLower(strings.TrimSpace(parsed.Hostname()))
-}
-func firstNonEmpty(values ...string) string {
-	for _, value := range values {
-		if strings.TrimSpace(value) != "" {
-			return strings.TrimSpace(value)
-		}
-	}
-	return ""
-}
-func isUnsupportedError(stderr string, err error) bool {
-	lower := strings.ToLower(strings.TrimSpace(stderr))
-	if strings.Contains(lower, "unsupported url") || strings.Contains(lower, "no suitable extractor") {
-		return true
-	}
-	return err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && strings.Contains(strings.ToLower(err.Error()), "unsupported")
-}
-
-type limitedBuffer struct {
-	buf        bytes.Buffer
-	remaining  int
-	overflowed bool
-}
-
-func newLimitedBuffer(limit int) *limitedBuffer { return &limitedBuffer{remaining: limit} }
-
-func (b *limitedBuffer) Write(p []byte) (int, error) {
-	if b.remaining <= 0 {
-		b.overflowed = true
-		return len(p), nil
-	}
-	if len(p) > b.remaining {
-		_, _ = b.buf.Write(p[:b.remaining])
-		b.remaining = 0
-		b.overflowed = true
-		return len(p), nil
-	}
-	n, err := b.buf.Write(p)
-	b.remaining -= n
-	return n, err
-}
-
-func (b *limitedBuffer) Bytes() []byte { return b.buf.Bytes() }
-
-func validateBinaryPath(name string) error {
-	trimmed := strings.TrimSpace(name)
-	if trimmed == "" {
-		return fmt.Errorf("yt-dlp binary path is empty")
-	}
-	if strings.ContainsAny(trimmed, "\r\n\t") {
-		return fmt.Errorf("yt-dlp binary path contains control characters")
-	}
-	clean := filepath.Clean(trimmed)
-	if clean == "." {
-		return fmt.Errorf("invalid yt-dlp binary path")
-	}
-	return nil
-}
-
-func minimalEnv() []string {
-	keys := []string{"PATH", "SYSTEMROOT", "WINDIR", "HOME", "TMP", "TEMP"}
-	env := make([]string, 0, len(keys))
-	for _, key := range keys {
-		if value, ok := os.LookupEnv(key); ok && value != "" {
-			env = append(env, key+"="+value)
-		}
-	}
-	return env
-}
-
-func sanitizeCookieHeader(value string) string {
-	value = strings.Map(func(r rune) rune {
-		if r < 32 || r == 127 {
-			return -1
-		}
-		return r
-	}, value)
-	return strings.TrimSpace(value)
-}
-
-func sanitizeCookieToken(value string) string {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return ""
-	}
-	for _, r := range value {
-		if !(r == '_' || r == '-' || r == '.' || r >= '0' && r <= '9' || r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z') {
-			return ""
-		}
-	}
-	return value
-}
-
-func sanitizeCookieValue(value string) string {
-	value = strings.Map(func(r rune) rune {
-		if r < 32 || r == 127 || r == ';' || r == '\t' || r == '\r' || r == '\n' {
-			return -1
-		}
-		return r
-	}, strings.TrimSpace(value))
-	return value
-}
-
-func cookieDomain(rawURL string) string {
-	host := parseHost(rawURL)
-	if host == "" {
-		return ""
-	}
-	parts := strings.Split(host, ".")
-	if len(parts) >= 2 {
-		start := len(parts) - 2
-		if len(parts) >= 3 && isSecondLevelSuffix(parts[len(parts)-2]) && len(parts[len(parts)-1]) == 2 {
-			start = len(parts) - 3
-		}
-		host = strings.Join(parts[start:], ".")
-	}
-	return "." + host
-}
-
-func sanitizeStat(value int64) int64 {
-	if value < 0 {
-		return 0
-	}
-	return value
-}
-
-func maxInt64(values ...int64) int64 {
-	var max int64
-	for _, value := range values {
-		if value > max {
-			max = value
-		}
-	}
-	return max
-}
-
-func sourceReferer(dump *Dump) string {
-	if dump == nil {
-		return ""
-	}
-	return strings.TrimSpace(firstNonEmpty(dump.WebpageURL, dump.OriginalURL))
-}
-
-func sourceOrigin(dump *Dump) string {
-	referer := sourceReferer(dump)
-	if referer == "" {
-		return ""
-	}
-	parsed, err := url.Parse(referer)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return ""
-	}
-	return parsed.Scheme + "://" + parsed.Host
+	return parsed.Hostname()
 }

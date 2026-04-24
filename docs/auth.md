@@ -72,10 +72,12 @@ curl -b "session=<token>" \
 - **HS256 signing**: Symmetric key signature
 - **Bootstrap secret**: Only DownAria server can mint web JWT sessions
 - **Bootstrap throttling**: Session minting is rate limited per client IP
+- **Client-aware throttling**: Session minting is additionally limited per IP + `client_id`
+- **Worker-source blocking**: Requests carrying `CF-Worker` are rejected for `/api/web/session`
 - **Audience validation**: Whitelist-based client ID check
 - **Issuer validation**: Prevents token reuse from other systems
 - **Subject validation**: `/api/web/*` tokens must be `sub=web-session`
-- **Expiry validation**: 1-hour default lifetime
+- **Expiry validation**: 15-minute default lifetime
 - **HttpOnly cookie support**: XSS protection
 
 ### Configuration
@@ -87,7 +89,7 @@ WEB_BOOTSTRAP_SECRET=shared-secret-between-downaria-and-fetchmoona
 WEB_SESSION_RATE_LIMIT=20
 WEB_SESSION_RATE_WINDOW=1m
 JWT_ISSUER=fetchmoona
-JWT_EXPIRY=1h
+JWT_EXPIRY=15m
 WEB_CLIENT_IDS=downaria-web
 ```
 
@@ -204,6 +206,7 @@ go test ./cmd/fetchmoona -run TestAuthFlowEndToEnd -v
 ```bash
 # 1. Start server with JWT config
 JWT_SECRET=test-secret-key-32-chars-min \
+WEB_BOOTSTRAP_SECRET=test-bootstrap-secret-key \
 WEB_CLIENT_IDS=test-client \
 go run ./cmd/fetchmoona
 
@@ -224,9 +227,14 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 ### Code Structure
 ```
+cmd/fetchmoona/
+├── auth.go        - auth routing, bootstrap session handler, and mode wiring
+
 internal/auth/
-├── auth.go        - JWT authenticator, key/nonce stores
-└── middleware.go  - HTTP middleware for JWT validation
+├── auth.go        - shared auth types and in-memory stores
+├── hmac.go        - HMAC authenticator primitives
+├── jwt.go         - JWT authenticator primitives
+└── middleware.go  - HTTP middleware for token and API-key validation
 ```
 
 ### Session Flow

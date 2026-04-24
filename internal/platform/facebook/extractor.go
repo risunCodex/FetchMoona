@@ -69,11 +69,7 @@ var (
 	}
 )
 
-type HTTPDoer interface {
-	Do(*http.Request) (*http.Response, error)
-}
-
-type Extractor struct{ client HTTPDoer }
+type Extractor struct{ client probe.Doer }
 
 type fbMetadata struct {
 	Title       string
@@ -94,7 +90,7 @@ type rawFormat struct {
 
 const facebookUserAgent = "Mozilla/5.0 (iPad; CPU OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1"
 
-func NewExtractor(client HTTPDoer) *Extractor {
+func NewExtractor(client probe.Doer) *Extractor {
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
@@ -140,10 +136,10 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 	} else if len(mediaItems) == 1 && mediaItems[0].Type == "image" {
 		contentType = "image"
 	}
-	return &extract.Result{SourceURL: rawURL, Platform: "facebook", ExtractProfile: "native", ContentType: contentType, Visibility: "public", Title: metadata.Title, Author: extract.Author{Name: metadata.Author}, Engagement: extract.Engagement{Views: metadata.Views, Likes: metadata.Likes, Comments: metadata.Comments, Shares: metadata.Shares}, FileSizeBytes: totalFacebookMediaSize(mediaItems), Media: mediaItems}, nil
+	return &extract.Result{SourceURL: rawURL, Platform: "facebook", ExtractProfile: "native", ContentType: contentType, Visibility: "public", Title: metadata.Title, Author: extract.Author{Name: metadata.Author}, Engagement: extract.Engagement{Views: metadata.Views, Likes: metadata.Likes, Comments: metadata.Comments, Shares: metadata.Shares}, FileSizeBytes: extract.SumMediaSizes(mediaItems), Media: mediaItems}, nil
 }
 
-func buildMediaItems(ctx context.Context, client HTTPDoer, formats []rawFormat, metadata fbMetadata, finalURL string) []extract.MediaItem {
+func buildMediaItems(ctx context.Context, client probe.Doer, formats []rawFormat, metadata fbMetadata, finalURL string) []extract.MediaItem {
 	if len(formats) == 0 {
 		return nil
 	}
@@ -157,34 +153,26 @@ func buildMediaItems(ctx context.Context, client HTTPDoer, formats []rawFormat, 
 	if allImages {
 		items := make([]extract.MediaItem, 0, len(formats))
 		for i, format := range formats {
-			container, mimeType := containerMime(format.URL)
+			container, mimeType := extract.ContainerAndMIMEFromURL(format.URL)
 			urlValue := unescapeURL(format.URL)
 			size := probe.SizeWithDoer(ctx, client, urlValue, map[string]string{"Referer": finalURL, "User-Agent": facebookUserAgent})
 			thumbnail := strings.TrimSpace(metadata.Thumbnail)
 			if thumbnail == "" {
 				thumbnail = urlValue
 			}
-			items = append(items, extract.MediaItem{Index: i, Type: "image", ThumbnailURL: thumbnail, FileSizeBytes: size, Sources: []extract.MediaSource{{Quality: strings.TrimSpace(format.Quality), URL: urlValue, Referer: finalURL, Origin: sourceOrigin(finalURL), MIMEType: mimeType, Protocol: protocolForFBURL(format.URL), Container: container, FileSizeBytes: size}}})
+			items = append(items, extract.MediaItem{Index: i, Type: "image", ThumbnailURL: thumbnail, FileSizeBytes: size, Sources: []extract.MediaSource{{Quality: strings.TrimSpace(format.Quality), URL: urlValue, Referer: finalURL, Origin: extract.SourceOrigin(finalURL), MIMEType: mimeType, Protocol: protocolForFBURL(format.URL), Container: container, FileSizeBytes: size}}})
 		}
 		return items
 	}
 	media := extract.MediaItem{Index: 0, Type: "video", ThumbnailURL: metadata.Thumbnail, Sources: make([]extract.MediaSource, 0, len(formats))}
 	for _, format := range formats {
-		container, mimeType := containerMime(format.URL)
+		container, mimeType := extract.ContainerAndMIMEFromURL(format.URL)
 		urlValue := unescapeURL(format.URL)
 		size := probe.SizeWithDoer(ctx, client, urlValue, map[string]string{"Referer": finalURL, "User-Agent": facebookUserAgent})
 		media.FileSizeBytes += size
-		media.Sources = append(media.Sources, extract.MediaSource{Quality: strings.TrimSpace(format.Quality), URL: urlValue, Referer: finalURL, Origin: sourceOrigin(finalURL), MIMEType: mimeType, Protocol: protocolForFBURL(format.URL), Container: container, FileSizeBytes: size, HasAudio: true, HasVideo: true, IsProgressive: container == "mp4"})
+		media.Sources = append(media.Sources, extract.MediaSource{Quality: strings.TrimSpace(format.Quality), URL: urlValue, Referer: finalURL, Origin: extract.SourceOrigin(finalURL), MIMEType: mimeType, Protocol: protocolForFBURL(format.URL), Container: container, FileSizeBytes: size, HasAudio: true, HasVideo: true, IsProgressive: container == "mp4"})
 	}
 	return []extract.MediaItem{media}
-}
-
-func totalFacebookMediaSize(items []extract.MediaItem) int64 {
-	var total int64
-	for _, item := range items {
-		total += item.FileSizeBytes
-	}
-	return total
 }
 
 func (e *Extractor) fetch(rawURL string, opts extract.ExtractOptions, ctx context.Context) (string, string, error) {
@@ -275,25 +263,25 @@ func (e *Extractor) extractMetadata(html, finalURL string) fbMetadata {
 	}
 	for _, re := range likesRe {
 		if x := re.FindStringSubmatch(html); len(x) > 1 {
-			m.Likes = parseEngagement(x[1])
+			m.Likes = extract.ParseHumanInt(x[1])
 			break
 		}
 	}
 	for _, re := range commentsRe {
 		if x := re.FindStringSubmatch(html); len(x) > 1 {
-			m.Comments = parseEngagement(x[1])
+			m.Comments = extract.ParseHumanInt(x[1])
 			break
 		}
 	}
 	for _, re := range sharesRe {
 		if x := re.FindStringSubmatch(html); len(x) > 1 {
-			m.Shares = parseEngagement(x[1])
+			m.Shares = extract.ParseHumanInt(x[1])
 			break
 		}
 	}
 	for _, re := range viewsRe {
 		if x := re.FindStringSubmatch(html); len(x) > 1 {
-			m.Views = parseEngagement(x[1])
+			m.Views = extract.ParseHumanInt(x[1])
 			break
 		}
 	}
@@ -489,39 +477,14 @@ func normalizeTextField(raw string) string {
 	return strings.TrimSpace(value)
 }
 
-func parseEngagement(raw string) int64 {
-	s := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(raw, ",", ""), " ", ""))
-	if s == "" {
-		return 0
-	}
-	re := regexp.MustCompile(`(?i)([0-9]+(?:\.[0-9]+)?)([kmb]?)`)
-	match := re.FindStringSubmatch(s)
-	if len(match) < 2 {
-		return 0
-	}
-	f, err := strconv.ParseFloat(match[1], 64)
-	if err != nil {
-		return 0
-	}
-	switch strings.ToUpper(match[2]) {
-	case "K":
-		f *= 1_000
-	case "M":
-		f *= 1_000_000
-	case "B":
-		f *= 1_000_000_000
-	}
-	return int64(f)
-}
-
 func parseStatsFromTitleLikeText(text string) (int64, int64) {
 	views := int64(0)
 	likes := int64(0)
 	if match := fbTitleViewsPattern.FindStringSubmatch(text); len(match) > 1 {
-		views = parseEngagement(strings.ReplaceAll(match[1], ",", ""))
+		views = extract.ParseHumanInt(strings.ReplaceAll(match[1], ",", ""))
 	}
 	if match := fbTitleLikesPattern.FindStringSubmatch(text); len(match) > 1 {
-		likes = parseEngagement(strings.ReplaceAll(match[1], ",", ""))
+		likes = extract.ParseHumanInt(strings.ReplaceAll(match[1], ",", ""))
 	}
 	return views, likes
 }
@@ -678,33 +641,9 @@ func isFacebookStoryURL(urlStr string) bool {
 	return strings.Contains(strings.ToLower(urlStr), "/stories/")
 }
 
-func sourceOrigin(rawURL string) string {
-	p, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || p.Scheme == "" || p.Host == "" {
-		return ""
-	}
-	return p.Scheme + "://" + p.Host
-}
-
 func looksLikeVideoURL(rawURL string) bool {
 	lower := strings.ToLower(strings.TrimSpace(rawURL))
 	return strings.Contains(lower, ".mp4") || strings.Contains(lower, ".m3u8") || strings.Contains(lower, "video")
-}
-
-func containerMime(rawURL string) (string, string) {
-	lower := strings.ToLower(strings.TrimSpace(rawURL))
-	switch {
-	case strings.Contains(lower, ".m3u8"):
-		return "m3u8", "application/vnd.apple.mpegurl"
-	case strings.Contains(lower, ".mp4"):
-		return "mp4", "video/mp4"
-	case strings.Contains(lower, ".png"):
-		return "png", "image/png"
-	case strings.Contains(lower, ".webp"):
-		return "webp", "image/webp"
-	default:
-		return "jpg", "image/jpeg"
-	}
 }
 
 func protocolForFBURL(rawURL string) string {

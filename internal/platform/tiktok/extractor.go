@@ -14,18 +14,15 @@ import (
 	"time"
 
 	"fetchmoona/internal/extract"
+	"fetchmoona/internal/netutil"
 	"fetchmoona/internal/platform/probe"
 )
 
 const apiURL = "https://www.tikwm.com/api/"
 
-type HTTPDoer interface {
-	Do(*http.Request) (*http.Response, error)
-}
+type Extractor struct{ client probe.Doer }
 
-type Extractor struct{ client HTTPDoer }
-
-func NewExtractor(client HTTPDoer) *Extractor {
+func NewExtractor(client probe.Doer) *Extractor {
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
@@ -54,7 +51,7 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("User-Agent", defaultUserAgent)
-	if opts.UseAuth && strings.TrimSpace(opts.CookieHeader) != "" && sameHost(rawURL, apiURL) {
+	if opts.UseAuth && strings.TrimSpace(opts.CookieHeader) != "" && netutil.SameHost(rawURL, apiURL) {
 		req.Header.Set("Cookie", opts.CookieHeader)
 	}
 	resp, err := e.client.Do(req)
@@ -90,15 +87,15 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 		return nil, extract.Wrap(extract.KindExtractionFailed, "invalid tiktok payload", err)
 	}
 	if payload.Code != 0 {
-		return nil, extract.WrapCode(extract.KindExtractionFailed, "tiktok_extract_failed", firstNonEmpty(strings.TrimSpace(payload.Msg), "tiktok extraction failed"), false, nil)
+		return nil, extract.WrapCode(extract.KindExtractionFailed, "tiktok_extract_failed", extract.FirstNonEmpty(strings.TrimSpace(payload.Msg), "tiktok extraction failed"), false, nil)
 	}
-	videoURL := firstNonEmpty(strings.TrimSpace(payload.Data.HDPlay), strings.TrimSpace(payload.Data.Play))
+	videoURL := extract.FirstNonEmpty(strings.TrimSpace(payload.Data.HDPlay), strings.TrimSpace(payload.Data.Play))
 	if videoURL == "" {
 		return nil, extract.WrapCode(extract.KindExtractionFailed, "selector_empty_result", "no media found in tiktok payload", false, nil)
 	}
 	size := probe.SizeWithDoer(ctx, e.client, videoURL, map[string]string{"Referer": rawURL, "User-Agent": defaultUserAgent})
-	media := []extract.MediaItem{{Index: 0, Type: "video", ThumbnailURL: strings.TrimSpace(payload.Data.OriginCover), FileSizeBytes: size, Sources: []extract.MediaSource{{FormatID: "hd", Quality: "hd", URL: videoURL, Referer: rawURL, Origin: sourceOrigin(rawURL), MIMEType: "video/mp4", Protocol: "https", Container: "mp4", DurationSeconds: float64(payload.Data.Duration), FileSizeBytes: size, HasAudio: true, HasVideo: true, IsProgressive: true}}}}
-	return &extract.Result{SourceURL: rawURL, Platform: "tiktok", ExtractProfile: "native", ContentType: "video", Visibility: "public", Title: strings.TrimSpace(payload.Data.Title), Author: extract.Author{Name: strings.TrimSpace(payload.Data.Author.Nickname), Handle: strings.TrimSpace(payload.Data.Author.UniqueID)}, Engagement: extract.Engagement{Views: sanitizeStat(payload.Data.PlayCount), Likes: sanitizeStat(payload.Data.DiggCount), Comments: sanitizeStat(payload.Data.CommentCount), Shares: sanitizeStat(payload.Data.ShareCount)}, FileSizeBytes: size, Media: media}, nil
+	media := []extract.MediaItem{{Index: 0, Type: "video", ThumbnailURL: strings.TrimSpace(payload.Data.OriginCover), FileSizeBytes: size, Sources: []extract.MediaSource{{FormatID: "hd", Quality: "hd", URL: videoURL, Referer: rawURL, Origin: extract.SourceOrigin(rawURL), MIMEType: "video/mp4", Protocol: "https", Container: "mp4", DurationSeconds: float64(payload.Data.Duration), FileSizeBytes: size, HasAudio: true, HasVideo: true, IsProgressive: true}}}}
+	return &extract.Result{SourceURL: rawURL, Platform: "tiktok", ExtractProfile: "native", ContentType: "video", Visibility: "public", Title: strings.TrimSpace(payload.Data.Title), Author: extract.Author{Name: strings.TrimSpace(payload.Data.Author.Nickname), Handle: strings.TrimSpace(payload.Data.Author.UniqueID)}, Engagement: extract.Engagement{Views: extract.SanitizeStat(payload.Data.PlayCount), Likes: extract.SanitizeStat(payload.Data.DiggCount), Comments: extract.SanitizeStat(payload.Data.CommentCount), Shares: extract.SanitizeStat(payload.Data.ShareCount)}, FileSizeBytes: size, Media: media}, nil
 }
 
 func decodedBody(resp *http.Response) io.Reader {
@@ -114,38 +111,6 @@ func decodedBody(resp *http.Response) io.Reader {
 		}
 	}
 	return reader
-}
-
-func sourceOrigin(rawURL string) string {
-	parsed, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return ""
-	}
-	return parsed.Scheme + "://" + parsed.Host
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if strings.TrimSpace(v) != "" {
-			return strings.TrimSpace(v)
-		}
-	}
-	return ""
-}
-
-func sameHost(a, b string) bool {
-	pa, errA := url.Parse(strings.TrimSpace(a))
-	pb, errB := url.Parse(strings.TrimSpace(b))
-	if errA != nil || errB != nil {
-		return false
-	}
-	return strings.EqualFold(strings.TrimSpace(pa.Hostname()), strings.TrimSpace(pb.Hostname()))
-}
-func sanitizeStat(v int64) int64 {
-	if v < 0 {
-		return 0
-	}
-	return v
 }
 
 const defaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0 Safari/537.36"

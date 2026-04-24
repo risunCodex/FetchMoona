@@ -21,11 +21,7 @@ const (
 
 var shortcodeRegex = regexp.MustCompile(`/(?:p|reels?|tv)/([A-Za-z0-9_-]+)`)
 
-type HTTPGetter interface {
-	Get(ctx context.Context, rawURL string, headers map[string]string) (*http.Response, error)
-}
-
-type Extractor struct{ client HTTPGetter }
+type Extractor struct{ client probe.Getter }
 
 func formatIGQualityLabel(width, height int, isVideo bool) string {
 	if width <= 0 || height <= 0 {
@@ -46,9 +42,9 @@ func formatIGQualityLabel(width, height int, isVideo bool) string {
 	return label
 }
 
-func NewExtractor(client HTTPGetter) *Extractor {
+func NewExtractor(client probe.Getter) *Extractor {
 	if client == nil {
-		client = httpGetterFunc(func(ctx context.Context, rawURL string, headers map[string]string) (*http.Response, error) {
+		client = probe.GetterFunc(func(ctx context.Context, rawURL string, headers map[string]string) (*http.Response, error) {
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 			if err != nil {
 				return nil, err
@@ -177,7 +173,7 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 			qualityLabel = formatIGQualityLabel(width, height, false)
 		}
 		size := probe.SizeWithGetter(ctx, e.client, sourceURL, map[string]string{"User-Agent": defaultUserAgent, "Referer": rawURL})
-		items = append(items, extract.MediaItem{Index: index, Type: itemType, ThumbnailURL: strings.TrimSpace(displayURL), FileSizeBytes: size, Sources: []extract.MediaSource{{Quality: qualityLabel, URL: sourceURL, Referer: rawURL, Origin: sourceOrigin(rawURL), MIMEType: mimeType, Protocol: "https", Container: container, FileSizeBytes: size, Width: width, Height: height, HasAudio: hasAudio, HasVideo: hasVideo, IsProgressive: progressive}}})
+		items = append(items, extract.MediaItem{Index: index, Type: itemType, ThumbnailURL: strings.TrimSpace(displayURL), FileSizeBytes: size, Sources: []extract.MediaSource{{Quality: qualityLabel, URL: sourceURL, Referer: rawURL, Origin: extract.SourceOrigin(rawURL), MIMEType: mimeType, Protocol: "https", Container: container, FileSizeBytes: size, Width: width, Height: height, HasAudio: hasAudio, HasVideo: hasVideo, IsProgressive: progressive}}})
 	}
 	if strings.Contains(strings.ToLower(m.Typename), "sidecar") {
 		for i, edge := range m.Sidecar.Edges {
@@ -186,15 +182,7 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 	} else {
 		appendNode(0, m.IsVideo, m.DisplayURL, m.VideoURL, m.Dimensions.Width, m.Dimensions.Height)
 	}
-	return &extract.Result{SourceURL: rawURL, Platform: "instagram", ExtractProfile: "native", ContentType: detectContentType(rawURL, items), Visibility: "public", Title: caption, Author: extract.Author{Name: strings.TrimSpace(m.Owner.FullName), Handle: strings.TrimSpace(m.Owner.Username)}, Engagement: extract.Engagement{Views: sanitizeStat(m.VideoViewCount), Likes: sanitizeStat(m.PreviewLike.Count), Comments: sanitizeStat(m.CommentCount.Count)}, FileSizeBytes: sumMediaSizes(items), Media: items}, nil
-}
-
-func sumMediaSizes(items []extract.MediaItem) int64 {
-	var total int64
-	for _, item := range items {
-		total += item.FileSizeBytes
-	}
-	return total
+	return &extract.Result{SourceURL: rawURL, Platform: "instagram", ExtractProfile: "native", ContentType: detectContentType(rawURL, items), Visibility: "public", Title: caption, Author: extract.Author{Name: strings.TrimSpace(m.Owner.FullName), Handle: strings.TrimSpace(m.Owner.Username)}, Engagement: extract.Engagement{Views: extract.SanitizeStat(m.VideoViewCount), Likes: extract.SanitizeStat(m.PreviewLike.Count), Comments: extract.SanitizeStat(m.CommentCount.Count)}, FileSizeBytes: extract.SumMediaSizes(items), Media: items}, nil
 }
 
 func extractShortcode(rawURL string) string {
@@ -209,25 +197,6 @@ func detectContentType(rawURL string, items []extract.MediaItem) string {
 		return "video"
 	}
 	return "post"
-}
-func sourceOrigin(rawURL string) string {
-	parsed, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return ""
-	}
-	return parsed.Scheme + "://" + parsed.Host
-}
-func sanitizeStat(v int64) int64 {
-	if v < 0 {
-		return 0
-	}
-	return v
-}
-
-type httpGetterFunc func(context.Context, string, map[string]string) (*http.Response, error)
-
-func (f httpGetterFunc) Get(ctx context.Context, rawURL string, headers map[string]string) (*http.Response, error) {
-	return f(ctx, rawURL, headers)
 }
 
 const defaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0 Safari/537.36"

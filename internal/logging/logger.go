@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"fetchmoona/internal/extract"
 )
 
 type Config struct {
@@ -390,7 +392,7 @@ func (p *prettyPrinter) downloadLine(fields map[string]string) string {
 		}
 	}
 	if stage != "direct_preflight_failed_fallback" && stage != "grab_upstream_status" && stage != "ytdlp_direct_attempt" {
-		if rawURL := strings.TrimSpace(firstNonEmpty(fields["source_url"], fields["url"])); rawURL != "" {
+		if rawURL := strings.TrimSpace(extract.FirstNonEmpty(fields["source_url"], fields["url"])); rawURL != "" {
 			parts = append(parts, p.plain(compactURL(rawURL)))
 		}
 	}
@@ -461,15 +463,6 @@ func compactDuration(value string) string {
 		return fmt.Sprintf("%.2fs", f)
 	}
 	return strings.TrimSpace(value)
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, value := range values {
-		if strings.TrimSpace(value) != "" {
-			return strings.TrimSpace(value)
-		}
-	}
-	return ""
 }
 
 func (p *prettyPrinter) bold(v string) string  { return p.color("1", v) }

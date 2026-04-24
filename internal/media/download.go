@@ -17,6 +17,7 @@ import (
 	"fetchmoona/internal/api/middleware"
 	"fetchmoona/internal/extract"
 	"fetchmoona/internal/outbound"
+	"fetchmoona/internal/procenv"
 	"fetchmoona/internal/runtimepaths"
 )
 
@@ -58,7 +59,7 @@ func NewDownloader(client *outbound.Client, maxBytes int64, ytdlpBinary string, 
 	} else if resolved, _ := exec.LookPath(ytdlpPath); resolved != "" {
 		ytdlpPath = resolved
 	}
-	return &Downloader{client: client, ytdlpPath: ytdlpPath, logger: newDownloadLogger(loggers...), maxBytes: maxBytes}
+	return &Downloader{client: client, ytdlpPath: ytdlpPath, logger: fallbackLogger(loggers...), maxBytes: maxBytes}
 }
 
 func (s *Downloader) Download(ctx context.Context, req DownloadRequest) (*DownloadResult, error) {
@@ -281,7 +282,7 @@ func (s *Downloader) downloadWithYTDLP(ctx context.Context, req DownloadRequest,
 	}
 	args = append(args, "--", req.URL)
 	cmd := exec.CommandContext(ctx, s.ytdlpPath, args...)
-	cmd.Env = downloadMinimalEnv()
+	cmd.Env = procenv.MinimalEnv()
 	if output, err := cmd.CombinedOutput(); err != nil {
 		_ = os.RemoveAll(tmpDir)
 		return nil, fmt.Errorf("yt-dlp failed: %s", strings.TrimSpace(string(output)))
@@ -409,24 +410,6 @@ func detectContentType(path string, fallbackName string) string {
 	return http.DetectContentType(buf[:n])
 }
 
-func downloadMinimalEnv() []string {
-	keys := []string{"PATH", "SYSTEMROOT", "WINDIR", "HOME", "TMP", "TEMP"}
-	env := make([]string, 0, len(keys))
-	for _, key := range keys {
-		if value, ok := os.LookupEnv(key); ok && value != "" {
-			env = append(env, key+"="+value)
-		}
-	}
-	return env
-}
-
-func newDownloadLogger(loggers ...*slog.Logger) *slog.Logger {
-	if len(loggers) > 0 && loggers[0] != nil {
-		return loggers[0]
-	}
-	return slog.New(slog.NewJSONHandler(downloadDiscardWriter{}, nil))
-}
-
 func (s *Downloader) log(ctx context.Context, level slog.Level, message string, attrs ...slog.Attr) {
 	if s == nil || s.logger == nil {
 		return
@@ -434,7 +417,3 @@ func (s *Downloader) log(ctx context.Context, level slog.Level, message string, 
 	attrs = append([]slog.Attr{slog.String("request_id", middleware.FromContext(ctx))}, attrs...)
 	s.logger.LogAttrs(ctx, level, message, attrs...)
 }
-
-type downloadDiscardWriter struct{}
-
-func (downloadDiscardWriter) Write(p []byte) (int, error) { return len(p), nil }

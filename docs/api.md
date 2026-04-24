@@ -48,9 +48,9 @@ Public endpoints by default, or API-key protected when `API_KEYS_JSON` is config
 - `GET /api/v1/jobs/{id}/artifact` - Download job artifact
 
 ### Web API (`/api/web/*`)
-Available when `JWT_SECRET` and `WEB_CLIENT_IDS` are configured.
+Available when `JWT_SECRET`, `WEB_CLIENT_IDS`, and `WEB_BOOTSTRAP_SECRET` are configured.
 
-- `POST /api/web/session` - Create JWT session (no auth required)
+- `POST /api/web/session` - Create JWT session (requires `X-Web-Key`)
 - `POST /api/web/extract` - Extract media metadata
 - `POST /api/web/download` - Download media (sync/async)
 - `POST /api/web/merge` - Merge video + audio
@@ -88,7 +88,7 @@ curl http://localhost:8080/health
 
 ### `POST /api/web/session`
 
-Creates a JWT session token for web API access. Requires the shared web bootstrap key.
+Creates a JWT session token for web API access. Requires the shared web bootstrap key in the `X-Web-Key` header.
 
 Request:
 

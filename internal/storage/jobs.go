@@ -2,8 +2,6 @@ package storage
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -69,7 +67,7 @@ func (m *JobManager) Create(jobType string, runner JobRunner) (*Job, error) {
 	if m == nil {
 		return nil, fmt.Errorf("job manager is nil")
 	}
-	id, err := randomJobID()
+	id, err := randomHexID("job_")
 	if err != nil {
 		return nil, err
 	}
@@ -163,19 +161,11 @@ func (m *JobManager) ActiveCount() int {
 }
 
 func (m *JobManager) save(job *Job) error {
-	data, err := json.MarshalIndent(job, "", "  ")
-	if err != nil {
+	path := filepath.Join(m.dir, job.ID+".json")
+	if err := writeJSONFile(path, job); err != nil {
 		return fmt.Errorf("encode job: %w", err)
 	}
-	path := filepath.Join(m.dir, job.ID+".json")
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmpPath, path)
+	return nil
 }
 
 func (m *JobManager) read(id string) (*Job, error) {
@@ -203,10 +193,3 @@ func stageForType(jobType string) string {
 	}
 }
 
-func randomJobID() (string, error) {
-	buf := make([]byte, 8)
-	if _, err := rand.Read(buf); err != nil {
-		return "", fmt.Errorf("generate job id: %w", err)
-	}
-	return "job_" + hex.EncodeToString(buf), nil
-}

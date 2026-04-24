@@ -2,7 +2,6 @@ package api
 
 import (
 	"encoding/json"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -11,6 +10,7 @@ import (
 	"time"
 
 	"fetchmoona/internal/extract"
+	"fetchmoona/internal/netutil"
 	"fetchmoona/internal/runtimepaths"
 )
 
@@ -244,18 +244,10 @@ func mapKeys(values map[string]struct{}) []string {
 }
 
 func handleStats(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeMethodNotAllowed(w, r)
-		return
-	}
 	writeSuccess(w, r, http.StatusOK, stats.snapshot())
 }
 
 func handleStatsLog(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeMethodNotAllowed(w, r)
-		return
-	}
 	var body statsLogRequest
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	decoder.DisallowUnknownFields()
@@ -265,7 +257,7 @@ func handleStatsLog(w http.ResponseWriter, r *http.Request) {
 	}
 	switch statsEvent(strings.TrimSpace(body.Event)) {
 	case statsEventVisit:
-		stats.recordVisit(clientIPFromRequest(r))
+		stats.recordVisit(netutil.ClientIP(r))
 	case statsEventExtraction:
 		stats.recordExtraction(body.Amount)
 	case statsEventDownload:
@@ -275,25 +267,4 @@ func handleStatsLog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeSuccess(w, r, http.StatusOK, map[string]any{"ok": true})
-}
-
-func clientIPFromRequest(r *http.Request) string {
-	if r == nil {
-		return ""
-	}
-	forwarded := r.Header.Get("X-Forwarded-For")
-	if forwarded != "" {
-		parts := strings.Split(forwarded, ",")
-		if len(parts) > 0 {
-			return strings.TrimSpace(parts[0])
-		}
-	}
-	if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); realIP != "" {
-		return realIP
-	}
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err == nil {
-		return host
-	}
-	return strings.TrimSpace(r.RemoteAddr)
 }

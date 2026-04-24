@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"mime"
 	"net/url"
@@ -290,7 +291,7 @@ func (r *Registry) Resolve(rawURL string) (Extractor, string, error) {
 }
 
 func NewService(registry *Registry, universal UniversalExtractor, validator URLValidator, cache Cache, loggers ...*slog.Logger) Service {
-	return &service{registry: registry, universal: universal, validator: validator, cache: cache, logger: serviceLogger(loggers...)}
+	return &service{registry: registry, universal: universal, validator: validator, cache: cache, logger: fallbackLogger(loggers...)}
 }
 
 func (s *service) Extract(ctx context.Context, rawURL string, opts ExtractOptions) (*Result, error) {
@@ -497,8 +498,8 @@ func applyMediaFilenames(result *Result, base string, ext string) {
 }
 
 func buildFilenameBase(result *Result) string {
-	handle := sanitizeFilenameComponent(firstNonEmpty(result.Author.Handle, result.Author.Name, result.Platform, "unknown"))
-	title := sanitizeFilenameComponent(normalizeTitleForFilename(firstNonEmpty(result.Title, result.ContentType, "media")))
+	handle := sanitizeFilenameComponent(FirstNonEmpty(result.Author.Handle, result.Author.Name, result.Platform, "unknown"))
+	title := sanitizeFilenameComponent(normalizeTitleForFilename(FirstNonEmpty(result.Title, result.ContentType, "media")))
 	if handle == "" {
 		handle = "unknown"
 	}
@@ -506,7 +507,7 @@ func buildFilenameBase(result *Result) string {
 		title = "media"
 	}
 	title = truncateComponent(title, 72)
-	seed := firstNonEmpty(result.SourceURL, result.Platform+":"+title)
+	seed := FirstNonEmpty(result.SourceURL, result.Platform+":"+title)
 	hash := shortHash(seed)
 	parts := []string{handle}
 	parts = append(parts, title, hash, "[DownAria]")
@@ -535,7 +536,7 @@ func inferExtension(result *Result) string {
 	}
 	for _, item := range primaryMediaItems(result.Media) {
 		for _, source := range item.Sources {
-			if ext := sanitizeExtension(firstNonEmpty(source.Container, extensionFromMIME(source.MIMEType), extensionFromURL(source.URL))); ext != "bin" {
+			if ext := sanitizeExtension(FirstNonEmpty(source.Container, extensionFromMIME(source.MIMEType), extensionFromURL(source.URL))); ext != "bin" {
 				return ext
 			}
 		}
@@ -550,7 +551,7 @@ func preferredVideoExtension(items []MediaItem) string {
 		}
 		for _, preferred := range []string{"mp4", "m4v", "mov", "webm"} {
 			for _, source := range item.Sources {
-				ext := sanitizeExtension(firstNonEmpty(source.Container, extensionFromMIME(source.MIMEType), extensionFromURL(source.URL)))
+				ext := sanitizeExtension(FirstNonEmpty(source.Container, extensionFromMIME(source.MIMEType), extensionFromURL(source.URL)))
 				if ext == preferred {
 					return ext
 				}
@@ -852,7 +853,7 @@ func primaryMediaItems(items []MediaItem) []MediaItem {
 	return ordered
 }
 
-func firstNonEmpty(values ...string) string {
+func FirstNonEmpty(values ...string) string {
 	for _, value := range values {
 		if strings.TrimSpace(value) != "" {
 			return strings.TrimSpace(value)
@@ -861,17 +862,78 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
+func SourceOrigin(rawURL string) string {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return ""
+	}
+	return parsed.Scheme + "://" + parsed.Host
+}
+
+func SanitizeStat(v int64) int64 {
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
+func SumMediaSizes(items []MediaItem) int64 {
+	var total int64
+	for _, item := range items {
+		total += item.FileSizeBytes
+	}
+	return total
+}
+
+func ContainerAndMIMEFromURL(rawURL string) (string, string) {
+	lower := strings.ToLower(strings.TrimSpace(rawURL))
+	switch {
+	case strings.Contains(lower, ".m3u8"):
+		return "m3u8", "application/vnd.apple.mpegurl"
+	case strings.Contains(lower, ".mp4"):
+		return "mp4", "video/mp4"
+	case strings.Contains(lower, ".png"):
+		return "png", "image/png"
+	case strings.Contains(lower, ".webp"):
+		return "webp", "image/webp"
+	default:
+		return "jpg", "image/jpeg"
+	}
+}
+
+func ParseHumanInt(s string) int64 {
+	s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, ",", ""), " ", ""))
+	if s == "" {
+		return 0
+	}
+	re := regexp.MustCompile(`(?i)([0-9]+(?:\.[0-9]+)?)([kmb]?)`)
+	m := re.FindStringSubmatch(s)
+	if len(m) < 2 {
+		return 0
+	}
+	f, _ := strconv.ParseFloat(m[1], 64)
+	switch strings.ToUpper(m[2]) {
+	case "K":
+		f *= 1_000
+	case "M":
+		f *= 1_000_000
+	case "B":
+		f *= 1_000_000_000
+	}
+	return int64(f)
+}
+
 func normalizeOptions(opts ExtractOptions) ExtractOptions {
 	opts.CookieHeader = strings.TrimSpace(opts.CookieHeader)
 	opts.UseAuth = opts.UseAuth && opts.CookieHeader != ""
 	return opts
 }
 
-func serviceLogger(loggers ...*slog.Logger) *slog.Logger {
+func fallbackLogger(loggers ...*slog.Logger) *slog.Logger {
 	if len(loggers) > 0 && loggers[0] != nil {
 		return loggers[0]
 	}
-	return slog.New(slog.NewJSONHandler(discardWriter{}, nil))
+	return slog.New(slog.NewJSONHandler(io.Discard, nil))
 }
 
 func (s *service) log(ctx context.Context, level slog.Level, message string, attrs ...slog.Attr) {
@@ -881,7 +943,3 @@ func (s *service) log(ctx context.Context, level slog.Level, message string, att
 	attrs = append([]slog.Attr{slog.String("request_id", middleware.FromContext(ctx))}, attrs...)
 	s.logger.LogAttrs(ctx, level, message, attrs...)
 }
-
-type discardWriter struct{}
-
-func (discardWriter) Write(p []byte) (int, error) { return len(p), nil }

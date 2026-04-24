@@ -49,18 +49,15 @@ var fetchProfiles = []map[string]string{
 	},
 }
 
-type HTTPGetter interface {
-	Get(context.Context, string, map[string]string) (*http.Response, error)
-}
-type Extractor struct{ client HTTPGetter }
+type Extractor struct{ client probe.Getter }
 type mediaCandidate struct {
 	url   string
 	score int
 }
 
-func NewExtractor(client HTTPGetter) *Extractor {
+func NewExtractor(client probe.Getter) *Extractor {
 	if client == nil {
-		client = getterFunc(defaultGet)
+		client = probe.GetterFunc(defaultGet)
 	}
 	return &Extractor{client: client}
 }
@@ -138,26 +135,18 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 	items := make([]extract.MediaItem, 0, len(videos)+len(images))
 	idx := 0
 	for _, mediaURL := range videos {
-		container, mimeType := containerAndMime(mediaURL)
+		container, mimeType := extract.ContainerAndMIMEFromURL(mediaURL)
 		size := probe.SizeWithGetter(ctx, e.client, mediaURL, bestHeaders)
-		items = append(items, extract.MediaItem{Index: idx, Type: "video", ThumbnailURL: thumbnail, FileSizeBytes: size, Sources: []extract.MediaSource{{Quality: videoQuality(mediaURL), URL: mediaURL, Referer: resolvedURL, Origin: sourceOrigin(resolvedURL), MIMEType: mimeType, Protocol: protocolFromURL(mediaURL), Container: container, FileSizeBytes: size, HasAudio: container == "mp4", HasVideo: true, IsProgressive: strings.HasSuffix(strings.ToLower(strings.Split(mediaURL, "?")[0]), ".mp4")}}})
+		items = append(items, extract.MediaItem{Index: idx, Type: "video", ThumbnailURL: thumbnail, FileSizeBytes: size, Sources: []extract.MediaSource{{Quality: videoQuality(mediaURL), URL: mediaURL, Referer: resolvedURL, Origin: extract.SourceOrigin(resolvedURL), MIMEType: mimeType, Protocol: protocolFromURL(mediaURL), Container: container, FileSizeBytes: size, HasAudio: container == "mp4", HasVideo: true, IsProgressive: strings.HasSuffix(strings.ToLower(strings.Split(mediaURL, "?")[0]), ".mp4")}}})
 		idx++
 	}
 	for _, mediaURL := range images {
-		container, mimeType := containerAndMime(mediaURL)
+		container, mimeType := extract.ContainerAndMIMEFromURL(mediaURL)
 		size := probe.SizeWithGetter(ctx, e.client, mediaURL, bestHeaders)
-		items = append(items, extract.MediaItem{Index: idx, Type: "image", ThumbnailURL: mediaURL, FileSizeBytes: size, Sources: []extract.MediaSource{{Quality: "original", URL: mediaURL, Referer: resolvedURL, Origin: sourceOrigin(resolvedURL), MIMEType: mimeType, Protocol: protocolFromURL(mediaURL), Container: container, FileSizeBytes: size}}})
+		items = append(items, extract.MediaItem{Index: idx, Type: "image", ThumbnailURL: mediaURL, FileSizeBytes: size, Sources: []extract.MediaSource{{Quality: "original", URL: mediaURL, Referer: resolvedURL, Origin: extract.SourceOrigin(resolvedURL), MIMEType: mimeType, Protocol: protocolFromURL(mediaURL), Container: container, FileSizeBytes: size}}})
 		idx++
 	}
-	return &extract.Result{SourceURL: rawURL, Platform: "threads", ExtractProfile: "native", ContentType: contentType(items), Visibility: "public", Title: firstNonEmpty(title, description), Author: extract.Author{Handle: handle}, Engagement: extract.Engagement{Views: views, Likes: likes, Comments: comments, Shares: shares}, FileSizeBytes: totalMediaSize(items), Media: items}, nil
-}
-
-func totalMediaSize(items []extract.MediaItem) int64 {
-	var total int64
-	for _, item := range items {
-		total += item.FileSizeBytes
-	}
-	return total
+	return &extract.Result{SourceURL: rawURL, Platform: "threads", ExtractProfile: "native", ContentType: contentType(items), Visibility: "public", Title: extract.FirstNonEmpty(title, description), Author: extract.Author{Handle: handle}, Engagement: extract.Engagement{Views: views, Likes: likes, Comments: comments, Shares: shares}, FileSizeBytes: extract.SumMediaSizes(items), Media: items}, nil
 }
 
 func defaultGet(ctx context.Context, rawURL string, headers map[string]string) (*http.Response, error) {
@@ -169,12 +158,6 @@ func defaultGet(ctx context.Context, rawURL string, headers map[string]string) (
 		req.Header.Set(k, v)
 	}
 	return (&http.Client{Timeout: 30 * time.Second}).Do(req)
-}
-
-type getterFunc func(context.Context, string, map[string]string) (*http.Response, error)
-
-func (f getterFunc) Get(ctx context.Context, rawURL string, headers map[string]string) (*http.Response, error) {
-	return f(ctx, rawURL, headers)
 }
 func isThreadsURL(rawURL string) bool {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
@@ -346,7 +329,7 @@ func parseMetric(body []byte, re *regexp.Regexp) int64 {
 	if len(m) < 2 {
 		return 0
 	}
-	return parseHumanInt(string(m[1]))
+	return extract.ParseHumanInt(string(m[1]))
 }
 func parseEngagement(body []byte) (int64, int64, int64, int64) {
 	likes := parseMetric(body, likesCountRegex)
@@ -380,27 +363,6 @@ func parseEngagement(body []byte) (int64, int64, int64, int64) {
 	}
 	return likes, comments, shares, views
 }
-func parseHumanInt(s string) int64 {
-	s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, ",", ""), " ", ""))
-	if s == "" {
-		return 0
-	}
-	re := regexp.MustCompile(`(?i)([0-9]+(?:\.[0-9]+)?)([kmb]?)`)
-	m := re.FindStringSubmatch(s)
-	if len(m) < 2 {
-		return 0
-	}
-	f, _ := strconv.ParseFloat(m[1], 64)
-	switch strings.ToUpper(m[2]) {
-	case "K":
-		f *= 1_000
-	case "M":
-		f *= 1_000_000
-	case "B":
-		f *= 1_000_000_000
-	}
-	return int64(f)
-}
 func bestThreadsThumbnail(meta map[string]string, images []string) string {
 	if v := normalizeMediaURLString(strings.TrimSpace(meta["og:image"])); isCandidateMediaURL(v) {
 		return v
@@ -417,34 +379,12 @@ func extractFirstRegexGroup(value string, re *regexp.Regexp) string {
 	}
 	return ""
 }
-func sourceOrigin(rawURL string) string {
-	parsed, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return ""
-	}
-	return parsed.Scheme + "://" + parsed.Host
-}
 func protocolFromURL(rawURL string) string {
 	lower := strings.ToLower(strings.TrimSpace(rawURL))
 	if strings.Contains(lower, ".m3u8") {
 		return "m3u8_native"
 	}
 	return "https"
-}
-func containerAndMime(rawURL string) (string, string) {
-	lower := strings.ToLower(strings.TrimSpace(rawURL))
-	switch {
-	case strings.Contains(lower, ".m3u8"):
-		return "m3u8", "application/vnd.apple.mpegurl"
-	case strings.Contains(lower, ".mp4"):
-		return "mp4", "video/mp4"
-	case strings.Contains(lower, ".png"):
-		return "png", "image/png"
-	case strings.Contains(lower, ".webp"):
-		return "webp", "image/webp"
-	default:
-		return "jpg", "image/jpeg"
-	}
 }
 func videoQuality(rawURL string) string {
 	lower := strings.ToLower(strings.TrimSpace(rawURL))
@@ -463,14 +403,6 @@ func contentType(items []extract.MediaItem) string {
 		return items[0].Type
 	}
 	return "post"
-}
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if strings.TrimSpace(v) != "" {
-			return strings.TrimSpace(v)
-		}
-	}
-	return ""
 }
 
 const defaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:135.0) Gecko/20100101 Firefox/135.0"

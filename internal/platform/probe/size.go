@@ -16,6 +16,12 @@ type Doer interface {
 	Do(*http.Request) (*http.Response, error)
 }
 
+type GetterFunc func(context.Context, string, map[string]string) (*http.Response, error)
+
+func (f GetterFunc) Get(ctx context.Context, rawURL string, headers map[string]string) (*http.Response, error) {
+	return f(ctx, rawURL, headers)
+}
+
 func SizeWithGetter(ctx context.Context, getter Getter, rawURL string, headers map[string]string) int64 {
 	if getter == nil || strings.TrimSpace(rawURL) == "" {
 		return 0

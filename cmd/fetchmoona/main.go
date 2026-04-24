@@ -35,6 +35,8 @@ import (
 	"fetchmoona/internal/storage"
 )
 
+const Version = "2.1.0"
+
 func main() {
 	loadDotEnv()
 	versionFlag := flag.Bool("version", false, "Print version and exit")

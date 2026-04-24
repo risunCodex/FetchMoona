@@ -47,6 +47,16 @@ func TestGuardValidateForPlatformUsesCoreValidation(t *testing.T) {
 	}
 }
 
+func TestGuardBlocksCloudflareWorkerMirrorHost(t *testing.T) {
+	guard, err := NewGuard(resolverStub{results: []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}}, Options{})
+	if err != nil {
+		t.Fatalf("NewGuard() error = %v", err)
+	}
+	if _, err := guard.Validate(context.Background(), "https://mirror.workers.dev/video"); err == nil {
+		t.Fatal("expected validation error for workers.dev mirror host")
+	}
+}
+
 func TestHTTPClientCheckRedirectValidatesTarget(t *testing.T) {
 	guard, err := NewGuard(resolverStub{results: []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}}, Options{})
 	if err != nil {

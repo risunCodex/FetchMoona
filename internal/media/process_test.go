@@ -7,7 +7,35 @@ import (
 	"testing"
 
 	"fetchmoona/internal/extract"
+	"fetchmoona/internal/netutil"
 )
+
+func TestValidateConvertProbeStreamsAudioOnly(t *testing.T) {
+	err := validateConvertProbeStreams(convertProbeResult{Streams: []struct {
+		CodecType string `json:"codec_type"`
+	}{{CodecType: "audio"}}}, true)
+	if err != nil {
+		t.Fatalf("validateConvertProbeStreams() error = %v", err)
+	}
+}
+
+func TestValidateConvertProbeStreamsMissingAudio(t *testing.T) {
+	err := validateConvertProbeStreams(convertProbeResult{Streams: []struct {
+		CodecType string `json:"codec_type"`
+	}{{CodecType: "video"}}}, true)
+	if err == nil {
+		t.Fatal("expected audio validation error")
+	}
+}
+
+func TestValidateConvertProbeStreamsMissingVideo(t *testing.T) {
+	err := validateConvertProbeStreams(convertProbeResult{Streams: []struct {
+		CodecType string `json:"codec_type"`
+	}{{CodecType: "audio"}}}, false)
+	if err == nil {
+		t.Fatal("expected video validation error")
+	}
+}
 
 func TestValidateProbeStreamsRequiresAudio(t *testing.T) {
 	err := validateProbeStreams(ffprobeResult{Streams: []struct {
@@ -97,16 +125,16 @@ func TestBuildYTDLPDownloadArgsPropagatesHeaders(t *testing.T) {
 }
 
 func TestCookieForExplicitPairSourceKeepsSameHostCookie(t *testing.T) {
-	got := cookieForExplicitPairSource("sid=1", "https://cdn.example.com/video.mp4", "https://cdn.example.com/audio.m4a")
+	got := netutil.CookieForSameHost("sid=1", "https://cdn.example.com/video.mp4", "https://cdn.example.com/audio.m4a")
 	if got != "sid=1" {
-		t.Fatalf("cookieForExplicitPairSource() = %q", got)
+		t.Fatalf("CookieForSameHost() = %q", got)
 	}
 }
 
 func TestCookieForExplicitPairSourceStripsCrossHostCookie(t *testing.T) {
-	got := cookieForExplicitPairSource("sid=1", "https://video.example.com/video.mp4", "https://audio.example.com/audio.m4a")
+	got := netutil.CookieForSameHost("sid=1", "https://video.example.com/video.mp4", "https://audio.example.com/audio.m4a")
 	if got != "" {
-		t.Fatalf("cookieForExplicitPairSource() = %q", got)
+		t.Fatalf("CookieForSameHost() = %q", got)
 	}
 }
 

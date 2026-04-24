@@ -20,18 +20,18 @@
 | `MAX_MEDIA_DURATION` | `2h` | max accepted media duration |
 | `YTDLP_BINARY` | `yt-dlp` | path or binary name for `yt-dlp` |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
-| `LOG_FORMAT` | `json` | `json` or `text` |
+| `LOG_FORMAT` | `json` | `json`, `text`, `pretty`, or `auto` |
 | `OUTBOUND_BLOCKED_CIDRS` | built-in list | extra blocked ranges for outbound security |
 | `JWT_SECRET` | _(empty)_ | JWT signing secret for web API authentication (optional) |
 | `WEB_BOOTSTRAP_SECRET` | _(empty)_ | Shared secret required to mint `/api/web/session` tokens |
 | `WEB_SESSION_RATE_LIMIT` | `20` | max `/api/web/session` requests per IP within the configured window |
 | `WEB_SESSION_RATE_WINDOW` | `1m` | rate limit window for `/api/web/session` |
 | `JWT_ISSUER` | `fetchmoona` | JWT issuer claim |
-| `JWT_EXPIRY` | `1h` | JWT token expiration duration |
+| `JWT_EXPIRY` | `15m` | JWT token expiration duration |
 | `WEB_CLIENT_IDS` | _(empty)_ | Comma-separated list of allowed JWT client IDs |
 | `API_KEYS_JSON` | _(empty)_ | JSON array of API key records for protected `/api/v1/*` mode |
-| `NONCE_TTL` | `5m` | legacy setting (unused in API key-only mode) |
-| `TIMESTAMP_MAX_AGE` | `5m` | legacy setting (unused in API key-only mode) |
+| `NONCE_TTL` | `5m` | nonce retention for HMAC replay protection primitives |
+| `TIMESTAMP_MAX_AGE` | `5m` | max accepted HMAC timestamp skew |
 
 ## Authentication Modes
 
@@ -67,6 +67,7 @@ Use it for diagnostics and runtime visibility. Temp-storage tree stats are cache
 ## Security Controls
 
 - SSRF-safe outbound validation via blocked host and CIDR rules
+- Cloudflare Worker mirror host blocking for `workers.dev` and `*.workers.dev`
 - redirect-hop validation for outbound HTTP fetches
 - request-host validation for cookie-bearing requests and same-host cookie forwarding only
 - max download size via `MAX_DOWNLOAD_BYTES`
@@ -108,3 +109,9 @@ All request-scoped logs include `request_id`.
 - keep `LOG_FORMAT=json`
 - ensure `yt-dlp`, `ffmpeg`, and `ffprobe` are installed together
 - monitor disk usage for artifact and workspace directories
+- keep `JWT_EXPIRY` short (default `15m`) and rotate `WEB_BOOTSTRAP_SECRET` regularly
+- expose `/api/web/session` only behind trusted frontend/proxy paths where possible
+
+## Local Env Template
+
+Use `env.example` in the repository root as a starter template for local setup.

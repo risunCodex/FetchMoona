@@ -72,7 +72,7 @@ func TestResolveAuthMode(t *testing.T) {
 	})
 
 	t.Run("jwt only", func(t *testing.T) {
-		mode, err := resolveAuthMode(config.AuthConfig{JWTSecret: "secret", WebBootstrapSecret: "web-secret", WebClientIDs: []string{"downaria-web"}, JWTExpiry: time.Hour})
+		mode, err := resolveAuthMode(config.AuthConfig{JWTSecret: "secret", WebBootstrapSecret: "web-bootstrap-secret", WebClientIDs: []string{"downaria-web"}, JWTExpiry: time.Hour})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -92,7 +92,7 @@ func TestResolveAuthMode(t *testing.T) {
 	})
 
 	t.Run("jwt without clients", func(t *testing.T) {
-		_, err := resolveAuthMode(config.AuthConfig{JWTSecret: "secret", WebBootstrapSecret: "web-secret", JWTExpiry: time.Hour})
+		_, err := resolveAuthMode(config.AuthConfig{JWTSecret: "secret", WebBootstrapSecret: "web-bootstrap-secret", JWTExpiry: time.Hour})
 		if err == nil {
 			t.Fatal("expected error")
 		}
@@ -100,6 +100,13 @@ func TestResolveAuthMode(t *testing.T) {
 
 	t.Run("jwt without bootstrap secret", func(t *testing.T) {
 		_, err := resolveAuthMode(config.AuthConfig{JWTSecret: "secret", WebClientIDs: []string{"downaria-web"}, JWTExpiry: time.Hour})
+		if err == nil {
+			t.Fatal("expected error")
+		}
+	})
+
+	t.Run("jwt with weak bootstrap secret", func(t *testing.T) {
+		_, err := resolveAuthMode(config.AuthConfig{JWTSecret: "secret", WebBootstrapSecret: "short", WebClientIDs: []string{"downaria-web"}, JWTExpiry: time.Hour})
 		if err == nil {
 			t.Fatal("expected error")
 		}
@@ -246,6 +253,24 @@ func TestAuthFlowEndToEnd(t *testing.T) {
 
 		if sessionResp.StatusCode != http.StatusUnauthorized {
 			t.Errorf("expected status 401, got %d", sessionResp.StatusCode)
+		}
+	})
+
+	t.Run("JWT bootstrap blocks cloudflare worker source", func(t *testing.T) {
+		sessionReq, _ := http.NewRequest("POST", server.URL+"/api/web/session",
+			bytes.NewReader([]byte(`{"client_id":"downaria-web"}`)))
+		sessionReq.Header.Set("Content-Type", "application/json")
+		sessionReq.Header.Set(webBootstrapHeader, "web-bootstrap-secret")
+		sessionReq.Header.Set(cloudflareWorkerHeader, "mirror-zone.example")
+
+		sessionResp, err := http.DefaultClient.Do(sessionReq)
+		if err != nil {
+			t.Fatalf("session request failed: %v", err)
+		}
+		defer sessionResp.Body.Close()
+
+		if sessionResp.StatusCode != http.StatusForbidden {
+			t.Errorf("expected status 403, got %d", sessionResp.StatusCode)
 		}
 	})
 

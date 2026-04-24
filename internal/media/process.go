@@ -6,9 +6,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"mime"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,9 +17,33 @@ import (
 
 	"fetchmoona/internal/api/middleware"
 	"fetchmoona/internal/extract"
+	"fetchmoona/internal/netutil"
 	"fetchmoona/internal/platform/ytdlp"
+	"fetchmoona/internal/procenv"
 	"fetchmoona/internal/runtimepaths"
 )
+
+type ConvertRequest struct {
+	URL          string
+	Filename     string
+	Format       string
+	AudioOnly    bool
+	UserAgent    string
+	CookieHeader string
+}
+
+type ConvertResult struct {
+	FilePath     string
+	Filename     string
+	ContentType  string
+	ContentBytes int64
+}
+
+type Converter struct {
+	ffmpegPath  string
+	ffprobePath string
+	logger      *slog.Logger
+}
 
 type MergeRequest struct {
 	URL          string
@@ -66,12 +90,204 @@ type SourceExtractor interface {
 	Extract(ctx context.Context, rawURL string, opts extract.ExtractOptions) (*extract.Result, error)
 }
 
+type convertProbeResult struct {
+	Streams []struct {
+		CodecType string `json:"codec_type"`
+	} `json:"streams"`
+}
+
 type ffprobeResult struct {
 	Streams []struct {
 		CodecType string `json:"codec_type"`
 		Width     int    `json:"width,omitempty"`
 		Height    int    `json:"height,omitempty"`
 	} `json:"streams"`
+}
+
+func fallbackLogger(loggers ...*slog.Logger) *slog.Logger {
+	if len(loggers) > 0 && loggers[0] != nil {
+		return loggers[0]
+	}
+	return slog.New(slog.NewJSONHandler(io.Discard, nil))
+}
+
+func NewConverter(loggers ...*slog.Logger) *Converter {
+	path := resolveBinary("ffmpeg", "ffmpeg.exe")
+	probePath := resolveBinary("ffprobe", "ffprobe.exe")
+	return &Converter{ffmpegPath: path, ffprobePath: probePath, logger: fallbackLogger(loggers...)}
+}
+
+func (s *Converter) Convert(ctx context.Context, req ConvertRequest) (*ConvertResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strings.TrimSpace(req.URL) == "" {
+		return nil, extract.WrapCode(extract.KindInvalidInput, "convert_url_required", "url is required", false, nil)
+	}
+	if s.ffmpegPath == "" {
+		return nil, extract.WrapCode(extract.KindInternal, "ffmpeg_unavailable", "ffmpeg is unavailable", false, nil)
+	}
+	s.log(ctx, slog.LevelInfo, "convert_stage", slog.String("stage", "start"), slog.String("url", req.URL), slog.String("format", strings.TrimSpace(req.Format)))
+	format := normalizeConvertFormat(req.Format, req.AudioOnly)
+	filename := sanitizeConvertOutputName(req.Filename, format)
+	convertRoot, err := runtimepaths.EnsureSubdir("conversions")
+	if err != nil {
+		return nil, extract.WrapCode(extract.KindInternal, "convert_output_create_failed", "failed to create output file", false, err)
+	}
+	file, err := os.CreateTemp(convertRoot, "convert-*")
+	if err != nil {
+		return nil, extract.WrapCode(extract.KindInternal, "convert_output_create_failed", "failed to create output file", false, err)
+	}
+	outputPath := file.Name() + "." + format
+	_ = file.Close()
+	_ = os.Remove(file.Name())
+	args := buildConvertFFmpegArgs(req, format, outputPath)
+	cmd := exec.CommandContext(ctx, s.ffmpegPath, args...)
+	cmd.Env = procenv.MinimalEnv()
+	if output, err := cmd.CombinedOutput(); err != nil {
+		_ = os.Remove(outputPath)
+		s.log(ctx, slog.LevelWarn, "convert_stage", slog.String("stage", "command_failed"), slog.String("url", req.URL), slog.String("error", strings.TrimSpace(string(output))))
+		return nil, extract.WrapCode(extract.KindConvertFailed, "convert_command_failed", strings.TrimSpace(string(output)), false, err)
+	}
+	info, err := os.Stat(outputPath)
+	if err != nil {
+		return nil, extract.WrapCode(extract.KindInternal, "convert_output_missing", "converted output not found", false, err)
+	}
+	if err := s.verifyConvertedOutput(ctx, outputPath, req.AudioOnly || isAudioFormat(format)); err != nil {
+		_ = os.Remove(outputPath)
+		return nil, err
+	}
+	s.log(ctx, slog.LevelInfo, "convert_stage", slog.String("stage", "completed"), slog.String("url", req.URL), slog.String("format", format), slog.Int64("bytes", info.Size()))
+	return &ConvertResult{FilePath: outputPath, Filename: filename, ContentType: convertContentTypeFromFormat(format), ContentBytes: info.Size()}, nil
+}
+
+func (s *Converter) verifyConvertedOutput(ctx context.Context, path string, audioOnly bool) error {
+	if s == nil || s.ffprobePath == "" || strings.TrimSpace(path) == "" {
+		return nil
+	}
+	cmd := exec.CommandContext(ctx, s.ffprobePath, "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", path)
+	cmd.Env = procenv.MinimalEnv()
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return extract.WrapCode(extract.KindConvertFailed, "convert_validation_failed", strings.TrimSpace(string(output)), false, err)
+	}
+	var probe convertProbeResult
+	if err := json.Unmarshal(output, &probe); err != nil {
+		return extract.WrapCode(extract.KindConvertFailed, "convert_validation_failed", "invalid ffprobe output", false, err)
+	}
+	return validateConvertProbeStreams(probe, audioOnly)
+}
+
+func validateConvertProbeStreams(probe convertProbeResult, audioOnly bool) error {
+	hasAudio := false
+	hasVideo := false
+	for _, stream := range probe.Streams {
+		switch strings.TrimSpace(stream.CodecType) {
+		case "audio":
+			hasAudio = true
+		case "video":
+			hasVideo = true
+		}
+	}
+	if audioOnly {
+		if !hasAudio {
+			return extract.WrapCode(extract.KindConvertFailed, "convert_validation_missing_audio", "converted output is missing audio", false, nil)
+		}
+		return nil
+	}
+	if !hasVideo {
+		return extract.WrapCode(extract.KindConvertFailed, "convert_validation_missing_video", "converted output is missing video", false, nil)
+	}
+	return nil
+}
+
+func isAudioFormat(format string) bool {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "mp3", "m4a", "aac", "opus", "ogg", "wav", "flac":
+		return true
+	default:
+		return false
+	}
+}
+
+func buildConvertFFmpegArgs(req ConvertRequest, format, outputPath string) []string {
+	args := []string{"-hide_banner", "-loglevel", "error"}
+	if ua := strings.TrimSpace(req.UserAgent); ua != "" {
+		args = append(args, "-user_agent", ua)
+	}
+	if cookie := strings.TrimSpace(req.CookieHeader); cookie != "" {
+		args = append(args, "-headers", fmt.Sprintf("Cookie: %s\r\n", cookie))
+	}
+	args = append(args, "-i", req.URL)
+	if req.AudioOnly || format == "mp3" || format == "m4a" || format == "aac" || format == "opus" {
+		args = append(args, "-vn")
+		switch format {
+		case "m4a", "aac":
+			args = append(args, "-c:a", "aac", "-b:a", "192k")
+		case "opus":
+			args = append(args, "-c:a", "libopus", "-b:a", "128k")
+		default:
+			args = append(args, "-c:a", "libmp3lame", "-q:a", "0")
+		}
+	} else {
+		switch format {
+		case "webm":
+			args = append(args, "-c:v", "libvpx-vp9", "-c:a", "libopus")
+		case "mkv":
+			args = append(args, "-c", "copy")
+		default:
+			args = append(args, "-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart")
+		}
+	}
+	args = append(args, "-f", ffmpegMuxerForFormat(format), outputPath)
+	return args
+}
+
+func normalizeConvertFormat(value string, audioOnly bool) string {
+	format := strings.ToLower(strings.TrimSpace(value))
+	if format == "" {
+		if audioOnly {
+			return "mp3"
+		}
+		return "mp4"
+	}
+	return format
+}
+
+func sanitizeConvertOutputName(name string, format string) string {
+	base := extract.SanitizeFilename(name, "converted")
+	return extract.EnsureFilenameExtension(base, format)
+}
+
+func convertContentTypeFromFormat(format string) string {
+	if value := mime.TypeByExtension("." + format); value != "" {
+		return value
+	}
+	switch format {
+	case "mp3":
+		return "audio/mpeg"
+	case "m4a", "aac":
+		return "audio/mp4"
+	case "opus":
+		return "audio/ogg"
+	case "webm":
+		return "video/webm"
+	case "mkv":
+		return "video/x-matroska"
+	default:
+		return "video/mp4"
+	}
+}
+
+func ffmpegMuxerForFormat(format string) string {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "m4a":
+		return "ipod"
+	case "aac":
+		return "adts"
+	default:
+		return strings.ToLower(strings.TrimSpace(format))
+	}
 }
 
 func NewMerger(dl *Downloader, ytdlpBinary string, sourceExtractor SourceExtractor, maxOutputBytes int64, maxDuration time.Duration, loggers ...*slog.Logger) *Merger {
@@ -92,7 +308,7 @@ func NewMerger(dl *Downloader, ytdlpBinary string, sourceExtractor SourceExtract
 	}
 	workspaceRoot := runtimepaths.Subdir("workspaces")
 	_ = os.MkdirAll(workspaceRoot, 0o755)
-	return &Merger{ffmpegPath: ffmpegPath, ffprobePath: ffprobePath, downloader: dl, ytdlpPath: ytdlpPath, metadata: metadata, extractor: sourceExtractor, logger: newMergeLogger(loggers...), maxOutputBytes: maxOutputBytes, maxDuration: maxDuration, workspaceRoot: workspaceRoot, workspaceTTL: 30 * time.Minute}
+	return &Merger{ffmpegPath: ffmpegPath, ffprobePath: ffprobePath, downloader: dl, ytdlpPath: ytdlpPath, metadata: metadata, extractor: sourceExtractor, logger: fallbackLogger(loggers...), maxOutputBytes: maxOutputBytes, maxDuration: maxDuration, workspaceRoot: workspaceRoot, workspaceTTL: 30 * time.Minute}
 }
 
 func (s *Merger) Merge(ctx context.Context, req MergeRequest) (*MergeResult, error) {
@@ -115,28 +331,19 @@ func (s *Merger) Merge(ctx context.Context, req MergeRequest) (*MergeResult, err
 	format := normalizeMergeFormat(req.Format)
 	filename := sanitizeMergeOutputName(req.Filename, format)
 	videoResult, audioResult, err := s.downloader.DownloadPair(ctx,
-		DownloadRequest{URL: req.VideoURL, Filename: "video-source", UserAgent: req.UserAgent, CookieHeader: cookieForExplicitPairSource(req.CookieHeader, req.VideoURL, req.AudioURL)},
-		DownloadRequest{URL: req.AudioURL, Filename: "audio-source", UserAgent: req.UserAgent, CookieHeader: cookieForExplicitPairSource(req.CookieHeader, req.AudioURL, req.VideoURL)},
+		DownloadRequest{URL: req.VideoURL, Filename: "video-source", UserAgent: req.UserAgent, CookieHeader: netutil.CookieForSameHost(req.CookieHeader, req.VideoURL, req.AudioURL)},
+		DownloadRequest{URL: req.AudioURL, Filename: "audio-source", UserAgent: req.UserAgent, CookieHeader: netutil.CookieForSameHost(req.CookieHeader, req.AudioURL, req.VideoURL)},
 	)
 	if err != nil {
 		return nil, err
 	}
-	s.log(ctx, slog.LevelInfo, "merge_stage", slog.String("stage", "explicit_pair_downloaded"), slog.String("video_url", req.VideoURL), slog.String("audio_url", req.AudioURL))
 	defer downloaderCleanup(videoResult)
 	defer downloaderCleanup(audioResult)
 	outputPath, info, err := s.mergeLocalFiles(ctx, videoResult.FilePath, audioResult.FilePath, format)
 	if err != nil {
 		return nil, err
 	}
-	s.log(ctx, slog.LevelInfo, "merge_stage", slog.String("stage", "explicit_pair_completed"), slog.Int64("bytes", info.Size()))
-	return &MergeResult{
-		FilePath:           outputPath,
-		Filename:           filename,
-		ContentType:        mergeContentTypeFromFormat(format),
-		ContentBytes:       info.Size(),
-		SelectionMode:      "explicit_pair",
-		SelectedSourceURLs: []string{req.VideoURL, req.AudioURL},
-	}, nil
+	return &MergeResult{FilePath: outputPath, Filename: filename, ContentType: mergeContentTypeFromFormat(format), ContentBytes: info.Size(), SelectionMode: "explicit_pair", SelectedSourceURLs: []string{req.VideoURL, req.AudioURL}}, nil
 }
 
 func (s *Merger) mergeFromSource(ctx context.Context, req MergeRequest) (*MergeResult, error) {
@@ -163,7 +370,6 @@ func (s *Merger) mergeFromSource(ctx context.Context, req MergeRequest) (*MergeR
 	if err != nil {
 		return nil, err
 	}
-	s.log(ctx, slog.LevelInfo, "select_stage", slog.String("stage", "selected"), slog.String("mode", selection.Mode), slog.Any("selected_format_ids", selection.SelectedIDs), slog.String("platform", result.Platform), slog.String("quality", req.Quality))
 	tmpDir, err := s.workspaceDir(req, selection)
 	if err != nil {
 		return nil, extract.WrapCode(extract.KindInternal, "merge_workspace_create_failed", "failed to create temp dir", false, err)
@@ -171,7 +377,6 @@ func (s *Merger) mergeFromSource(ctx context.Context, req MergeRequest) (*MergeR
 	if selection.Mode == "progressive" {
 		if err := s.preflightCandidate(ctx, selection.Video, req); err != nil {
 			if strings.TrimSpace(selection.Video.FormatID) != "" {
-				s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "direct_preflight_failed_fallback"), slog.String("format_id", selection.Video.FormatID), slog.String("error", err.Error()))
 				selection.Video.IsProgressive = false
 				selection.Mode = "fallback"
 			} else {
@@ -185,7 +390,6 @@ func (s *Merger) mergeFromSource(ctx context.Context, req MergeRequest) (*MergeR
 			_ = os.RemoveAll(tmpDir)
 			return nil, err
 		}
-		s.log(ctx, slog.LevelInfo, "merge_stage", slog.String("stage", "progressive_downloaded"), slog.String("artifact", artifact.Path))
 		if err := s.verifyMediaArtifact(ctx, artifact.Path, true, true); err != nil {
 			_ = os.RemoveAll(tmpDir)
 			return nil, err
@@ -203,7 +407,6 @@ func (s *Merger) mergeFromSource(ctx context.Context, req MergeRequest) (*MergeR
 			_ = os.RemoveAll(tmpDir)
 			return nil, err
 		}
-		s.log(ctx, slog.LevelInfo, "merge_stage", slog.String("stage", "progressive_completed"), slog.Int64("bytes", info.Size()))
 		return &MergeResult{FilePath: artifact.Path, Filename: filename, ContentType: mergeContentTypeFromFormat(format), ContentBytes: info.Size(), SelectionMode: selection.Mode, DownloadMethod: artifact.Method, SelectedFormatIDs: selection.SelectedIDs, SelectedSourceURLs: collectSelectionURLs(selection)}, nil
 	}
 	if s.ffmpegPath == "" {
@@ -215,9 +418,8 @@ func (s *Merger) mergeFromSource(ctx context.Context, req MergeRequest) (*MergeR
 		_ = os.RemoveAll(tmpDir)
 		return nil, err
 	}
-	videoPath, audioPath := videoArtifact.Path, audioArtifact.Path
 	outputPath := filepath.Join(tmpDir, filename)
-	if _, err := s.runFFmpegMerge(ctx, videoPath, audioPath, format, outputPath); err != nil {
+	if _, err := s.runFFmpegMerge(ctx, videoArtifact.Path, audioArtifact.Path, format, outputPath); err != nil {
 		_ = os.RemoveAll(tmpDir)
 		return nil, err
 	}
@@ -238,7 +440,6 @@ func (s *Merger) mergeFromSource(ctx context.Context, req MergeRequest) (*MergeR
 		_ = os.RemoveAll(tmpDir)
 		return nil, err
 	}
-	s.log(ctx, slog.LevelInfo, "merge_stage", slog.String("stage", "completed"), slog.Int64("bytes", info.Size()), slog.Any("selected_format_ids", selection.SelectedIDs))
 	return &MergeResult{FilePath: outputPath, Filename: filename, ContentType: mergeContentTypeFromFormat(format), ContentBytes: info.Size(), SelectionMode: selection.Mode, DownloadMethod: joinDownloadMethods(videoArtifact.Method, audioArtifact.Method), SelectedFormatIDs: selection.SelectedIDs, SelectedSourceURLs: collectSelectionURLs(selection)}, nil
 }
 
@@ -275,16 +476,13 @@ func (s *Merger) mergeLocalFiles(ctx context.Context, videoPath, audioPath, form
 func (s *Merger) runFFmpegMerge(ctx context.Context, videoPath, audioPath, format, outputPath string) ([]byte, error) {
 	var output []byte
 	for attempt := 0; attempt < 2; attempt++ {
-		s.log(ctx, slog.LevelInfo, "merge_stage", slog.String("stage", "ffmpeg_attempt"), slog.Int("attempt", attempt+1), slog.String("output", outputPath))
 		_ = os.Remove(outputPath)
 		cmd := exec.CommandContext(ctx, s.ffmpegPath, buildFFmpegArgs(videoPath, audioPath, format, outputPath)...)
-		cmd.Env = mergeMinimalEnv()
+		cmd.Env = procenv.MinimalEnv()
 		output, _ = cmd.CombinedOutput()
 		if cmd.ProcessState != nil && cmd.ProcessState.Success() {
-			s.log(ctx, slog.LevelInfo, "merge_stage", slog.String("stage", "ffmpeg_completed"), slog.Int("attempt", attempt+1), slog.String("output", outputPath))
 			return output, nil
 		}
-		s.log(ctx, slog.LevelWarn, "merge_stage", slog.String("stage", "ffmpeg_failed"), slog.Int("attempt", attempt+1), slog.String("error", strings.TrimSpace(string(output))))
 	}
 	trimmed := strings.TrimSpace(string(output))
 	if trimmed == "" {
@@ -299,37 +497,32 @@ func (s *Merger) downloadCandidate(ctx context.Context, pageURL, outputBase stri
 	}
 	if s.canReuseWorkspace(req) {
 		if existing := existingOutputPath(outputBase); existing != "" {
-			s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "reuse_existing"), slog.String("artifact", existing))
 			return &downloadedArtifact{Path: existing, Method: "reuse_existing"}, nil
 		}
 	}
 	if s.shouldUseDirectCandidate(candidate) {
 		if err := s.preflightCandidate(ctx, candidate, req); err != nil {
 			if strings.TrimSpace(candidate.FormatID) != "" {
-				s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "direct_preflight_failed_fallback"), slog.String("format_id", candidate.FormatID), slog.String("error", err.Error()))
 				return s.downloadWithYTDLP(ctx, pageURL, candidate.FormatID, outputBase, req, candidate)
 			}
 			return nil, err
 		}
-		s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "direct_source_download"), slog.String("source_url", candidate.URL), slog.String("quality", candidate.Quality), slog.String("protocol", candidate.Protocol))
 		if s.downloader == nil {
 			return nil, extract.WrapCode(extract.KindInternal, "downloader_unavailable", "downloader is unavailable", false, nil)
 		}
-		result, err := s.downloader.Download(ctx, DownloadRequest{URL: candidate.URL, Filename: filepath.Base(outputBase), UserAgent: req.UserAgent, CookieHeader: cookieForSource(req.CookieHeader, pageURL, candidate.URL), Referer: candidate.Referer, Origin: candidate.Origin, TempRoot: filepath.Dir(outputBase)})
+		result, err := s.downloader.Download(ctx, DownloadRequest{URL: candidate.URL, Filename: filepath.Base(outputBase), UserAgent: req.UserAgent, CookieHeader: netutil.CookieForSameHost(req.CookieHeader, pageURL, candidate.URL), Referer: candidate.Referer, Origin: candidate.Origin, TempRoot: filepath.Dir(outputBase)})
 		if err != nil {
 			return nil, err
 		}
 		return &downloadedArtifact{Path: result.FilePath, Method: result.Method}, nil
 	}
 	if strings.TrimSpace(candidate.FormatID) != "" {
-		s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "ytdlp_format_download"), slog.String("format_id", candidate.FormatID), slog.String("quality", candidate.Quality), slog.String("container", candidate.Container))
 		return s.downloadWithYTDLP(ctx, pageURL, candidate.FormatID, outputBase, req, candidate)
 	}
-	s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "direct_source_download"), slog.String("source_url", candidate.URL), slog.String("quality", candidate.Quality))
 	if s.downloader == nil {
 		return nil, extract.WrapCode(extract.KindInternal, "downloader_unavailable", "downloader is unavailable", false, nil)
 	}
-	result, err := s.downloader.Download(ctx, DownloadRequest{URL: candidate.URL, Filename: filepath.Base(outputBase), UserAgent: req.UserAgent, CookieHeader: cookieForSource(req.CookieHeader, pageURL, candidate.URL), Referer: candidate.Referer, Origin: candidate.Origin, TempRoot: filepath.Dir(outputBase)})
+	result, err := s.downloader.Download(ctx, DownloadRequest{URL: candidate.URL, Filename: filepath.Base(outputBase), UserAgent: req.UserAgent, CookieHeader: netutil.CookieForSameHost(req.CookieHeader, pageURL, candidate.URL), Referer: candidate.Referer, Origin: candidate.Origin, TempRoot: filepath.Dir(outputBase)})
 	if err != nil {
 		return nil, err
 	}
@@ -340,7 +533,7 @@ func (s *Merger) preflightCandidate(ctx context.Context, candidate *Candidate, r
 	if candidate == nil || s.downloader == nil || !s.shouldUseDirectCandidate(candidate) {
 		return nil
 	}
-	_, err := s.downloader.Preflight(ctx, DownloadRequest{URL: candidate.URL, Filename: "preflight", UserAgent: req.UserAgent, CookieHeader: cookieForSource(req.CookieHeader, req.URL, candidate.URL), Referer: candidate.Referer, Origin: candidate.Origin})
+	_, err := s.downloader.Preflight(ctx, DownloadRequest{URL: candidate.URL, Filename: "preflight", UserAgent: req.UserAgent, CookieHeader: netutil.CookieForSameHost(req.CookieHeader, req.URL, candidate.URL), Referer: candidate.Referer, Origin: candidate.Origin})
 	return err
 }
 
@@ -351,51 +544,11 @@ func (s *Merger) extractFromSource(ctx context.Context, rawURL, cookie string) (
 	return s.metadata.Extract(ctx, rawURL, extract.ExtractOptions{CookieHeader: cookie, UseAuth: strings.TrimSpace(cookie) != ""})
 }
 
-func cookieForSource(cookieHeader string, pageURL string, sourceURL string) string {
-	if strings.TrimSpace(cookieHeader) == "" {
-		return ""
-	}
-	pageHost := sourceHost(pageURL)
-	sourceHost := sourceHost(sourceURL)
-	if pageHost == "" || sourceHost == "" || !strings.EqualFold(pageHost, sourceHost) {
-		return ""
-	}
-	return cookieHeader
-}
-
-func cookieForExplicitPairSource(cookieHeader string, currentURL string, peerURL string) string {
-	if strings.TrimSpace(cookieHeader) == "" {
-		return ""
-	}
-	currentHost := hostFromRawURL(currentURL)
-	peerHost := hostFromRawURL(peerURL)
-	if currentHost == "" || peerHost == "" || !strings.EqualFold(currentHost, peerHost) {
-		return ""
-	}
-	return cookieHeader
-}
-
-func hostFromRawURL(rawURL string) string {
-	parsed, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil {
-		return ""
-	}
-	return strings.ToLower(strings.TrimSpace(parsed.Hostname()))
-}
-
-func sourceHost(rawURL string) string {
-	parsed, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil {
-		return ""
-	}
-	return strings.ToLower(strings.TrimSpace(parsed.Hostname()))
-}
-
 func (s *Merger) downloadWithYTDLP(ctx context.Context, rawURL string, selectorValue string, outputBase string, req MergeRequest, candidate *Candidate) (*downloadedArtifact, error) {
 	outputTemplate := outputBase + ".%(ext)s"
 	args := buildYTDLPDownloadArgs(rawURL, selectorValue, outputTemplate, req, candidate)
 	cmd := exec.CommandContext(ctx, s.ytdlpPath, args...)
-	cmd.Env = mergeMinimalEnv()
+	cmd.Env = procenv.MinimalEnv()
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		trimmed := strings.TrimSpace(string(output))
@@ -404,7 +557,6 @@ func (s *Merger) downloadWithYTDLP(ctx context.Context, rawURL string, selectorV
 		}
 		return nil, extract.WrapCode(extract.KindDownloadFailed, "download_command_failed", trimmed, true, err)
 	}
-	s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "ytdlp_download_completed"), slog.String("selector", selectorValue), slog.String("output_base", outputBase))
 	matches, err := filepath.Glob(outputBase + ".*")
 	if err != nil || len(matches) == 0 {
 		return nil, extract.WrapCode(extract.KindInternal, "download_output_missing", "downloaded output not found", false, err)
@@ -526,7 +678,7 @@ func (s *Merger) verifyMediaArtifact(ctx context.Context, path string, expectVid
 		return nil
 	}
 	cmd := exec.CommandContext(ctx, s.ffprobePath, "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", path)
-	cmd.Env = mergeMinimalEnv()
+	cmd.Env = procenv.MinimalEnv()
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		trimmed := strings.TrimSpace(string(output))
@@ -567,7 +719,7 @@ func (s *Merger) validateRequestedQuality(ctx context.Context, path string, requ
 		return nil
 	}
 	cmd := exec.CommandContext(ctx, s.ffprobePath, "-v", "error", "-show_entries", "stream=codec_type,width,height", "-of", "json", path)
-	cmd.Env = mergeMinimalEnv()
+	cmd.Env = procenv.MinimalEnv()
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return nil
@@ -636,17 +788,6 @@ func downloaderCleanup(result *DownloadResult) {
 		return
 	}
 	_ = cleanupResult(result)
-}
-
-func mergeMinimalEnv() []string {
-	keys := []string{"PATH", "SYSTEMROOT", "WINDIR", "HOME", "TMP", "TEMP"}
-	env := make([]string, 0, len(keys))
-	for _, key := range keys {
-		if value, ok := os.LookupEnv(key); ok && value != "" {
-			env = append(env, key+"="+value)
-		}
-	}
-	return env
 }
 
 func collectSelectionURLs(selection *Selection) []string {
@@ -740,11 +881,12 @@ func (s *Merger) validateDuration(result *extract.Result) error {
 	return nil
 }
 
-func newMergeLogger(loggers ...*slog.Logger) *slog.Logger {
-	if len(loggers) > 0 && loggers[0] != nil {
-		return loggers[0]
+func (s *Converter) log(ctx context.Context, level slog.Level, message string, attrs ...slog.Attr) {
+	if s == nil || s.logger == nil {
+		return
 	}
-	return slog.New(slog.NewJSONHandler(mergeDiscardWriter{}, nil))
+	attrs = append([]slog.Attr{slog.String("request_id", middleware.FromContext(ctx))}, attrs...)
+	s.logger.LogAttrs(ctx, level, message, attrs...)
 }
 
 func (s *Merger) log(ctx context.Context, level slog.Level, message string, attrs ...slog.Attr) {
@@ -754,7 +896,3 @@ func (s *Merger) log(ctx context.Context, level slog.Level, message string, attr
 	attrs = append([]slog.Attr{slog.String("request_id", middleware.FromContext(ctx))}, attrs...)
 	s.logger.LogAttrs(ctx, level, message, attrs...)
 }
-
-type mergeDiscardWriter struct{}
-
-func (mergeDiscardWriter) Write(p []byte) (int, error) { return len(p), nil }

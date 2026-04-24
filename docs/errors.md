@@ -56,6 +56,7 @@ All errors use this shape:
 | `job_type_invalid` | `invalid_input` | no | async job type is not one of `download`, `convert`, `merge` |
 | `cookie_too_large` | `invalid_input` | no | cookie header exceeds allowed size |
 | `blocked_destination` | `invalid_input` | no | URL blocked by SSRF or platform policy |
+| `blocked_mirror_worker` | `invalid_input` | no | URL host points to a blocked Cloudflare Worker mirror host |
 | `output_too_large` | `invalid_input` | no | sync output exceeds configured output size limit |
 | `media_duration_exceeded` | `invalid_input` | no | extracted media duration exceeds configured limit |
 | `cookie_host_invalid` | `invalid_input` | no | request URL host is invalid for cookie use |

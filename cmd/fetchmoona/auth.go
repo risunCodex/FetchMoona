@@ -1,19 +1,72 @@
 package main
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"fetchmoona/internal/api"
 	apimiddleware "fetchmoona/internal/api/middleware"
 	"fetchmoona/internal/auth"
 	"fetchmoona/internal/config"
+	"fetchmoona/internal/netutil"
 )
 
-const webBootstrapHeader = "X-Web-Key"
+type fixedWindowLimiter struct {
+	mu      sync.Mutex
+	limit   int
+	window  time.Duration
+	entries map[string]fixedWindowEntry
+}
+
+type fixedWindowEntry struct {
+	count      int
+	windowEnds time.Time
+}
+
+func newFixedWindowLimiter(limit int, window time.Duration) *fixedWindowLimiter {
+	if limit <= 0 || window <= 0 {
+		return nil
+	}
+	return &fixedWindowLimiter{limit: limit, window: window, entries: make(map[string]fixedWindowEntry)}
+}
+
+func (l *fixedWindowLimiter) Allow(key string, now time.Time) bool {
+	if l == nil || strings.TrimSpace(key) == "" {
+		return true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for existingKey, entry := range l.entries {
+		if now.After(entry.windowEnds) {
+			delete(l.entries, existingKey)
+		}
+	}
+	entry, ok := l.entries[key]
+	if !ok || now.After(entry.windowEnds) {
+		l.entries[key] = fixedWindowEntry{count: 1, windowEnds: now.Add(l.window)}
+		return true
+	}
+	if entry.count >= l.limit {
+		return false
+	}
+	entry.count++
+	l.entries[key] = entry
+	return true
+}
+
+var clientIPFromRequest = netutil.ClientIP
+
+const (
+	webBootstrapHeader           = "X-Web-Key"
+	cloudflareWorkerHeader       = "CF-Worker"
+	minimumBootstrapSecretLength = 16
+)
 
 type authMode struct {
 	EnableJWT    bool
@@ -37,6 +90,9 @@ func resolveAuthMode(cfg config.AuthConfig) (authMode, error) {
 	}
 	if mode.EnableJWT && strings.TrimSpace(cfg.WebBootstrapSecret) == "" {
 		return mode, fmt.Errorf("JWT_SECRET requires WEB_BOOTSTRAP_SECRET")
+	}
+	if mode.EnableJWT && len(strings.TrimSpace(cfg.WebBootstrapSecret)) < minimumBootstrapSecretLength {
+		return mode, fmt.Errorf("WEB_BOOTSTRAP_SECRET must be at least %d characters", minimumBootstrapSecretLength)
 	}
 	if mode.EnableJWT && cfg.JWTExpiry <= 0 {
 		return mode, fmt.Errorf("JWT_EXPIRY must be positive when JWT auth is enabled")
@@ -77,13 +133,14 @@ func setupAuthRoutes(cfg config.Config, baseHandler http.Handler) (http.Handler,
 
 	root := http.NewServeMux()
 	root.Handle("/", baseHandler)
-	webSessionLimiter := newFixedWindowLimiter(cfg.Auth.WebSessionRateLimit, cfg.Auth.WebSessionRateWindow)
+	webSessionIPLimiter := newFixedWindowLimiter(cfg.Auth.WebSessionRateLimit, cfg.Auth.WebSessionRateWindow)
+	webSessionClientLimiter := newFixedWindowLimiter(cfg.Auth.WebSessionRateLimit, cfg.Auth.WebSessionRateWindow)
 
 	if mode.EnableAPIKey {
 		root.Handle("/api/v1/", auth.APIKeyMiddleware(keyStore)(withRoutePrefix(baseHandler, "/api/v1", "/api/v1")))
 	}
 	if mode.EnableJWT {
-		root.HandleFunc("POST /api/web/session", handleSessionBootstrap(jwtAuth, cfg.Auth.WebBootstrapSecret, webSessionLimiter))
+		root.HandleFunc("POST /api/web/session", handleSessionBootstrap(jwtAuth, cfg.Auth.WebBootstrapSecret, webSessionIPLimiter, webSessionClientLimiter))
 		root.Handle("/api/web/", auth.JWTMiddleware(jwtAuth)(withRoutePrefix(baseHandler, "/api/web", "/api/v1")))
 	}
 
@@ -120,18 +177,31 @@ func normalizePrefix(prefix string) string {
 	return prefix
 }
 
-func handleSessionBootstrap(jwtAuth *auth.JWTAuthenticator, bootstrapSecret string, limiter *fixedWindowLimiter) http.HandlerFunc {
+func handleSessionBootstrap(jwtAuth *auth.JWTAuthenticator, bootstrapSecret string, ipLimiter, clientLimiter *fixedWindowLimiter) http.HandlerFunc {
+	expectedSecret := strings.TrimSpace(bootstrapSecret)
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeSessionError(w, r, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
 			return
 		}
-		if strings.TrimSpace(r.Header.Get(webBootstrapHeader)) != strings.TrimSpace(bootstrapSecret) {
-			writeSessionError(w, r, http.StatusUnauthorized, "invalid_web_key", "invalid web bootstrap key")
+		if strings.TrimSpace(r.Header.Get(cloudflareWorkerHeader)) != "" {
+			slog.Warn("session_bootstrap_blocked", "reason", "cloudflare_worker_header", "client_ip", clientIPFromRequest(r))
+			writeSessionError(w, r, http.StatusForbidden, "blocked_cf_worker_request", "request source is blocked")
 			return
 		}
-		if !limiter.Allow(clientIPFromRequest(r), time.Now()) {
+
+		clientIP := clientIPFromRequest(r)
+		now := time.Now()
+		if !ipLimiter.Allow("ip:"+clientIP, now) {
+			slog.Warn("session_bootstrap_rate_limited", "scope", "ip", "client_ip", clientIP)
 			writeSessionError(w, r, http.StatusTooManyRequests, "web_session_rate_limited", "too many session bootstrap requests")
+			return
+		}
+
+		providedSecret := strings.TrimSpace(r.Header.Get(webBootstrapHeader))
+		if !constantTimeEquals(providedSecret, expectedSecret) {
+			slog.Warn("session_bootstrap_rejected", "reason", "invalid_web_key", "client_ip", clientIP)
+			writeSessionError(w, r, http.StatusUnauthorized, "invalid_web_key", "invalid web bootstrap key")
 			return
 		}
 
@@ -149,18 +219,34 @@ func handleSessionBootstrap(jwtAuth *auth.JWTAuthenticator, bootstrapSecret stri
 			writeSessionError(w, r, http.StatusBadRequest, "client_id_required", "client_id is required")
 			return
 		}
+		if !clientLimiter.Allow("client:"+clientIP+"|"+strings.ToLower(body.ClientID), now) {
+			slog.Warn("session_bootstrap_rate_limited", "scope", "ip_client", "client_ip", clientIP, "client_id", body.ClientID)
+			writeSessionError(w, r, http.StatusTooManyRequests, "web_session_rate_limited", "too many session bootstrap requests")
+			return
+		}
 
 		token, expiresIn, err := jwtAuth.CreateToken(body.ClientID)
 		if err != nil {
+			slog.Warn("session_bootstrap_rejected", "reason", sessionErrorCode(err), "client_ip", clientIP, "client_id", body.ClientID)
 			writeSessionError(w, r, http.StatusBadRequest, sessionErrorCode(err), err.Error())
 			return
 		}
+		slog.Info("session_bootstrap_issued", "client_ip", clientIP, "client_id", body.ClientID, "expires_in_seconds", expiresIn)
 
 		writeSessionSuccess(w, r, map[string]any{
 			"token":      token,
 			"expires_in": expiresIn,
 		})
 	}
+}
+
+func constantTimeEquals(provided, expected string) bool {
+	providedBytes := []byte(strings.TrimSpace(provided))
+	expectedBytes := []byte(strings.TrimSpace(expected))
+	if len(providedBytes) == 0 || len(providedBytes) != len(expectedBytes) {
+		return false
+	}
+	return subtle.ConstantTimeCompare(providedBytes, expectedBytes) == 1
 }
 
 func writeSessionSuccess(w http.ResponseWriter, r *http.Request, data any) {

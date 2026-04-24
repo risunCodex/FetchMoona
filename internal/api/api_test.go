@@ -17,6 +17,7 @@ import (
 
 	"fetchmoona/internal/extract"
 	"fetchmoona/internal/media"
+	"fetchmoona/internal/netutil"
 	"fetchmoona/internal/storage"
 )
 
@@ -602,8 +603,169 @@ func TestDownloadEndpointUsesConvertForHLSAudioSource(t *testing.T) {
 }
 
 func TestCookieForDirectSourceStripsCrossHostCookie(t *testing.T) {
-	if got := cookieForDirectSource("sid=1", "https://soundcloud.com/demo/track", "https://cdn.example.com/audio.mp3"); got != "" {
-		t.Fatalf("cookieForDirectSource() = %q", got)
+	if got := netutil.CookieForSameHost("sid=1", "https://soundcloud.com/demo/track", "https://cdn.example.com/audio.mp3"); got != "" {
+		t.Fatalf("CookieForSameHost() = %q", got)
+	}
+}
+
+func TestEnvelopeShapeOnSuccess(t *testing.T) {
+	router := NewRouter(slog.New(slog.NewTextHandler(bytes.NewBuffer(nil), nil)), extractStub{}, nil, nil, nil, RouterOptions{Health: HealthOptions{}})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/extract", bytes.NewBufferString(`{"url":"https://example.com"}`))
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("json.Unmarshal() error = %v", err)
+	}
+	for _, field := range []string{"success", "response_time_ms", "data"} {
+		if _, ok := raw[field]; !ok {
+			t.Fatalf("missing required field %q in success envelope", field)
+		}
+	}
+	if _, ok := raw["error"]; ok {
+		t.Fatal("success envelope should not contain error field")
+	}
+}
+
+func TestEnvelopeShapeOnError(t *testing.T) {
+	router := NewRouter(slog.New(slog.NewTextHandler(bytes.NewBuffer(nil), nil)), nil, nil, nil, nil, RouterOptions{Health: HealthOptions{}})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/extract", bytes.NewBufferString(`{"url":"https://example.com"}`))
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("json.Unmarshal() error = %v", err)
+	}
+	for _, field := range []string{"success", "response_time_ms", "error"} {
+		if _, ok := raw[field]; !ok {
+			t.Fatalf("missing required field %q in error envelope", field)
+		}
+	}
+	var errObj struct {
+		Kind    string `json:"kind"`
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(raw["error"], &errObj); err != nil {
+		t.Fatalf("json.Unmarshal(error) = %v", err)
+	}
+	if errObj.Kind == "" || errObj.Code == "" || errObj.Message == "" {
+		t.Fatalf("error envelope missing kind/code/message: %+v", errObj)
+	}
+}
+
+func TestStableErrorCodes(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(bytes.NewBuffer(nil), nil))
+	nilRouter := NewRouter(logger, nil, nil, nil, nil, RouterOptions{Health: HealthOptions{}})
+	withExtract := NewRouter(logger, extractStub{}, nil, nil, nil, RouterOptions{Health: HealthOptions{}})
+	tests := []struct {
+		name     string
+		router   http.Handler
+		method   string
+		path     string
+		body     string
+		wantCode string
+		wantHTTP int
+	}{
+		{"extract_service_unavailable", nilRouter, http.MethodPost, "/api/v1/extract", `{"url":"https://example.com"}`, "extract_service_unavailable", 500},
+		{"invalid_request_body", withExtract, http.MethodPost, "/api/v1/extract", `{bad json`, "invalid_request_body", 400},
+		{"extract_url_required", withExtract, http.MethodPost, "/api/v1/extract", `{"url":""}`, "extract_url_required", 400},
+		{"cookie_too_large", withExtract, http.MethodPost, "/api/v1/extract", `{"url":"https://example.com","auth":{"cookie":"` + strings.Repeat("a", 16385) + `"}}`, "cookie_too_large", 400},
+		{"download_service_unavailable", nilRouter, http.MethodPost, "/api/v1/download", `{"url":"https://cdn.example.com/file.mp4"}`, "download_service_unavailable", 500},
+		{"job_service_unavailable", nilRouter, http.MethodPost, "/api/v1/jobs", `{"type":"download","url":"https://example.com/file.mp4"}`, "job_service_unavailable", 500},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(tt.method, tt.path, bytes.NewBufferString(tt.body))
+			rec := httptest.NewRecorder()
+			tt.router.ServeHTTP(rec, req)
+			if rec.Code != tt.wantHTTP {
+				t.Fatalf("status = %d, want %d", rec.Code, tt.wantHTTP)
+			}
+			var payload struct {
+				Success bool `json:"success"`
+				Error   struct {
+					Code string `json:"code"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+				t.Fatalf("json.Unmarshal() error = %v", err)
+			}
+			if payload.Success {
+				t.Fatal("expected unsuccessful response")
+			}
+			if payload.Error.Code != tt.wantCode {
+				t.Fatalf("error code = %q, want %q", payload.Error.Code, tt.wantCode)
+			}
+		})
+	}
+}
+
+func TestHealthEndpointEnvelopeShape(t *testing.T) {
+	router := NewRouter(slog.New(slog.NewTextHandler(bytes.NewBuffer(nil), nil)), nil, nil, nil, nil, RouterOptions{Health: HealthOptions{}})
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("json.Unmarshal() error = %v", err)
+	}
+	for _, field := range []string{"success", "response_time_ms", "data"} {
+		if _, ok := raw[field]; !ok {
+			t.Fatalf("missing required field %q", field)
+		}
+	}
+}
+
+func TestStatsEndpointEnvelopeShape(t *testing.T) {
+	router := NewRouter(slog.New(slog.NewTextHandler(bytes.NewBuffer(nil), nil)), nil, nil, nil, nil, RouterOptions{Health: HealthOptions{}})
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/stats", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	var payload struct {
+		Success        bool          `json:"success"`
+		ResponseTimeMS int64         `json:"response_time_ms"`
+		Data           statsResponse `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("json.Unmarshal() error = %v", err)
+	}
+	if !payload.Success {
+		t.Fatal("expected success response")
+	}
+}
+
+func TestMirrorWorkerBlockedErrorCode(t *testing.T) {
+	mirrorErr := errors.New("blocked mirror worker host")
+	router := NewRouter(slog.New(slog.NewTextHandler(bytes.NewBuffer(nil), nil)), extractStub{}, nil, nil, nil, RouterOptions{Security: SecurityOptions{Guard: guardStub{err: mirrorErr}}})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/extract", bytes.NewBufferString(`{"url":"https://mirror.workers.dev/video"}`))
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rec.Code)
+	}
+	var payload struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Error.Code != "blocked_mirror_worker" {
+		t.Fatalf("code = %q, want blocked_mirror_worker", payload.Error.Code)
 	}
 }
 
