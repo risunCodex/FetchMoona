@@ -5,6 +5,30 @@ All notable changes to Fetchmoona will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] - 2026-04-25
+
+### Added
+- **Backend Media Proxy** (`/api/v1/proxy`, `/api/web/proxy`)
+  - Supports **Range requests** for smooth media seeking in browsers
+  - SSRF protection via outbound guard
+  - CORS support for direct browser access
+- **Stream Profile Enum**: Consolidated media type detection into a unified `stream_profile` field (`audio_only`, `muxed_progressive`, etc.)
+
+### Changed
+- **Simplified JSON Schema** (Breaking Change)
+  - Flattened extraction response by removing nested `source` and `metadata` objects
+  - Consolidated all metadata and source information directly under the `data` object
+- **Downloader Engine**: Replaced `axel` with **`grab/v3`** (Pure Go)
+  - Full support for **resumable downloads**
+  - Better network recovery and progress reporting
+  - Removed `axel` dependency from Docker image
+
+### Improved
+- **YouTube Playback**: Explicitly marked format 18 (360p) and 22 (720p) as muxed progressive streams to allow direct playback without merging
+- **Logging**: Refined download stages (`Grab Download Start`, `Grab Download Complete`) for better visibility in server logs
+
+---
+
 ## [2.1.0] - 2026-04-11
 
 ### Added

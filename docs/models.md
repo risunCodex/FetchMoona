@@ -2,13 +2,7 @@
 
 ## Extract Response
 
-Top-level extract responses are shaped as:
-
-- `source`
-- `metadata`
-- `media`
-
-## Source
+The extraction response is flat and clean, with source and metadata consolidated under the `data` object:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -16,17 +10,14 @@ Top-level extract responses are shaped as:
 | `platform` | string | resolved platform name |
 | `extract_profile` | string | extraction path classification: `native` or `generic` |
 | `content_type` | string | normalized content classification such as `post`, `video`, `image`, or `audio` |
-
-## Metadata
-
-| Field | Type | Meaning |
-| --- | --- | --- |
 | `title` | string | extracted title if available |
 | `author` | object | extracted author metadata |
 | `engagement` | object | unified engagement counters |
-| `filename` | string | generated safe filename with extension and `_[DownAria]` branding suffix; Unicode scripts are preserved and reserved Windows device names are avoided |
+| `filename` | string | generated safe filename with extension and `_[DownAria]` branding suffix |
 | `thumbnail_url` | string | primary thumbnail when available |
-| `visibility` | string | extraction-auth hint; `private` means request cookies were used during extraction, otherwise responses default to `public` |
+| `visibility` | string | extraction-auth hint; `private` means request cookies were used |
+| `file_size_bytes` | integer | summed total size across all media items |
+| `media` | array | list of media items |
 
 ## Author
 
@@ -34,7 +25,6 @@ Top-level extract responses are shaped as:
 | --- | --- | --- |
 | `name` | string | display name |
 | `handle` | string | username or platform handle |
-| `url` | string | author/profile URL |
 
 ## Media Item
 
@@ -42,33 +32,22 @@ Top-level extract responses are shaped as:
 | --- | --- | --- |
 | `index` | integer | original media ordering |
 | `type` | string | `image`, `video`, or `audio` |
-| `filename` | string | per-media filename; multi-item posts use indexed filenames like `_01`, `_02`, ... |
+| `filename` | string | per-media filename |
 | `thumbnail_url` | string | media thumbnail |
-| `file_size_bytes` | integer | summed item size when one or more source sizes are known |
+| `file_size_bytes` | integer | summed item size from its sources |
 | `sources` | array | available media sources |
 
 ## Media Source
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `format_id` | string | extractor-specific format identifier |
 | `quality` | string | human-friendly quality label |
 | `url` | string | direct media/source URL |
-| `referer` | string | source page referer required for anti-hotlink downloads when applicable |
-| `origin` | string | source page origin header when applicable |
 | `mime_type` | string | response MIME type |
-| `protocol` | string | transport/protocol hint such as `https`, `m3u8`, `dash` |
-| `container` | string | media container such as `mp4`, `webm`, `m4a`, `jpg` |
-| `video_codec` | string | video codec if present |
-| `audio_codec` | string | audio codec if present |
-| `width` | integer | width in pixels |
-| `height` | integer | height in pixels |
-| `duration_seconds` | number | media duration in seconds |
-| `file_size_bytes` | integer | source size when known with enough confidence; omitted otherwise |
-| `has_audio` | boolean | source contains audio |
-| `has_video` | boolean | source contains video |
+| `file_size_bytes` | integer | source size when known |
+| `stream_profile` | string | enum: `image`, `audio_only`, `video_only_adaptive`, `video_only_progressive`, `muxed_progressive`, `muxed_adaptive` |
 | `is_progressive` | boolean | source contains muxed audio+video |
-| `needs_proxy` | boolean | source may require proxy handling |
+| `needs_merge` | boolean | source requires server-side merging or proxying |
 
 ## Async Job
 

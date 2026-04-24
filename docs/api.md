@@ -44,6 +44,7 @@ Public endpoints by default, or API-key protected when `API_KEYS_JSON` is config
 - `POST /api/v1/extract` - Extract media metadata
 - `POST /api/v1/download` - Download media (sync/async)
 - `POST /api/v1/merge` - Merge video + audio
+- `GET /api/v1/proxy` - Proxy media streams (supports Range)
 - `GET /api/v1/jobs/{id}` - Get job status
 - `GET /api/v1/jobs/{id}/artifact` - Download job artifact
 
@@ -54,6 +55,7 @@ Available when `JWT_SECRET`, `WEB_CLIENT_IDS`, and `WEB_BOOTSTRAP_SECRET` are co
 - `POST /api/web/extract` - Extract media metadata
 - `POST /api/web/download` - Download media (sync/async)
 - `POST /api/web/merge` - Merge video + audio
+- `GET /api/web/proxy` - Proxy media streams (supports Range)
 - `GET /api/web/jobs/{id}` - Get job status
 - `GET /api/web/jobs/{id}/artifact` - Download job artifact
 
@@ -150,14 +152,15 @@ Cookie support notes:
 
 Response highlights:
 
-- `source.url`
-- `source.platform`
-- `source.extract_profile`
-- `source.content_type`
-- `metadata.author`
-- `metadata.filename`
-- `metadata.engagement`
-- `metadata.thumbnail_url`
+- `url`
+- `platform`
+- `extract_profile`
+- `content_type`
+- `author`
+- `filename`
+- `engagement`
+- `thumbnail_url`
+- `file_size_bytes`
 - `media[]`
 - `media[].filename`
 - `media[].sources[]`
@@ -168,25 +171,19 @@ Notes:
 - `extract_profile` is `native` for platform-specific extractors and `generic` for universal `yt-dlp` extraction
 - `filename` is sanitized for attachment safety, supports Unicode scripts in JSON/download names, avoids reserved Windows device names, and always includes `_[DownAria]` before the extension
 - `media[].filename` is the final per-item filename; multi-item posts use indexed filenames such as `_01`, `_02`, etc.
-- extract responses are grouped into `source`, `metadata`, and `media` sections
-- `metadata.visibility` is an extraction-auth hint: requests that use cookies are reported as `private`; no-cookie extraction defaults to `public`
+- extract responses are flat and clean, with source and metadata consolidated under the `data` object
+- `visibility` is an extraction-auth hint: requests that use cookies are reported as `private`; no-cookie extraction defaults to `public`
 - all JSON envelopes include `response_time_ms`
 
 Important source fields:
 
-- `format_id`
 - `quality`
 - `url`
-- `referer`
-- `origin`
 - `mime_type`
-- `container`
-- `protocol`
-- `has_audio`
-- `has_video`
-- `is_progressive`
-- `duration_seconds`
 - `file_size_bytes`
+- `stream_profile`
+- `is_progressive`
+- `needs_merge`
 
 `file_size_bytes` on media sources means source size when the extractor can determine it confidently. It does not promise final artifact size.
 
@@ -465,28 +462,25 @@ Source URL:
   "success": true,
   "response_time_ms": 2900,
   "data": {
-    "source": {
-      "url": "https://www.tiktok.com/@purrinchu_/video/7530618880482413831",
-      "platform": "tiktok",
-      "extract_profile": "native",
-      "content_type": "video"
+    "url": "https://www.tiktok.com/@purrinchu_/video/7530618880482413831",
+    "platform": "tiktok",
+    "extract_profile": "native",
+    "content_type": "video",
+    "title": "mengeluarkan draft 💚 #baizhiwutheringwaves #baizhicosplay #cosplayers",
+    "author": {
+      "name": "purrinchu 💚",
+      "handle": "purrinchuu"
     },
-    "metadata": {
-      "title": "mengeluarkan draft 💚 #baizhiwutheringwaves #baizhicosplay #cosplayers",
-      "author": {
-        "name": "purrinchu 💚",
-        "handle": "purrinchuu"
-      },
-      "engagement": {
-        "views": 17973,
-        "likes": 4792,
-        "comments": 36,
-        "shares": 119
-      },
-      "filename": "purrinchuu_mengeluarkan_draft_baizhiwutheringwaves_baizhicosplay_cosplayers_01a7c8_[DownAria].mp4",
-      "thumbnail_url": "https://p19-common-sign.tiktokcdn-us.com/.../feed_cover",
-      "visibility": "public"
+    "engagement": {
+      "views": 17973,
+      "likes": 4792,
+      "comments": 36,
+      "shares": 119
     },
+    "filename": "purrinchuu_mengeluarkan_draft_baizhiwutheringwaves_baizhicosplay_cosplayers_01a7c8_[DownAria].mp4",
+    "thumbnail_url": "https://p19-common-sign.tiktokcdn-us.com/.../feed_cover",
+    "visibility": "public",
+    "file_size_bytes": 1827556,
     "media": [
       {
         "index": 0,
@@ -495,19 +489,13 @@ Source URL:
         "file_size_bytes": 1827556,
         "sources": [
           {
-            "format_id": "hd",
             "quality": "hd",
             "url": "https://v16m-default.tiktokcdn-us.com/...",
-            "referer": "https://www.tiktok.com/@purrinchu_/video/7530618880482413831",
-            "origin": "https://www.tiktok.com",
             "mime_type": "video/mp4",
-            "protocol": "https",
-            "container": "mp4",
-            "duration_seconds": 11,
             "file_size_bytes": 1827556,
-            "has_audio": true,
-            "has_video": true,
-            "is_progressive": true
+            "stream_profile": "muxed_progressive",
+            "is_progressive": true,
+            "needs_merge": false
           }
         ]
       }
