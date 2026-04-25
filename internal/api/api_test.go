@@ -543,6 +543,19 @@ func TestDownloadRejectsAmbiguousURLAndPairRequest(t *testing.T) {
 	}
 }
 
+func TestMergeCookieHeaderUsesExplicitPairHosts(t *testing.T) {
+	request := MediaRequest{VideoURL: "https://cdn.example.com/video.mp4", AudioURL: "https://cdn.example.com/audio.m4a"}
+	request.Auth.Cookie = "sid=1"
+	if got := mergeCookieHeader(request); got != "sid=1" {
+		t.Fatalf("cookie = %q, want sid=1", got)
+	}
+
+	request.AudioURL = "https://other.example.com/audio.m4a"
+	if got := mergeCookieHeader(request); got != "" {
+		t.Fatalf("cookie = %q, want empty for cross-host explicit pair", got)
+	}
+}
+
 func TestJobRejectsAmbiguousURLAndPairRequest(t *testing.T) {
 	artifactStore, err := storage.NewArtifactStore(filepath.Join(t.TempDir(), "artifacts"), time.Minute, 0)
 	if err != nil {

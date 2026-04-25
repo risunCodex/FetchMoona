@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"fetchmoona/internal/extract"
@@ -360,7 +359,7 @@ func createAsyncJob(options RouterOptions, extractSvc ExtractService, downloadSv
 				return nil, storage.JobMetadata{}, jobError(err)
 			}
 			if err := validateOutputSize(result.ContentBytes, options.Security.MaxOutputBytes); err != nil {
-				_ = os.RemoveAll(filepath.Dir(result.FilePath))
+				cleanupDownloadOutput(result.FilePath)
 				return nil, storage.JobMetadata{}, jobError(err)
 			}
 			artifact, err := options.ArtifactStore.SaveFile(result.FilePath, result.Filename, result.ContentType, result.ContentBytes)
@@ -398,7 +397,14 @@ func createAsyncJob(options RouterOptions, extractSvc ExtractService, downloadSv
 			return nil, storage.JobMetadata{}, &storage.JobError{Code: "job_type_invalid", Message: "job type is invalid"}
 		}
 	}
-	return options.Jobs.Create(req.Type, runner)
+	job, err := options.Jobs.Create(req.Type, runner)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "too many concurrent jobs") {
+			return nil, extract.WrapCode(extract.KindRateLimited, "job_over_capacity", "too many concurrent jobs", true, err)
+		}
+		return nil, err
+	}
+	return job, nil
 }
 
 func jobError(err error) *storage.JobError {

@@ -6,9 +6,33 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"fetchmoona/internal/outbound"
 )
+
+func TestProxyHTTPClientSetsResponseHeaderTimeout(t *testing.T) {
+	baseTransport := &http.Transport{ResponseHeaderTimeout: 0}
+	baseClient := &http.Client{Transport: baseTransport, Timeout: 45 * time.Second}
+	proxyClient := proxyHTTPClient(baseClient)
+
+	if proxyClient == baseClient {
+		t.Fatal("expected cloned client instance")
+	}
+	transport, ok := proxyClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatal("expected transport clone")
+	}
+	if transport.ResponseHeaderTimeout != proxyResponseHeaderTimeout {
+		t.Fatalf("response header timeout = %v, want %v", transport.ResponseHeaderTimeout, proxyResponseHeaderTimeout)
+	}
+	if proxyClient.Timeout != 0 {
+		t.Fatalf("timeout = %v, want 0", proxyClient.Timeout)
+	}
+	if baseTransport.ResponseHeaderTimeout != 0 {
+		t.Fatalf("base transport mutated: %v", baseTransport.ResponseHeaderTimeout)
+	}
+}
 
 func TestProxyEndpoint(t *testing.T) {
 	// Mock upstream server
@@ -28,7 +52,7 @@ func TestProxyEndpoint(t *testing.T) {
 
 	guard, _ := outbound.NewGuard(nil, outbound.Options{})
 	httpClient := outbound.NewHTTPClient(nil, outbound.HTTPClientOptions{}) // Use no guard for client in test
-	
+
 	router := NewRouter(slog.Default(), nil, nil, nil, nil, RouterOptions{
 		Security:       SecurityOptions{Guard: nil}, // Use no guard for router in test to allow mock server
 		OutboundClient: httpClient,

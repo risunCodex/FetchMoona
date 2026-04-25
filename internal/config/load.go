@@ -9,28 +9,78 @@ import (
 )
 
 func LoadFromEnv() (Config, error) {
+	httpCfg, err := loadHTTPConfig()
+	if err != nil {
+		return Config{}, err
+	}
+
+	extractTimeout, err := durationEnvOrDefault("EXTRACT_TIMEOUT", 30*time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+
+	cacheTTL, err := durationEnvOrDefault("EXTRACT_CACHE_TTL", 10*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+
+	artifactTTL, err := durationEnvOrDefault("ARTIFACT_TTL", 30*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+
+	artifactMaxBytes, err := bytesEnvOrDefault("ARTIFACT_MAX_BYTES", 2<<30)
+	if err != nil {
+		return Config{}, err
+	}
+
+	jobTimeout, err := durationEnvOrDefault("JOB_TIMEOUT", 30*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+
+	maxDownloadBytes, err := bytesEnvOrDefault("MAX_DOWNLOAD_BYTES", 512<<20)
+	if err != nil {
+		return Config{}, err
+	}
+
+	maxOutputBytes, err := bytesEnvOrDefault("MAX_OUTPUT_BYTES", 512<<20)
+	if err != nil {
+		return Config{}, err
+	}
+
+	maxMediaDuration, err := durationEnvOrDefault("MAX_MEDIA_DURATION", 119*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+
+	webAuthCfg, err := loadAuthConfig()
+	if err != nil {
+		return Config{}, err
+	}
+
 	cfg := Config{
-		HTTP: loadHTTPConfig(),
+		HTTP: httpCfg,
 		Extraction: ExtractionConfig{
-			Timeout: durationEnvOrDefault("EXTRACT_TIMEOUT", 30*time.Second),
+			Timeout: extractTimeout,
 		},
 		Cache: CacheConfig{
 			Dir: strings.TrimSpace(os.Getenv("EXTRACT_CACHE_DIR")),
-			TTL: durationEnvOrDefault("EXTRACT_CACHE_TTL", 10*time.Minute),
+			TTL: cacheTTL,
 		},
 		Artifacts: ArtifactConfig{
 			Dir:      strings.TrimSpace(os.Getenv("ARTIFACT_DIR")),
-			TTL:      durationEnvOrDefault("ARTIFACT_TTL", 30*time.Minute),
-			MaxBytes: bytesEnvOrDefault("ARTIFACT_MAX_BYTES", 2<<30),
+			TTL:      artifactTTL,
+			MaxBytes: artifactMaxBytes,
 		},
 		Jobs: JobConfig{
 			Dir:     strings.TrimSpace(os.Getenv("JOB_DIR")),
-			Timeout: durationEnvOrDefault("JOB_TIMEOUT", 30*time.Minute),
+			Timeout: jobTimeout,
 		},
 		Security: SecurityConfig{
-			MaxDownloadBytes: bytesEnvOrDefault("MAX_DOWNLOAD_BYTES", 512<<20),
-			MaxOutputBytes:   bytesEnvOrDefault("MAX_OUTPUT_BYTES", 512<<20),
-			MaxDuration:      durationEnvOrDefault("MAX_MEDIA_DURATION", 2*time.Hour),
+			MaxDownloadBytes: maxDownloadBytes,
+			MaxOutputBytes:   maxOutputBytes,
+			MaxDuration:      maxMediaDuration,
 		},
 		YTDLP: YTDLPConfig{
 			BinaryPath: stringEnvOrDefault("YTDLP_BINARY", "yt-dlp"),
@@ -42,7 +92,7 @@ func LoadFromEnv() (Config, error) {
 		Outbound: OutboundConfig{
 			BlockedCIDRs: csvEnv("OUTBOUND_BLOCKED_CIDRS"),
 		},
-		Auth: loadAuthConfig(),
+		Auth: webAuthCfg,
 	}
 	if err := validate(cfg); err != nil {
 		return Config{}, err
@@ -50,28 +100,68 @@ func LoadFromEnv() (Config, error) {
 	return cfg, nil
 }
 
-func loadHTTPConfig() HTTPConfig {
+func loadHTTPConfig() (HTTPConfig, error) {
+	readTimeout, err := durationEnvOrDefault("HTTP_READ_TIMEOUT", 15*time.Second)
+	if err != nil {
+		return HTTPConfig{}, err
+	}
+
+	writeTimeout, err := durationEnvOrDefault("HTTP_WRITE_TIMEOUT", 5*time.Minute)
+	if err != nil {
+		return HTTPConfig{}, err
+	}
+
+	idleTimeout, err := durationEnvOrDefault("HTTP_IDLE_TIMEOUT", 60*time.Second)
+	if err != nil {
+		return HTTPConfig{}, err
+	}
+
 	return HTTPConfig{
 		Addr:         loadListenAddr(),
-		ReadTimeout:  durationEnvOrDefault("HTTP_READ_TIMEOUT", 15*time.Second),
-		WriteTimeout: durationEnvOrDefault("HTTP_WRITE_TIMEOUT", 5*time.Minute),
-		IdleTimeout:  durationEnvOrDefault("HTTP_IDLE_TIMEOUT", 60*time.Second),
-	}
+		ReadTimeout:  readTimeout,
+		WriteTimeout: writeTimeout,
+		IdleTimeout:  idleTimeout,
+	}, nil
 }
 
-func loadAuthConfig() AuthConfig {
+func loadAuthConfig() (AuthConfig, error) {
+	webSessionRateLimit, err := intEnvOrDefault("WEB_SESSION_RATE_LIMIT", 20)
+	if err != nil {
+		return AuthConfig{}, err
+	}
+
+	webSessionRateWindow, err := durationEnvOrDefault("WEB_SESSION_RATE_WINDOW", time.Minute)
+	if err != nil {
+		return AuthConfig{}, err
+	}
+
+	jwtExpiry, err := durationEnvOrDefault("JWT_EXPIRY", 15*time.Minute)
+	if err != nil {
+		return AuthConfig{}, err
+	}
+
+	nonceTTL, err := durationEnvOrDefault("NONCE_TTL", 5*time.Minute)
+	if err != nil {
+		return AuthConfig{}, err
+	}
+
+	timestampMaxAge, err := durationEnvOrDefault("TIMESTAMP_MAX_AGE", 5*time.Minute)
+	if err != nil {
+		return AuthConfig{}, err
+	}
+
 	return AuthConfig{
 		APIKeysJSON:          strings.TrimSpace(os.Getenv("API_KEYS_JSON")),
 		JWTSecret:            strings.TrimSpace(os.Getenv("JWT_SECRET")),
 		WebBootstrapSecret:   strings.TrimSpace(os.Getenv("WEB_BOOTSTRAP_SECRET")),
-		WebSessionRateLimit:  intEnvOrDefault("WEB_SESSION_RATE_LIMIT", 20),
-		WebSessionRateWindow: durationEnvOrDefault("WEB_SESSION_RATE_WINDOW", time.Minute),
+		WebSessionRateLimit:  webSessionRateLimit,
+		WebSessionRateWindow: webSessionRateWindow,
 		JWTIssuer:            stringEnvOrDefault("JWT_ISSUER", "fetchmoona"),
-		JWTExpiry:            durationEnvOrDefault("JWT_EXPIRY", 15*time.Minute),
+		JWTExpiry:            jwtExpiry,
 		WebClientIDs:         csvEnv("WEB_CLIENT_IDS"),
-		NonceTTL:             durationEnvOrDefault("NONCE_TTL", 5*time.Minute),
-		TimestampMaxAge:      durationEnvOrDefault("TIMESTAMP_MAX_AGE", 5*time.Minute),
-	}
+		NonceTTL:             nonceTTL,
+		TimestampMaxAge:      timestampMaxAge,
+	}, nil
 }
 
 func stringEnvOrDefault(key, fallback string) string {
@@ -95,28 +185,28 @@ func loadListenAddr() string {
 	return ":8080"
 }
 
-func durationEnvOrDefault(key string, fallback time.Duration) time.Duration {
+func durationEnvOrDefault(key string, fallback time.Duration) (time.Duration, error) {
 	value := strings.TrimSpace(os.Getenv(key))
 	if value == "" {
-		return fallback
+		return fallback, nil
 	}
 	parsed, err := time.ParseDuration(value)
 	if err != nil {
-		return 0
+		return 0, fmt.Errorf("invalid duration for %s: %w", key, err)
 	}
-	return parsed
+	return parsed, nil
 }
 
-func intEnvOrDefault(key string, fallback int) int {
+func intEnvOrDefault(key string, fallback int) (int, error) {
 	value := strings.TrimSpace(os.Getenv(key))
 	if value == "" {
-		return fallback
+		return fallback, nil
 	}
 	parsed, err := strconv.Atoi(value)
 	if err != nil {
-		return -1
+		return 0, fmt.Errorf("invalid integer for %s: %w", key, err)
 	}
-	return parsed
+	return parsed, nil
 }
 
 func csvEnv(key string) []string {
@@ -138,15 +228,18 @@ func csvEnv(key string) []string {
 	return items
 }
 
-func bytesEnvOrDefault(key string, fallback int64) int64 {
+func bytesEnvOrDefault(key string, fallback int64) (int64, error) {
 	value := strings.TrimSpace(os.Getenv(key))
 	if value == "" {
-		return fallback
+		return fallback, nil
 	}
 	var result int64
 	_, err := fmt.Sscan(value, &result)
-	if err != nil || result <= 0 {
-		return 0
+	if err != nil {
+		return 0, fmt.Errorf("invalid bytes value for %s: %w", key, err)
 	}
-	return result
+	if result <= 0 {
+		return 0, fmt.Errorf("invalid bytes value for %s: must be > 0", key)
+	}
+	return result, nil
 }

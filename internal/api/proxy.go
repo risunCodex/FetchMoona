@@ -4,9 +4,12 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"fetchmoona/internal/extract"
 )
+
+const proxyResponseHeaderTimeout = 20 * time.Second
 
 func handleProxy(options RouterOptions) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -47,7 +50,7 @@ func handleProxy(options RouterOptions) http.HandlerFunc {
 
 		// Execute request
 		// We use the HTTPClient directly to have full control over the response
-		resp, err := options.OutboundClient.HTTPClientWithoutTimeout().Do(req)
+		resp, err := proxyHTTPClient(options.OutboundClient.HTTPClientWithoutTimeout()).Do(req)
 		if err != nil {
 			writeError(w, r, extract.WrapCode(extract.KindUpstreamFailure, "proxy_request_failed", "failed to fetch upstream media", true, err))
 			return
@@ -74,6 +77,22 @@ func handleProxy(options RouterOptions) http.HandlerFunc {
 		w.WriteHeader(resp.StatusCode)
 		_, _ = io.Copy(w, resp.Body)
 	}
+}
+
+func proxyHTTPClient(base *http.Client) *http.Client {
+	if base == nil {
+		return &http.Client{}
+	}
+	cloned := *base
+	if transport, ok := base.Transport.(*http.Transport); ok {
+		transportClone := transport.Clone()
+		if transportClone.ResponseHeaderTimeout <= 0 || transportClone.ResponseHeaderTimeout > proxyResponseHeaderTimeout {
+			transportClone.ResponseHeaderTimeout = proxyResponseHeaderTimeout
+		}
+		cloned.Transport = transportClone
+	}
+	cloned.Timeout = 0
+	return &cloned
 }
 
 func copyHeader(dst, src http.Header, key string) {

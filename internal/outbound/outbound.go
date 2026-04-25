@@ -128,6 +128,7 @@ func (g *Guard) ValidateHost(ctx context.Context, host string) error {
 	}
 	return nil
 }
+
 const (
 	defaultHTTPTimeout = 30 * time.Second
 
@@ -173,6 +174,7 @@ func NewDefaultHTTPClient() *http.Client {
 
 func NewHTTPClient(guard *Guard, opts HTTPClientOptions) *Client {
 	httpClient := opts.Client
+	var transport *http.Transport
 	if httpClient == nil {
 		timeout := opts.Timeout
 		if timeout <= 0 {
@@ -190,7 +192,7 @@ func NewHTTPClient(guard *Guard, opts HTTPClientOptions) *Client {
 		if maxConnsPerHost <= 0 {
 			maxConnsPerHost = 32
 		}
-		transport := &http.Transport{
+		transport = &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
 			DialContext:           (&net.Dialer{Timeout: dialTimeout, KeepAlive: keepAliveTimeout}).DialContext,
 			ForceAttemptHTTP2:     true,
@@ -202,9 +204,37 @@ func NewHTTPClient(guard *Guard, opts HTTPClientOptions) *Client {
 			ExpectContinueTimeout: expectContinueTimeout,
 		}
 		httpClient = &http.Client{Timeout: timeout, Transport: transport}
+	} else if existingTransport, ok := httpClient.Transport.(*http.Transport); ok {
+		transport = existingTransport.Clone()
+	} else if httpClient.Transport == nil {
+		transport = &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           (&net.Dialer{Timeout: dialTimeout, KeepAlive: keepAliveTimeout}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          defaultMaxIdleConns,
+			MaxIdleConnsPerHost:   defaultMaxIdleConnsPerHost,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   tlsHandshakeTimeout,
+			ExpectContinueTimeout: expectContinueTimeout,
+		}
 	}
 	if guard != nil {
+		if transport == nil {
+			transport = &http.Transport{
+				Proxy:                 http.ProxyFromEnvironment,
+				DialContext:           (&net.Dialer{Timeout: dialTimeout, KeepAlive: keepAliveTimeout}).DialContext,
+				ForceAttemptHTTP2:     true,
+				MaxIdleConns:          defaultMaxIdleConns,
+				MaxIdleConnsPerHost:   defaultMaxIdleConnsPerHost,
+				IdleConnTimeout:       90 * time.Second,
+				TLSHandshakeTimeout:   tlsHandshakeTimeout,
+				ExpectContinueTimeout: expectContinueTimeout,
+			}
+		}
+		transport.DialContext = guardedDialContext(guard, transport.DialContext)
+
 		cloned := *httpClient
+		cloned.Transport = transport
 		cloned.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 			if err := guard.ValidateHost(req.Context(), req.URL.Hostname()); err != nil {
 				return err
@@ -217,6 +247,43 @@ func NewHTTPClient(guard *Guard, opts HTTPClientOptions) *Client {
 		httpClient = &cloned
 	}
 	return &Client{httpClient: httpClient, guard: guard}
+}
+
+func guardedDialContext(guard *Guard, base func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
+	if base == nil {
+		base = (&net.Dialer{Timeout: dialTimeout, KeepAlive: keepAliveTimeout}).DialContext
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := base(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		if isConnRemoteBlocked(guard, conn.RemoteAddr()) {
+			_ = conn.Close()
+			return nil, &ValidationError{Reason: "blocked destination"}
+		}
+		return conn, nil
+	}
+}
+
+func isConnRemoteBlocked(guard *Guard, remoteAddr net.Addr) bool {
+	if guard == nil || remoteAddr == nil {
+		return false
+	}
+	host := remoteAddr.String()
+	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
+		host = parsedHost
+	}
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	return guard.isBlocked(addr.Unmap())
 }
 func (c *Client) Get(ctx context.Context, rawURL string, headers map[string]string) (*http.Response, error) {
 	if ctx == nil {

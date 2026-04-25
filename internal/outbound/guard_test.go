@@ -13,6 +13,14 @@ type resolverStub struct {
 	err     error
 }
 
+type addrStub struct {
+	network string
+	value   string
+}
+
+func (a addrStub) Network() string { return a.network }
+func (a addrStub) String() string  { return a.value }
+
 func (r resolverStub) LookupIPAddr(context.Context, string) ([]net.IPAddr, error) {
 	return r.results, r.err
 }
@@ -66,5 +74,19 @@ func TestHTTPClientCheckRedirectValidatesTarget(t *testing.T) {
 	req := &http.Request{URL: &url.URL{Scheme: "http", Host: "127.0.0.1:8080"}}
 	if err := client.httpClient.CheckRedirect(req, nil); err == nil {
 		t.Fatal("expected redirect validation error")
+	}
+}
+
+func TestIsConnRemoteBlocked(t *testing.T) {
+	guard, err := NewGuard(nil, Options{})
+	if err != nil {
+		t.Fatalf("NewGuard() error = %v", err)
+	}
+
+	if !isConnRemoteBlocked(guard, addrStub{network: "tcp", value: "127.0.0.1:8080"}) {
+		t.Fatal("expected blocked loopback address")
+	}
+	if isConnRemoteBlocked(guard, addrStub{network: "tcp", value: "93.184.216.34:443"}) {
+		t.Fatal("expected public address to pass")
 	}
 }

@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +15,7 @@ import (
 	"fetchmoona/internal/extract"
 	"fetchmoona/internal/media"
 	"fetchmoona/internal/netutil"
+	"fetchmoona/internal/runtimepaths"
 	"fetchmoona/internal/storage"
 )
 
@@ -134,11 +134,11 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 			return
 		}
 		if err := validateOutputSize(result.ContentBytes, options.Security.MaxOutputBytes); err != nil {
-			_ = os.RemoveAll(filepath.Dir(result.FilePath))
+			cleanupDownloadOutput(result.FilePath)
 			writeError(w, r, err)
 			return
 		}
-		defer os.RemoveAll(filepath.Dir(result.FilePath))
+		defer cleanupDownloadOutput(result.FilePath)
 		if strings.TrimSpace(result.SelectionMode) != "" {
 			w.Header().Set("X-Fetchmoona-Mode", result.SelectionMode)
 		}
@@ -254,7 +254,7 @@ func handleSmartDownload(ctx context.Context, req MediaRequest, extractSvc Extra
 		if convertSvc == nil {
 			return nil, extract.WrapCode(extract.KindInternal, "convert_service_unavailable", "convert service is not configured", false, nil)
 		}
-		result, err := convertSvc.Convert(ctx, media.ConvertRequest{URL: req.URL, Filename: req.Filename, Format: req.Format, AudioOnly: req.AudioOnly, UserAgent: req.UserAgent, CookieHeader: req.Auth.Cookie})
+		result, err := convertSvc.Convert(ctx, media.ConvertRequest{URL: req.URL, Filename: req.Filename, Format: req.Format, AudioOnly: req.AudioOnly, UserAgent: req.UserAgent, CookieHeader: netutil.CookieForSameHost(req.Auth.Cookie, req.URL, req.URL)})
 		if err != nil {
 			return nil, err
 		}
@@ -264,7 +264,7 @@ func handleSmartDownload(ctx context.Context, req MediaRequest, extractSvc Extra
 		if mergeSvc == nil {
 			return nil, extract.WrapCode(extract.KindInternal, "merge_service_unavailable", "merge service is not configured", false, nil)
 		}
-		result, err := mergeSvc.Merge(ctx, media.MergeRequest{URL: req.URL, Quality: req.Quality, VideoURL: req.VideoURL, AudioURL: req.AudioURL, Filename: req.Filename, Format: req.Format, UserAgent: req.UserAgent, CookieHeader: req.Auth.Cookie}, update)
+		result, err := mergeSvc.Merge(ctx, media.MergeRequest{URL: req.URL, Quality: req.Quality, VideoURL: req.VideoURL, AudioURL: req.AudioURL, Filename: req.Filename, Format: req.Format, UserAgent: req.UserAgent, CookieHeader: mergeCookieHeader(req)}, update)
 		if err != nil {
 			return nil, err
 		}
@@ -273,7 +273,7 @@ func handleSmartDownload(ctx context.Context, req MediaRequest, extractSvc Extra
 	if downloadSvc == nil {
 		return nil, extract.WrapCode(extract.KindInternal, "download_service_unavailable", "download service is not configured", false, nil)
 	}
-	result, err := downloadSvc.Download(ctx, media.DownloadRequest{URL: req.URL, Filename: req.Filename, Platform: req.Platform, UserAgent: req.UserAgent, CookieHeader: req.Auth.Cookie}, update)
+	result, err := downloadSvc.Download(ctx, media.DownloadRequest{URL: req.URL, Filename: req.Filename, Platform: req.Platform, UserAgent: req.UserAgent, CookieHeader: netutil.CookieForSameHost(req.Auth.Cookie, req.URL, req.URL)}, update)
 	if err != nil {
 		return nil, err
 	}
@@ -454,11 +454,56 @@ func statusFromError(err error) int {
 		return http.StatusUnprocessableEntity
 	case extract.IsKind(err, extract.KindUpstreamFailure):
 		return http.StatusBadGateway
+	case extract.IsKind(err, extract.KindRateLimited):
+		return http.StatusTooManyRequests
 	case extract.IsKind(err, extract.KindTimeout):
 		return http.StatusGatewayTimeout
 	default:
 		return http.StatusInternalServerError
 	}
+}
+
+func mergeCookieHeader(req MediaRequest) string {
+	cookie := strings.TrimSpace(req.Auth.Cookie)
+	if cookie == "" {
+		return ""
+	}
+
+	videoURL := strings.TrimSpace(req.VideoURL)
+	audioURL := strings.TrimSpace(req.AudioURL)
+	if videoURL != "" && audioURL != "" {
+		if netutil.SameHost(videoURL, audioURL) {
+			return cookie
+		}
+		return ""
+	}
+	if videoURL != "" {
+		return netutil.CookieForSameHost(cookie, videoURL, videoURL)
+	}
+	if audioURL != "" {
+		return netutil.CookieForSameHost(cookie, audioURL, audioURL)
+	}
+	if sourceURL := strings.TrimSpace(req.URL); sourceURL != "" {
+		return netutil.CookieForSameHost(cookie, sourceURL, sourceURL)
+	}
+	return ""
+}
+
+func cleanupDownloadOutput(path string) {
+	cleanPath := filepath.Clean(strings.TrimSpace(path))
+	if cleanPath == "" || cleanPath == "." {
+		return
+	}
+
+	root := filepath.Clean(runtimepaths.Root())
+	outputDir := filepath.Clean(filepath.Dir(cleanPath))
+	rel, err := filepath.Rel(root, outputDir)
+	if err == nil && rel != "" && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		_ = os.RemoveAll(outputDir)
+		return
+	}
+
+	_ = os.Remove(cleanPath)
 }
 
 func serveFileDownload(w http.ResponseWriter, r *http.Request, path, filename, contentType string, size int64) {
@@ -468,10 +513,15 @@ func serveFileDownload(w http.ResponseWriter, r *http.Request, path, filename, c
 		return
 	}
 	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		writeError(w, r, extract.WrapCode(extract.KindInternal, "artifact_stat_failed", "failed to inspect output file", false, err))
+		return
+	}
+	if strings.TrimSpace(contentType) == "" {
+		contentType = "application/octet-stream"
+	}
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Disposition", extract.AttachmentDisposition(filename))
-	if size > 0 {
-		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
-	}
-	_, _ = io.Copy(w, file)
+	http.ServeContent(w, r, filename, info.ModTime(), file)
 }
