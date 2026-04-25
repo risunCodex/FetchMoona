@@ -184,9 +184,7 @@ func twitterSourceLess(left, right extract.MediaSource) bool {
 
 func qualityRank(value string) int {
 	value = strings.ToLower(strings.TrimSpace(value))
-	if strings.HasSuffix(value, "p") {
-		value = strings.TrimSuffix(value, "p")
-	}
+	value = strings.TrimSuffix(value, "p")
 	var n int
 	if _, err := fmt.Sscanf(value, "%d", &n); err == nil && n > 0 {
 		return n

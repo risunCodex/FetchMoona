@@ -427,9 +427,7 @@ func normalizeContainer(value string) string {
 
 func parseTargetHeight(value string) int {
 	value = strings.ToLower(strings.TrimSpace(value))
-	if strings.HasSuffix(value, "p") {
-		value = strings.TrimSuffix(value, "p")
-	}
+	value = strings.TrimSuffix(value, "p")
 	height, _ := strconv.Atoi(value)
 	return height
 }

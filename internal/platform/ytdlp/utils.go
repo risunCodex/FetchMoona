@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"path/filepath"
 	"strings"
 )
 
@@ -112,8 +111,4 @@ func maxInt64(left, right int64) int64 {
 		return left
 	}
 	return right
-}
-
-func normalizeOutputBase(path string) string {
-	return filepath.Clean(strings.TrimSpace(path))
 }

@@ -176,15 +176,21 @@ func (h *prettyHandler) Handle(_ context.Context, record slog.Record) error {
 }
 
 func (h *prettyHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	cloned := *h
-	cloned.attrs = append(append([]slog.Attr{}, h.attrs...), attrs...)
-	return &cloned
+	return &prettyHandler{
+		printer: h.printer,
+		attrs:   append(append([]slog.Attr{}, h.attrs...), attrs...),
+		groups:  append([]string{}, h.groups...),
+		level:   h.level,
+	}
 }
 
 func (h *prettyHandler) WithGroup(name string) slog.Handler {
-	cloned := *h
-	cloned.groups = append(append([]string{}, h.groups...), name)
-	return &cloned
+	return &prettyHandler{
+		printer: h.printer,
+		attrs:   append([]slog.Attr{}, h.attrs...),
+		groups:  append(append([]string{}, h.groups...), name),
+		level:   h.level,
+	}
 }
 
 func appendPrettyAttr(fields map[string]string, groups []string, attr slog.Attr) {
@@ -430,9 +436,16 @@ func humanizeMessage(message string) string {
 	replacer := strings.NewReplacer("_", " ", "-", " ")
 	parts := strings.Fields(replacer.Replace(strings.TrimSpace(message)))
 	for i, part := range parts {
-		parts[i] = strings.Title(strings.ToLower(part))
+		parts[i] = titleWord(strings.ToLower(part))
 	}
 	return strings.Join(parts, " ")
+}
+
+func titleWord(value string) string {
+	if value == "" {
+		return ""
+	}
+	return strings.ToUpper(value[:1]) + value[1:]
 }
 
 func humanizeStageEvent(stage string, mapped map[string]string) string {

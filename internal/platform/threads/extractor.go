@@ -63,6 +63,7 @@ func NewExtractor(client probe.Getter) *Extractor {
 	}
 	return &Extractor{client: client}
 }
+
 // Match returns true if the URL is a valid Threads URL.
 func Match(rawURL string) bool                { return isThreadsURL(rawURL) }
 func (e *Extractor) Match(rawURL string) bool { return Match(rawURL) }

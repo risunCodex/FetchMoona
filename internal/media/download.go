@@ -1,7 +1,6 @@
 package media
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"io"
@@ -20,8 +19,7 @@ import (
 	"fetchmoona/internal/api/middleware"
 	"fetchmoona/internal/extract"
 	"fetchmoona/internal/outbound"
-	"fetchmoona/internal/procenv"
-	"fetchmoona/internal/runtimepaths"
+	runtime "fetchmoona/internal/runtime"
 	"fetchmoona/internal/storage"
 )
 
@@ -312,7 +310,7 @@ func (s *Downloader) downloadWithYTDLP(ctx context.Context, req DownloadRequest,
 	args = append(args, "--", req.URL)
 
 	cmd := exec.CommandContext(ctx, s.ytdlpPath, args...)
-	cmd.Env = procenv.MinimalEnv()
+	cmd.Env = runtime.MinimalEnv()
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -374,7 +372,7 @@ func sanitizeFilename(value string, rawURL string) string {
 func ensureDownloadRoot(root string) (string, error) {
 	root = strings.TrimSpace(root)
 	if root == "" {
-		return runtimepaths.EnsureSubdir("downloads")
+		return runtime.EnsureSubdir("downloads")
 	}
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return "", err
@@ -422,62 +420,6 @@ func isGoogleVideoURL(targetURL string) bool {
 	return strings.Contains(urlLower, "googlevideo.com") || strings.Contains(urlLower, "youtube.com") || strings.Contains(urlLower, "youtu.be")
 }
 
-func sanitizeHeaderValue(value string) string {
-	clean := strings.Map(func(r rune) rune {
-		if r == '\n' || r == '\r' || r == 0 {
-			return -1
-		}
-		return r
-	}, value)
-	return strings.TrimSpace(clean)
-}
-
-func sanitizeHeaderToken(value string) string {
-	clean := strings.Map(func(r rune) rune {
-		if r == '\n' || r == '\r' || r == 0 || r == ':' {
-			return -1
-		}
-		return r
-	}, value)
-	return strings.TrimSpace(clean)
-}
-
-func scanYTDLPProgress(reader io.Reader, update func(storage.JobUpdate)) {
-	if update == nil || reader == nil {
-		return
-	}
-	scanner := bufio.NewScanner(reader)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.HasPrefix(line, "download:[download]") {
-			progress := strings.TrimPrefix(line, "download:[download]")
-			update(storage.JobUpdate{Message: strings.TrimSpace(progress)})
-		}
-	}
-}
-
-func resolveDownloadedFile(dir string, expected string) (string, os.FileInfo, error) {
-	if info, err := os.Stat(expected); err == nil {
-		return expected, info, nil
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return "", nil, err
-	}
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		path := filepath.Join(dir, entry.Name())
-		info, err := entry.Info()
-		if err != nil {
-			continue
-		}
-		return path, info, nil
-	}
-	return "", nil, fmt.Errorf("yt-dlp output missing")
-}
-
 func detectContentType(path string, fallbackName string) string {
 	if value := contentTypeFromName(path); value != "application/octet-stream" {
 		return value
@@ -512,8 +454,4 @@ func (s *Downloader) logInfo(ctx context.Context, msg string, attrs ...slog.Attr
 
 func (s *Downloader) logWarn(ctx context.Context, msg string, attrs ...slog.Attr) {
 	s.log(ctx, slog.LevelWarn, msg, attrs...)
-}
-
-func (s *Downloader) logError(ctx context.Context, msg string, attrs ...slog.Attr) {
-	s.log(ctx, slog.LevelError, msg, attrs...)
 }

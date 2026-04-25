@@ -31,7 +31,7 @@ import (
 	tiktokplatform "fetchmoona/internal/platform/tiktok"
 	twitterplatform "fetchmoona/internal/platform/twitter"
 	"fetchmoona/internal/platform/ytdlp"
-	"fetchmoona/internal/runtimepaths"
+	runtime "fetchmoona/internal/runtime"
 	"fetchmoona/internal/storage"
 )
 
@@ -219,7 +219,7 @@ func newServer(cfg config.Config, d *deps) (*http.Server, error) {
 		Health: api.HealthOptions{
 			Dependencies: d.depStatus,
 			Cache:        d.cache,
-			TempDir:      runtimepaths.Root(),
+			TempDir:      runtime.Root(),
 			ActiveJobs:   d.jobManager.ActiveCount,
 		},
 		Security: api.SecurityOptions{

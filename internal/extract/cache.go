@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"fetchmoona/internal/runtimepaths"
+	runtime "fetchmoona/internal/runtime"
 )
 
 type Cache interface {
@@ -45,7 +45,7 @@ func NewFileCache(dir string, ttl time.Duration) (*FileCache, error) {
 		return nil, fmt.Errorf("cache ttl must be greater than zero")
 	}
 	if strings.TrimSpace(dir) == "" {
-		dir = runtimepaths.Subdir("cache")
+		dir = runtime.Subdir("cache")
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("create cache dir: %w", err)

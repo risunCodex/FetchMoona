@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"fetchmoona/internal/runtimepaths"
+	runtime "fetchmoona/internal/runtime"
 )
 
 const (
@@ -66,7 +66,7 @@ type JobRunner func(context.Context, func(JobUpdate)) (*Artifact, JobMetadata, *
 
 func NewJobManager(dir string, artifactStore *ArtifactStore, jobTimeout time.Duration, maxConcurrent int) (*JobManager, error) {
 	if strings.TrimSpace(dir) == "" {
-		dir = runtimepaths.Subdir("jobs")
+		dir = runtime.Subdir("jobs")
 	}
 	if jobTimeout <= 0 {
 		jobTimeout = 30 * time.Minute

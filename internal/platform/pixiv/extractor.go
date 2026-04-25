@@ -36,12 +36,14 @@ func NewExtractor(client probe.Getter) *Extractor {
 	}
 	return &Extractor{client: client}
 }
+
 // Match returns true if the URL is a valid Pixiv URL.
 func Match(rawURL string) bool {
 	p, err := url.Parse(strings.TrimSpace(rawURL))
 	return err == nil && strings.Contains(strings.ToLower(p.Hostname()), "pixiv.net")
 }
 func (e *Extractor) Match(rawURL string) bool { return Match(rawURL) }
+
 // Extract extracts media metadata from a Pixiv URL.
 func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.ExtractOptions) (*extract.Result, error) {
 	id := extractArtworkID(rawURL)

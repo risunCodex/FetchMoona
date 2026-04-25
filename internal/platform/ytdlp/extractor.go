@@ -10,8 +10,7 @@ import (
 	"strings"
 
 	"fetchmoona/internal/extract"
-	"fetchmoona/internal/procenv"
-	"fetchmoona/internal/runtimepaths"
+	runtime "fetchmoona/internal/runtime"
 )
 
 type Output struct{ Stdout, Stderr []byte }
@@ -60,7 +59,7 @@ func (ExecRunner) Run(ctx context.Context, name string, args ...string) (Output,
 	stderr := newLimitedBuffer(maxCommandOutputBytes)
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
-	cmd.Env = procenv.MinimalEnv()
+	cmd.Env = runtime.MinimalEnv()
 	err := cmd.Run()
 	if stdout.overflowed || stderr.overflowed {
 		return Output{Stdout: stdout.Bytes(), Stderr: stderr.Bytes()}, extract.Wrap(extract.KindExtractionFailed, "yt-dlp output exceeded safe limit", nil)
@@ -160,7 +159,7 @@ func writeCookieFile(cookieHeader string, rawURL string) (string, error) {
 	if cookieHeader == "" {
 		return "", fmt.Errorf("cookie header is empty after sanitization")
 	}
-	cookieRoot, err := runtimepaths.EnsureSubdir("runtime")
+	cookieRoot, err := runtime.EnsureSubdir("runtime")
 	if err != nil {
 		return "", fmt.Errorf("create ytdlp runtime dir: %w", err)
 	}

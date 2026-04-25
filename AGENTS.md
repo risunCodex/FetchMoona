@@ -23,7 +23,7 @@ It captures the project's build/test commands, API intent, and coding style.
 - `internal/outbound/` - SSRF guard and outbound HTTP client behavior.
 - `internal/platform/` - native and generic extractor integrations.
 - `internal/storage/` - jobs and artifact persistence.
-- `internal/runtimepaths/` - unified runtime/temp root helpers.
+- `internal/runtime/` - unified runtime/temp root helpers and process environment helpers.
 - `docs/` - API, models, examples, errors, config, authentication.
 
 ## External Rule Files

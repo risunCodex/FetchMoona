@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"fetchmoona/internal/extract"
-	"fetchmoona/internal/runtimepaths"
+	runtime "fetchmoona/internal/runtime"
 )
 
 type Artifact struct {
@@ -44,7 +44,7 @@ func NewArtifactStore(root string, ttl time.Duration, maxBytes int64) (*Artifact
 		ttl = 30 * time.Minute
 	}
 	if strings.TrimSpace(root) == "" {
-		root = runtimepaths.Subdir("artifacts")
+		root = runtime.Subdir("artifacts")
 	}
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return nil, fmt.Errorf("create artifact dir: %w", err)

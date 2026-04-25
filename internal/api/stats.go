@@ -11,7 +11,7 @@ import (
 
 	"fetchmoona/internal/extract"
 	"fetchmoona/internal/netutil"
-	"fetchmoona/internal/runtimepaths"
+	runtime "fetchmoona/internal/runtime"
 )
 
 type statsEvent string
@@ -61,7 +61,7 @@ type statsLogRequest struct {
 var _ = newStatsStore // keep newStatsStore reachable for default init in NewMux
 
 func newStatsStore() *statsStore {
-	root, err := runtimepaths.EnsureSubdir("stats")
+	root, err := runtime.EnsureSubdir("stats")
 	filePath := ""
 	if err == nil {
 		filePath = filepath.Join(root, "stats.json")
