@@ -50,7 +50,9 @@ func NewFileCache(dir string, ttl time.Duration) (*FileCache, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("create cache dir: %w", err)
 	}
-	return &FileCache{dir: dir, ttl: ttl, cleanupTTL: time.Minute}, nil
+	cache := &FileCache{dir: dir, ttl: ttl, cleanupTTL: time.Minute}
+	go cache.startCleanupLoop()
+	return cache, nil
 }
 
 func CacheKey(rawURL string, opts ExtractOptions) string {
@@ -62,7 +64,6 @@ func (c *FileCache) Get(key string) (*Result, bool, error) {
 	if c == nil {
 		return nil, false, nil
 	}
-	_ = c.cleanupExpired()
 	path := c.entryPath(key)
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -87,7 +88,6 @@ func (c *FileCache) Set(key string, value *Result) error {
 	if c == nil || value == nil {
 		return nil
 	}
-	_ = c.cleanupExpired()
 	entry := cacheEntry{ExpiresAt: time.Now().Add(cacheTTLForResult(c.ttl, value)), Result: value}
 	data, err := json.Marshal(entry)
 	if err != nil {
@@ -144,6 +144,14 @@ func (c *FileCache) cleanupExpired() error {
 		}
 	}
 	return nil
+}
+
+func (c *FileCache) startCleanupLoop() {
+	ticker := time.NewTicker(c.cleanupTTL)
+	defer ticker.Stop()
+	for range ticker.C {
+		_ = c.cleanupExpired()
+	}
 }
 
 func (c *FileCache) Stats() CacheStats {

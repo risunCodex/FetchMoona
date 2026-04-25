@@ -2,6 +2,7 @@ package auth
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -17,7 +18,7 @@ func TestHMACAuthentication(t *testing.T) {
 		{Key: "test-key", Secret: "test-secret", Name: "Test"},
 	}
 	keyStore := NewMemoryKeyStore(keys)
-	nonceStore := NewMemoryNonceStore(5 * time.Minute)
+	nonceStore := NewMemoryNonceStore(context.Background(), 5*time.Minute)
 	auth := NewHMACAuthenticator(keyStore, nonceStore, 5*time.Minute)
 
 	t.Run("valid signature", func(t *testing.T) {
@@ -157,7 +158,7 @@ func TestHMACAuthentication(t *testing.T) {
 }
 
 func TestNewMemoryNonceStoreHandlesNonPositiveTTL(t *testing.T) {
-	store := NewMemoryNonceStore(0)
+	store := NewMemoryNonceStore(context.Background(), 0)
 	if store == nil {
 		t.Fatal("expected store")
 	}

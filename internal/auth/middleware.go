@@ -73,6 +73,7 @@ func extractBearerToken(r *http.Request) string {
 
 func writeAuthError(w http.ResponseWriter, r *http.Request, status int, err error) {
 	errorPayload := map[string]any{
+		"kind":    "auth_error",
 		"code":    authErrorCode(err),
 		"message": err.Error(),
 	}

@@ -1,7 +1,6 @@
 package media
 
 import (
-	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -310,7 +309,19 @@ func NewMerger(dl *Downloader, ytdlpBinary string, sourceExtractor SourceExtract
 	}
 	workspaceRoot := runtimepaths.Subdir("workspaces")
 	_ = os.MkdirAll(workspaceRoot, 0o755)
-	return &Merger{ffmpegPath: ffmpegPath, ffprobePath: ffprobePath, downloader: dl, ytdlpPath: ytdlpPath, metadata: metadata, extractor: sourceExtractor, logger: fallbackLogger(loggers...), maxOutputBytes: maxOutputBytes, maxDuration: maxDuration, workspaceRoot: workspaceRoot, workspaceTTL: 30 * time.Minute}
+	return &Merger{
+		ffmpegPath:     ffmpegPath,
+		ffprobePath:    ffprobePath,
+		downloader:     dl,
+		ytdlpPath:      ytdlpPath,
+		metadata:       metadata,
+		extractor:      sourceExtractor,
+		logger:         fallbackLogger(loggers...),
+		maxOutputBytes: maxOutputBytes,
+		maxDuration:    maxDuration,
+		workspaceRoot:  workspaceRoot,
+		workspaceTTL:   30 * time.Minute,
+	}
 }
 
 func (s *Merger) Merge(ctx context.Context, req MergeRequest, update func(storage.JobUpdate)) (*MergeResult, error) {
@@ -488,6 +499,9 @@ func (s *Merger) runFFmpegMerge(ctx context.Context, videoPath, audioPath, forma
 		if cmd.ProcessState != nil && cmd.ProcessState.Success() {
 			return output, nil
 		}
+		if attempt == 0 && s != nil && s.logger != nil {
+			s.logger.Warn("ffmpeg first attempt failed, retrying", "output", strings.TrimSpace(string(output)))
+		}
 	}
 	trimmed := strings.TrimSpace(string(output))
 	if trimmed == "" {
@@ -552,7 +566,7 @@ func (s *Merger) extractFromSource(ctx context.Context, rawURL, cookie string) (
 func (s *Merger) downloadWithYTDLP(ctx context.Context, rawURL string, selectorValue string, outputBase string, req MergeRequest, candidate *Candidate, update func(storage.JobUpdate)) (*downloadedArtifact, error) {
 	outputTemplate := outputBase + ".%(ext)s"
 	args := s.buildYTDLPDownloadArgs(rawURL, selectorValue, outputTemplate, req, candidate)
-	
+
 	// Add progress flags
 	args = append([]string{"--newline", "--progress", "--progress-template", "download:[download] %(progress._percent_str)s of %(progress._total_bytes_str)s at %(progress._speed_str)s ETA %(progress._eta_str)s"}, args...)
 
@@ -570,14 +584,7 @@ func (s *Merger) downloadWithYTDLP(ctx context.Context, rawURL string, selectorV
 	}
 
 	if update != nil {
-		scanner := bufio.NewScanner(stdout)
-		for scanner.Scan() {
-			line := scanner.Text()
-			if strings.HasPrefix(line, "download:[download]") {
-				progress := strings.TrimPrefix(line, "download:[download]")
-				update(storage.JobUpdate{Message: strings.TrimSpace(progress)})
-			}
-		}
+		scanYTDLPProgress(stdout, update)
 	} else {
 		_, _ = io.Copy(io.Discard, stdout)
 	}
@@ -595,18 +602,18 @@ func (s *Merger) downloadWithYTDLP(ctx context.Context, rawURL string, selectorV
 }
 
 func (s *Merger) buildYTDLPDownloadArgs(rawURL string, selectorValue string, outputTemplate string, req MergeRequest, candidate *Candidate) []string {
-	args := []string{"--ignore-config", "--no-config-locations", "--no-progress", "--continue", "--retries", "5", "--fragment-retries", "5", "--downloader", "native", "--concurrent-fragments", "16", "--http-chunk-size", "10M"}
-	if ua := strings.TrimSpace(req.UserAgent); ua != "" {
+	args := []string{"--ignore-config", "--no-config-locations", "--continue", "--retries", "5", "--fragment-retries", "5", "--downloader", "native", "--concurrent-fragments", "16", "--http-chunk-size", "10M"}
+	if ua := sanitizeHeaderValue(req.UserAgent); ua != "" {
 		args = append(args, "--user-agent", ua)
 	}
-	if cookie := strings.TrimSpace(req.CookieHeader); cookie != "" {
+	if cookie := sanitizeHeaderValue(req.CookieHeader); cookie != "" {
 		args = append(args, "--add-header", "Cookie: "+cookie)
 	}
 	if candidate != nil {
-		if referer := strings.TrimSpace(candidate.Referer); referer != "" {
+		if referer := sanitizeHeaderValue(candidate.Referer); referer != "" {
 			args = append(args, "--add-header", "Referer: "+referer)
 		}
-		if origin := strings.TrimSpace(candidate.Origin); origin != "" {
+		if origin := sanitizeHeaderValue(candidate.Origin); origin != "" {
 			args = append(args, "--add-header", "Origin: "+origin)
 		}
 	}

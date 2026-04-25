@@ -24,7 +24,8 @@ func LoadFromEnv() (Config, error) {
 			MaxBytes: bytesEnvOrDefault("ARTIFACT_MAX_BYTES", 2<<30),
 		},
 		Jobs: JobConfig{
-			Dir: strings.TrimSpace(os.Getenv("JOB_DIR")),
+			Dir:     strings.TrimSpace(os.Getenv("JOB_DIR")),
+			Timeout: durationEnvOrDefault("JOB_TIMEOUT", 30*time.Minute),
 		},
 		Security: SecurityConfig{
 			MaxDownloadBytes: bytesEnvOrDefault("MAX_DOWNLOAD_BYTES", 512<<20),

@@ -139,6 +139,16 @@ func TestCookieForExplicitPairSourceStripsCrossHostCookie(t *testing.T) {
 	}
 }
 
+func TestBuildYTDLPDownloadArgsNoProgressAbsent(t *testing.T) {
+	merger := &Merger{}
+	args := merger.buildYTDLPDownloadArgs("https://example.com/video", "18", "out.%(ext)s", MergeRequest{}, nil)
+	for _, arg := range args {
+		if arg == "--no-progress" {
+			t.Fatal("buildYTDLPDownloadArgs must not include --no-progress; it conflicts with --progress prepended by downloadWithYTDLP")
+		}
+	}
+}
+
 func TestFFmpegMuxerForFormat(t *testing.T) {
 	if got := ffmpegMuxerForFormat("m4a"); got != "ipod" {
 		t.Fatalf("ffmpegMuxerForFormat(m4a) = %q", got)

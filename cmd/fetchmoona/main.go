@@ -125,7 +125,7 @@ func newServer(cfg config.Config) (*http.Server, *slog.Logger, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	jobManager, err := storage.NewJobManager(cfg.Jobs.Dir, artifactStore)
+	jobManager, err := storage.NewJobManager(cfg.Jobs.Dir, artifactStore, cfg.Jobs.Timeout)
 	if err != nil {
 		return nil, nil, err
 	}

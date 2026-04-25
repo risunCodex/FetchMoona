@@ -156,7 +156,7 @@ func filterAndMapMedia(items []extract.MediaItem) []mediaItemResp {
 		sources := make([]sourceResp, 0, len(item.Sources))
 		itemTotal := int64(0)
 		for _, source := range item.Sources {
-			if source.FileSizeBytes <= 0 {
+			if source.FileSizeBytes < 0 {
 				continue
 			}
 			sources = append(sources, sourceResp{
@@ -166,7 +166,7 @@ func filterAndMapMedia(items []extract.MediaItem) []mediaItemResp {
 				FileSizeBytes: source.FileSizeBytes,
 				StreamProfile: source.StreamProfile,
 				IsProgressive: source.IsProgressive,
-				NeedsMerge:    source.NeedsProxy || (source.HasVideo && !source.HasAudio), // Simplified needsMerge logic for response
+				NeedsMerge:    (source.HasVideo && !source.HasAudio) || source.StreamProfile == extract.StreamProfileVideoOnlyAdaptive,
 			})
 			itemTotal += source.FileSizeBytes
 		}

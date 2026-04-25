@@ -13,7 +13,7 @@ func TestManagerCompletesJobAndPersistsArtifact(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manager, err := NewJobManager(filepath.Join(t.TempDir(), "jobs"), store)
+	manager, err := NewJobManager(filepath.Join(t.TempDir(), "jobs"), store, 30*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +56,7 @@ func TestManagerTracksActiveJobs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manager, err := NewJobManager(filepath.Join(t.TempDir(), "jobs"), store)
+	manager, err := NewJobManager(filepath.Join(t.TempDir(), "jobs"), store, 30*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +86,7 @@ func TestManagerMarksPanicAsFailed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manager, err := NewJobManager(filepath.Join(t.TempDir(), "jobs"), store)
+	manager, err := NewJobManager(filepath.Join(t.TempDir(), "jobs"), store, 30*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}

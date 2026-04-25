@@ -1,8 +1,8 @@
 package storage
 
 import (
-	"errors"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -49,7 +49,9 @@ func NewArtifactStore(root string, ttl time.Duration, maxBytes int64) (*Artifact
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return nil, fmt.Errorf("create artifact dir: %w", err)
 	}
-	return &ArtifactStore{root: root, ttl: ttl, maxBytes: maxBytes}, nil
+	store := &ArtifactStore{root: root, ttl: ttl, maxBytes: maxBytes}
+	go store.startCleanupLoop()
+	return store, nil
 }
 
 func (s *ArtifactStore) Root() string {
@@ -65,9 +67,6 @@ func (s *ArtifactStore) SaveFile(srcPath, filename, contentType string, size int
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.cleanupExpiredLocked(time.Now()); err != nil {
-		return nil, err
-	}
 	id, err := randomHexID("")
 	if err != nil {
 		return nil, err
@@ -139,9 +138,6 @@ func (s *ArtifactStore) Get(id string) (*Artifact, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.cleanupExpiredLocked(time.Now()); err != nil {
-		return nil, err
-	}
 	artifact, err := s.readManifestLocked(id)
 	if err != nil {
 		return nil, err
@@ -285,7 +281,14 @@ func (s *ArtifactStore) cleanupForQuotaLocked() error {
 	return nil
 }
 
+func (s *ArtifactStore) startCleanupLoop() {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for range ticker.C {
+		_ = s.CleanupExpired()
+	}
+}
+
 func sanitizeFilename(filename, fallbackPath string) string {
 	return extract.SanitizeFilename(filename, filepath.Base(strings.TrimSpace(fallbackPath)))
 }
-

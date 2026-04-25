@@ -33,7 +33,10 @@ type ArtifactConfig struct {
 	MaxBytes int64
 }
 
-type JobConfig struct{ Dir string }
+type JobConfig struct {
+	Dir     string
+	Timeout time.Duration
+}
 
 type SecurityConfig struct {
 	MaxDownloadBytes int64

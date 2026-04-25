@@ -46,10 +46,11 @@ type JobMetadata struct {
 }
 
 type JobManager struct {
-	dir       string
-	artifacts *ArtifactStore
-	mu        sync.Mutex
-	active    map[string]struct{}
+	dir        string
+	artifacts  *ArtifactStore
+	jobTimeout time.Duration
+	mu         sync.Mutex
+	active     map[string]struct{}
 }
 
 type JobUpdate struct {
@@ -59,14 +60,22 @@ type JobUpdate struct {
 
 type JobRunner func(context.Context, func(JobUpdate)) (*Artifact, JobMetadata, *JobError)
 
-func NewJobManager(dir string, artifactStore *ArtifactStore) (*JobManager, error) {
+func NewJobManager(dir string, artifactStore *ArtifactStore, jobTimeout time.Duration) (*JobManager, error) {
 	if strings.TrimSpace(dir) == "" {
 		dir = runtimepaths.Subdir("jobs")
+	}
+	if jobTimeout <= 0 {
+		jobTimeout = 30 * time.Minute
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("create job dir: %w", err)
 	}
-	return &JobManager{dir: dir, artifacts: artifactStore, active: map[string]struct{}{}}, nil
+	return &JobManager{
+		dir:        dir,
+		artifacts:  artifactStore,
+		jobTimeout: jobTimeout,
+		active:     map[string]struct{}{},
+	}, nil
 }
 
 func (m *JobManager) Create(jobType string, runner JobRunner) (*Job, error) {
@@ -111,7 +120,9 @@ func (m *JobManager) run(job *Job, runner JobRunner) {
 		_ = m.save(job)
 	}
 	update(JobUpdate{State: stageForType(job.Type)})
-	artifact, meta, jobErr := runner(context.Background(), update)
+	ctx, cancel := context.WithTimeout(context.Background(), m.jobTimeout)
+	defer cancel()
+	artifact, meta, jobErr := runner(ctx, update)
 	m.mu.Lock()
 	delete(m.active, job.ID)
 	m.mu.Unlock()
@@ -203,4 +214,3 @@ func stageForType(jobType string) string {
 		return StatePending
 	}
 }
-

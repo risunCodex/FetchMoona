@@ -279,7 +279,7 @@ func TestBuildExtractResponseUsesSourceMetadataAndMediaShape(t *testing.T) {
 	}
 }
 
-func TestBuildExtractResponseSkipsMediaWithoutKnownFileSize(t *testing.T) {
+func TestBuildExtractResponseKeepsMediaWithZeroKnownFileSize(t *testing.T) {
 	result := &extract.Result{
 		SourceURL:      "https://example.com/post",
 		Platform:       "youtube",
@@ -305,20 +305,29 @@ func TestBuildExtractResponseSkipsMediaWithoutKnownFileSize(t *testing.T) {
 	}
 
 	payload := buildExtractResponse(result)
-	if len(payload.Media) != 1 {
-		t.Fatalf("media length = %d, want 1", len(payload.Media))
+	if len(payload.Media) != 2 {
+		t.Fatalf("media length = %d, want 2", len(payload.Media))
 	}
-	if payload.Media[0].Index != 1 {
-		t.Fatalf("media[0].index = %d, want 1", payload.Media[0].Index)
+	if payload.Media[0].Index != 0 {
+		t.Fatalf("media[0].index = %d, want 0", payload.Media[0].Index)
 	}
 	if len(payload.Media[0].Sources) != 1 {
 		t.Fatalf("sources length = %d, want 1", len(payload.Media[0].Sources))
 	}
-	if payload.Media[0].Sources[0].FileSizeBytes != 2048 {
-		t.Fatalf("source size = %d, want 2048", payload.Media[0].Sources[0].FileSizeBytes)
+	if payload.Media[0].Sources[0].FileSizeBytes != 0 {
+		t.Fatalf("source size = %d, want 0", payload.Media[0].Sources[0].FileSizeBytes)
 	}
-	if payload.Media[0].FileSizeBytes != 2048 {
-		t.Fatalf("item size = %d, want 2048", payload.Media[0].FileSizeBytes)
+	if payload.Media[0].FileSizeBytes != 0 {
+		t.Fatalf("item size = %d, want 0", payload.Media[0].FileSizeBytes)
+	}
+	if payload.Media[1].Index != 1 {
+		t.Fatalf("media[1].index = %d, want 1", payload.Media[1].Index)
+	}
+	if len(payload.Media[1].Sources) != 2 {
+		t.Fatalf("sources length = %d, want 2", len(payload.Media[1].Sources))
+	}
+	if payload.Media[1].FileSizeBytes != 2048 {
+		t.Fatalf("item size = %d, want 2048", payload.Media[1].FileSizeBytes)
 	}
 }
 
@@ -337,7 +346,7 @@ func TestDownloadEndpointCanAutoEscalateToAsyncJob(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	jobManager, err := storage.NewJobManager(filepath.Join(t.TempDir(), "jobs"), artifactStore)
+	jobManager, err := storage.NewJobManager(filepath.Join(t.TempDir(), "jobs"), artifactStore, 30*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -370,7 +379,7 @@ func TestDownloadEndpointCanUsePreferRespondAsync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	jobManager, err := storage.NewJobManager(filepath.Join(t.TempDir(), "jobs"), artifactStore)
+	jobManager, err := storage.NewJobManager(filepath.Join(t.TempDir(), "jobs"), artifactStore, 30*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -403,7 +412,7 @@ func TestAsyncJobLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	jobManager, err := storage.NewJobManager(filepath.Join(t.TempDir(), "jobs"), artifactStore)
+	jobManager, err := storage.NewJobManager(filepath.Join(t.TempDir(), "jobs"), artifactStore, 30*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -539,7 +548,7 @@ func TestJobRejectsAmbiguousURLAndPairRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	jobManager, err := storage.NewJobManager(filepath.Join(t.TempDir(), "jobs"), artifactStore)
+	jobManager, err := storage.NewJobManager(filepath.Join(t.TempDir(), "jobs"), artifactStore, 30*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -557,7 +566,7 @@ func TestAsyncDownloadJobUsesSmartDownloadModeMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	jobManager, err := storage.NewJobManager(filepath.Join(t.TempDir(), "jobs"), artifactStore)
+	jobManager, err := storage.NewJobManager(filepath.Join(t.TempDir(), "jobs"), artifactStore, 30*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -845,5 +854,58 @@ func TestOversizedCookieRejected(t *testing.T) {
 	router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400", rec.Code)
+	}
+}
+
+func TestFilterAndMapMediaIncludesZeroByteSources(t *testing.T) {
+	items := []extract.MediaItem{
+		{
+			Index:    0,
+			Type:     "video",
+			Filename: "sample.mp4",
+			Sources: []extract.MediaSource{
+				{
+					URL:           "https://cdn.example.com/hls.m3u8",
+					FileSizeBytes: 0,
+					StreamProfile: extract.StreamProfileVideoOnlyAdaptive,
+					HasVideo:      true,
+				},
+				{
+					URL:           "https://cdn.example.com/invalid",
+					FileSizeBytes: -1,
+				},
+				{
+					URL:           "https://cdn.example.com/file.mp4",
+					FileSizeBytes: 1024,
+					StreamProfile: extract.StreamProfileMuxedProg,
+					HasVideo:      true,
+					HasAudio:      true,
+				},
+			},
+		},
+	}
+
+	got := filterAndMapMedia(items)
+	if len(got) != 1 {
+		t.Fatalf("len(got) = %d, want 1", len(got))
+	}
+	if len(got[0].Sources) != 2 {
+		t.Fatalf("len(got[0].Sources) = %d, want 2", len(got[0].Sources))
+	}
+
+	var hasZeroSource bool
+	for _, src := range got[0].Sources {
+		if src.URL == "https://cdn.example.com/hls.m3u8" {
+			hasZeroSource = true
+			if src.FileSizeBytes != 0 {
+				t.Fatalf("zero-byte source size = %d, want 0", src.FileSizeBytes)
+			}
+		}
+		if src.URL == "https://cdn.example.com/invalid" {
+			t.Fatal("negative-size source should have been filtered out")
+		}
+	}
+	if !hasZeroSource {
+		t.Fatal("expected zero-byte source to be included")
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -40,8 +41,10 @@ type HTTPClientOptions struct {
 	IdleConnTimeout time.Duration
 }
 type Client struct {
-	httpClient *http.Client
-	guard      *Guard
+	httpClient      *http.Client
+	guard           *Guard
+	noTimeoutOnce   sync.Once
+	noTimeoutClient *http.Client
 }
 
 func (c *Client) HTTPClient() *http.Client {
@@ -55,9 +58,12 @@ func (c *Client) HTTPClientWithoutTimeout() *http.Client {
 	if c == nil || c.httpClient == nil {
 		return http.DefaultClient
 	}
-	cloned := *c.httpClient
-	cloned.Timeout = 0
-	return &cloned
+	c.noTimeoutOnce.Do(func() {
+		cloned := *c.httpClient
+		cloned.Timeout = 0
+		c.noTimeoutClient = &cloned
+	})
+	return c.noTimeoutClient
 }
 
 func NewGuard(resolver Resolver, opts Options) (*Guard, error) {

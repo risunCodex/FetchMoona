@@ -32,7 +32,7 @@ func handleProxy(options RouterOptions) http.HandlerFunc {
 		// We use a context without timeout for streaming if needed, but the client might have its own.
 		// However, for media streaming, we typically want to respect the client's connection.
 		ctx := r.Context()
-		
+
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 		if err != nil {
 			writeError(w, r, extract.WrapCode(extract.KindInternal, "proxy_request_build_failed", "failed to build upstream request", false, err))
@@ -42,13 +42,8 @@ func handleProxy(options RouterOptions) http.HandlerFunc {
 		// Forward important headers
 		copyHeader(req.Header, r.Header, "Range")
 		copyHeader(req.Header, r.Header, "Accept")
-		
-		// Use a standard modern UA if client didn't provide one, or forward it
-		if ua := r.Header.Get("User-Agent"); ua != "" {
-			req.Header.Set("User-Agent", ua)
-		} else {
-			req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-		}
+
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 
 		// Execute request
 		// We use the HTTPClient directly to have full control over the response
@@ -72,7 +67,7 @@ func handleProxy(options RouterOptions) http.HandlerFunc {
 		// If we get a non-2xx/206 status, we should probably forward it or error out.
 		if resp.StatusCode >= 400 {
 			w.WriteHeader(resp.StatusCode)
-			io.Copy(w, resp.Body)
+			_, _ = io.Copy(w, io.LimitReader(resp.Body, 64*1024))
 			return
 		}
 

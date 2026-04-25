@@ -2,6 +2,7 @@ package auth
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -83,7 +84,7 @@ type MemoryNonceStore struct {
 	ttl    time.Duration
 }
 
-func NewMemoryNonceStore(ttl time.Duration) *MemoryNonceStore {
+func NewMemoryNonceStore(ctx context.Context, ttl time.Duration) *MemoryNonceStore {
 	if ttl <= 0 {
 		ttl = 5 * time.Minute
 	}
@@ -91,7 +92,7 @@ func NewMemoryNonceStore(ttl time.Duration) *MemoryNonceStore {
 		nonces: make(map[string]time.Time),
 		ttl:    ttl,
 	}
-	go store.cleanup()
+	go store.cleanup(ctx)
 	return store
 }
 
@@ -107,19 +108,24 @@ func (s *MemoryNonceStore) Use(nonce string) bool {
 	return true
 }
 
-func (s *MemoryNonceStore) cleanup() {
+func (s *MemoryNonceStore) cleanup(ctx context.Context) {
 	ticker := time.NewTicker(s.ttl)
 	defer ticker.Stop()
 
-	for range ticker.C {
-		s.mu.Lock()
-		cutoff := time.Now().Add(-s.ttl)
-		for nonce, usedAt := range s.nonces {
-			if usedAt.Before(cutoff) {
-				delete(s.nonces, nonce)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.mu.Lock()
+			cutoff := time.Now().Add(-s.ttl)
+			for nonce, usedAt := range s.nonces {
+				if usedAt.Before(cutoff) {
+					delete(s.nonces, nonce)
+				}
 			}
+			s.mu.Unlock()
 		}
-		s.mu.Unlock()
 	}
 }
 

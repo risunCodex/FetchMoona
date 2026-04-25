@@ -279,11 +279,11 @@ func (s *Downloader) downloadWithYTDLP(ctx context.Context, req DownloadRequest,
 	}
 	root, err := ensureDownloadRoot(req.TempRoot)
 	if err != nil {
-		return nil, err
+		return nil, extract.WrapCode(extract.KindInternal, "download_root_failed", "failed to prepare download directory", false, err)
 	}
 	tmpDir, err := os.MkdirTemp(root, "ytdlp-*")
 	if err != nil {
-		return nil, err
+		return nil, extract.WrapCode(extract.KindInternal, "download_tmpdir_failed", "failed to create temp directory", false, err)
 	}
 	outName := filepath.Base(filename)
 	outPath := filepath.Join(tmpDir, outName)
@@ -327,14 +327,7 @@ func (s *Downloader) downloadWithYTDLP(ctx context.Context, req DownloadRequest,
 	}
 
 	if update != nil {
-		scanner := bufio.NewScanner(stdout)
-		for scanner.Scan() {
-			line := scanner.Text()
-			if strings.HasPrefix(line, "download:[download]") {
-				progress := strings.TrimPrefix(line, "download:[download]")
-				update(storage.JobUpdate{Message: strings.TrimSpace(progress)})
-			}
-		}
+		scanYTDLPProgress(stdout, update)
 	} else {
 		// Drain output if no update func
 		_, _ = io.Copy(io.Discard, stdout)
@@ -342,7 +335,7 @@ func (s *Downloader) downloadWithYTDLP(ctx context.Context, req DownloadRequest,
 
 	if err := cmd.Wait(); err != nil {
 		_ = os.RemoveAll(tmpDir)
-		return nil, fmt.Errorf("yt-dlp failed: %w", err)
+		return nil, extract.WrapCode(extract.KindDownloadFailed, "download_command_failed", "yt-dlp download failed", true, err)
 	}
 
 	path, info, err := resolveDownloadedFile(tmpDir, outPath)
@@ -360,16 +353,16 @@ func (s *Downloader) downloadWithYTDLP(ctx context.Context, req DownloadRequest,
 func buildHeaders(req DownloadRequest) map[string]string {
 	headers := map[string]string{}
 	if ua := strings.TrimSpace(req.UserAgent); ua != "" {
-		headers["User-Agent"] = ua
+		headers[sanitizeHeaderToken("User-Agent")] = sanitizeHeaderValue(ua)
 	}
 	if cookie := strings.TrimSpace(req.CookieHeader); cookie != "" {
-		headers["Cookie"] = cookie
+		headers[sanitizeHeaderToken("Cookie")] = sanitizeHeaderValue(cookie)
 	}
 	if referer := strings.TrimSpace(req.Referer); referer != "" {
-		headers["Referer"] = referer
+		headers[sanitizeHeaderToken("Referer")] = sanitizeHeaderValue(referer)
 	}
 	if origin := strings.TrimSpace(req.Origin); origin != "" {
-		headers["Origin"] = origin
+		headers[sanitizeHeaderToken("Origin")] = sanitizeHeaderValue(origin)
 	}
 	return headers
 }
@@ -414,16 +407,53 @@ func (s *Downloader) shouldFallbackToYTDLP(targetURL string, err error) bool {
 	if appErr.Code != "download_save_failed" && appErr.Code != "download_request_failed" {
 		return false
 	}
-	urlLower := strings.ToLower(strings.TrimSpace(targetURL))
-	return strings.Contains(urlLower, "googlevideo.com") || strings.Contains(urlLower, "youtube.com") || strings.Contains(urlLower, "youtu.be")
+	return isGoogleVideoURL(targetURL)
 }
 
 func (s *Downloader) shouldPreferYTDLP(targetURL string) bool {
 	if s == nil || s.ytdlpPath == "" {
 		return false
 	}
+	return isGoogleVideoURL(targetURL)
+}
+
+func isGoogleVideoURL(targetURL string) bool {
 	urlLower := strings.ToLower(strings.TrimSpace(targetURL))
 	return strings.Contains(urlLower, "googlevideo.com") || strings.Contains(urlLower, "youtube.com") || strings.Contains(urlLower, "youtu.be")
+}
+
+func sanitizeHeaderValue(value string) string {
+	clean := strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == 0 {
+			return -1
+		}
+		return r
+	}, value)
+	return strings.TrimSpace(clean)
+}
+
+func sanitizeHeaderToken(value string) string {
+	clean := strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == 0 || r == ':' {
+			return -1
+		}
+		return r
+	}, value)
+	return strings.TrimSpace(clean)
+}
+
+func scanYTDLPProgress(reader io.Reader, update func(storage.JobUpdate)) {
+	if update == nil || reader == nil {
+		return
+	}
+	scanner := bufio.NewScanner(reader)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.HasPrefix(line, "download:[download]") {
+			progress := strings.TrimPrefix(line, "download:[download]")
+			update(storage.JobUpdate{Message: strings.TrimSpace(progress)})
+		}
+	}
 }
 
 func resolveDownloadedFile(dir string, expected string) (string, os.FileInfo, error) {
