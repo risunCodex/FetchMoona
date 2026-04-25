@@ -72,7 +72,7 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 	statsStore := options.Stats
 	mux := http.NewServeMux()
 	mux.Handle("GET /health", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeSuccess(w, r, http.StatusOK, buildHealthData(options.Health))
+		writeHealth(w, r, options.Health)
 	}))
 	mux.Handle("POST /api/v1/extract", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if err := requireService(service != nil, "extract_service_unavailable", "extract service is not configured"); err != nil {

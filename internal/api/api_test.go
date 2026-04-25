@@ -815,6 +815,37 @@ func TestHealthEndpointEnvelopeShape(t *testing.T) {
 	}
 }
 
+func TestHealthEndpointRendersHTMLForBrowserAccept(t *testing.T) {
+	router := NewRouter(slog.New(slog.NewTextHandler(bytes.NewBuffer(nil), nil)), nil, nil, nil, nil, RouterOptions{Health: HealthOptions{}})
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	req.Header.Set("Accept", "text/html")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if !strings.Contains(strings.ToLower(rec.Header().Get("Content-Type")), "text/html") {
+		t.Fatalf("content-type = %q, want text/html", rec.Header().Get("Content-Type"))
+	}
+	if !strings.Contains(rec.Body.String(), "Fetchmoona Health") {
+		t.Fatalf("body = %q", rec.Body.String())
+	}
+}
+
+func TestHealthEndpointJSONWhenFormatQueryForcesJSON(t *testing.T) {
+	router := NewRouter(slog.New(slog.NewTextHandler(bytes.NewBuffer(nil), nil)), nil, nil, nil, nil, RouterOptions{Health: HealthOptions{}})
+	req := httptest.NewRequest(http.MethodGet, "/health?format=json", nil)
+	req.Header.Set("Accept", "text/html")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if !strings.Contains(strings.ToLower(rec.Header().Get("Content-Type")), "application/json") {
+		t.Fatalf("content-type = %q, want application/json", rec.Header().Get("Content-Type"))
+	}
+}
+
 func TestStatsEndpointEnvelopeShape(t *testing.T) {
 	router := NewRouter(slog.New(slog.NewTextHandler(bytes.NewBuffer(nil), nil)), nil, nil, nil, nil, RouterOptions{Health: HealthOptions{}})
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/stats", nil)
