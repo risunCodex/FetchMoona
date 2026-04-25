@@ -32,6 +32,7 @@ type RouterOptions struct {
 	Jobs           JobService
 	ArtifactStore  ArtifactStore
 	OutboundClient *outbound.Client
+	Stats          *statsStore
 }
 
 type healthData struct {

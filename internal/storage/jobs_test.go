@@ -13,7 +13,7 @@ func TestManagerCompletesJobAndPersistsArtifact(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manager, err := NewJobManager(filepath.Join(t.TempDir(), "jobs"), store, 30*time.Minute)
+	manager, err := NewJobManager(filepath.Join(t.TempDir(), "jobs"), store, 30*time.Minute, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +56,7 @@ func TestManagerTracksActiveJobs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manager, err := NewJobManager(filepath.Join(t.TempDir(), "jobs"), store, 30*time.Minute)
+	manager, err := NewJobManager(filepath.Join(t.TempDir(), "jobs"), store, 30*time.Minute, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,12 +81,55 @@ func TestManagerTracksActiveJobs(t *testing.T) {
 	}
 }
 
+func TestCleanupStuckJobs(t *testing.T) {
+	store, err := NewArtifactStore(filepath.Join(t.TempDir(), "artifacts"), time.Minute, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, err := NewJobManager(filepath.Join(t.TempDir(), "jobs"), store, 30*time.Minute, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a job that blocks forever
+	started := make(chan struct{})
+	job, err := manager.Create("download", func(context.Context, func(JobUpdate)) (*Artifact, JobMetadata, *JobError) {
+		close(started)
+		select {} // block forever
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-started
+
+	// Backdate the startedAt in active map to simulate a stuck job
+	manager.mu.Lock()
+	manager.active[job.ID] = time.Now().UTC().Add(-31 * time.Minute)
+	manager.mu.Unlock()
+
+	manager.cleanupStuckJobs(30 * time.Minute)
+
+	if manager.ActiveCount() != 0 {
+		t.Fatalf("active jobs = %d, want 0 after cleanup", manager.ActiveCount())
+	}
+	stored, err := manager.read(job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.State != StateFailed {
+		t.Fatalf("state = %q, want %q", stored.State, StateFailed)
+	}
+	if stored.Error == nil || stored.Error.Code != "job_timeout" {
+		t.Fatalf("error = %#v, want job_timeout", stored.Error)
+	}
+}
+
 func TestManagerMarksPanicAsFailed(t *testing.T) {
 	store, err := NewArtifactStore(filepath.Join(t.TempDir(), "artifacts"), time.Minute, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	manager, err := NewJobManager(filepath.Join(t.TempDir(), "jobs"), store, 30*time.Minute)
+	manager, err := NewJobManager(filepath.Join(t.TempDir(), "jobs"), store, 30*time.Minute, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

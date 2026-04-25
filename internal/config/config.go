@@ -13,6 +13,14 @@ type Config struct {
 	Logging    LoggingConfig
 	Outbound   OutboundConfig
 	Auth       AuthConfig
+	RateLimit  RateLimitConfig
+}
+
+// RateLimitConfig controls per-platform upstream request rate limiting.
+type RateLimitConfig struct {
+	// PerPlatformRPS sets the maximum requests per second for each platform.
+	// Platforms not listed use the default of 10 req/sec.
+	PerPlatformRPS map[string]int
 }
 
 type HTTPConfig struct {

@@ -26,6 +26,7 @@ type statsStore struct {
 	mu              sync.Mutex
 	currentDate     string
 	updatedAt       time.Time
+	lastCleanup     time.Time
 	visitorsTotal   int64
 	visitorsToday   int64
 	extractTotal    int64
@@ -57,7 +58,7 @@ type statsLogRequest struct {
 	Amount int64  `json:"amount"`
 }
 
-var stats = newStatsStore()
+var _ = newStatsStore // keep newStatsStore reachable for default init in NewMux
 
 func newStatsStore() *statsStore {
 	root, err := runtimepaths.EnsureSubdir("stats")
@@ -86,6 +87,15 @@ func (s *statsStore) ensureDateLocked(now time.Time) {
 	s.seenVisitorKeys = make(map[string]struct{})
 }
 
+// cleanupStaleVisitors clears seenVisitorKeys if 24 hours have passed since last cleanup.
+// Must be called with s.mu held.
+func (s *statsStore) cleanupStaleVisitors(now time.Time) {
+	if now.Sub(s.lastCleanup) >= 24*time.Hour {
+		s.seenVisitorKeys = make(map[string]struct{})
+		s.lastCleanup = now
+	}
+}
+
 func (s *statsStore) recordVisit(visitorKey string) {
 	now := time.Now()
 	key := strings.TrimSpace(visitorKey)
@@ -95,6 +105,7 @@ func (s *statsStore) recordVisit(visitorKey string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureDateLocked(now)
+	s.cleanupStaleVisitors(now)
 	if _, exists := s.seenVisitorKeys[key]; exists {
 		return
 	}
@@ -243,28 +254,32 @@ func mapKeys(values map[string]struct{}) []string {
 	return keys
 }
 
-func handleStats(w http.ResponseWriter, r *http.Request) {
-	writeSuccess(w, r, http.StatusOK, stats.snapshot())
+func handleStats(statsStore *statsStore) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		writeSuccess(w, r, http.StatusOK, statsStore.snapshot())
+	}
 }
 
-func handleStatsLog(w http.ResponseWriter, r *http.Request) {
-	var body statsLogRequest
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&body); err != nil {
-		writeError(w, r, extract.WrapCode(extract.KindInvalidInput, "invalid_request_body", "invalid request body", false, err))
-		return
+func handleStatsLog(statsStore *statsStore) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var body statsLogRequest
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&body); err != nil {
+			writeError(w, r, extract.WrapCode(extract.KindInvalidInput, "invalid_request_body", "invalid request body", false, err))
+			return
+		}
+		switch statsEvent(strings.TrimSpace(body.Event)) {
+		case statsEventVisit:
+			statsStore.recordVisit(netutil.ClientIP(r))
+		case statsEventExtraction:
+			statsStore.recordExtraction(body.Amount)
+		case statsEventDownload:
+			statsStore.recordDownload(body.Amount)
+		default:
+			writeError(w, r, extract.WrapCode(extract.KindInvalidInput, "unsupported_stats_event", "unsupported stats event", false, nil))
+			return
+		}
+		writeSuccess(w, r, http.StatusOK, map[string]any{"ok": true})
 	}
-	switch statsEvent(strings.TrimSpace(body.Event)) {
-	case statsEventVisit:
-		stats.recordVisit(netutil.ClientIP(r))
-	case statsEventExtraction:
-		stats.recordExtraction(body.Amount)
-	case statsEventDownload:
-		stats.recordDownload(body.Amount)
-	default:
-		writeError(w, r, extract.WrapCode(extract.KindInvalidInput, "unsupported_stats_event", "unsupported stats event", false, nil))
-		return
-	}
-	writeSuccess(w, r, http.StatusOK, map[string]any{"ok": true})
 }

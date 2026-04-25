@@ -11,24 +11,27 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	"fetchmoona/internal/extract"
 	"fetchmoona/internal/netutil"
+	"fetchmoona/internal/outbound"
 	"fetchmoona/internal/platform/probe"
 )
 
 const apiURL = "https://www.tikwm.com/api/"
 
+// Extractor extracts media from TikTok videos.
 type Extractor struct{ client probe.Doer }
 
+// NewExtractor creates a new TikTok extractor with the given HTTP client.
 func NewExtractor(client probe.Doer) *Extractor {
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = outbound.NewDefaultHTTPClient()
 	}
 	return &Extractor{client: client}
 }
 
+// Match returns true if the URL is a valid TikTok URL.
 func Match(rawURL string) bool {
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
@@ -40,6 +43,7 @@ func Match(rawURL string) bool {
 
 func (e *Extractor) Match(rawURL string) bool { return Match(rawURL) }
 
+// Extract extracts media metadata from a TikTok URL.
 func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.ExtractOptions) (*extract.Result, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -56,7 +60,7 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 	}
 	resp, err := e.client.Do(req)
 	if err != nil {
-		return nil, extract.Wrap(extract.KindUpstreamFailure, "tiktok upstream request failed", err)
+		return nil, extract.Wrap(extract.KindUpstreamFailure, extract.ErrMsgUpstreamFailure, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -91,11 +95,17 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 	}
 	videoURL := extract.FirstNonEmpty(strings.TrimSpace(payload.Data.HDPlay), strings.TrimSpace(payload.Data.Play))
 	if videoURL == "" {
-		return nil, extract.WrapCode(extract.KindExtractionFailed, "selector_empty_result", "no media found in tiktok payload", false, nil)
+		return nil, extract.WrapCode(extract.KindExtractionFailed, extract.ErrCodeNoMedia, extract.ErrMsgNoMediaFound, false, nil)
 	}
 	size := probe.SizeWithDoer(ctx, e.client, videoURL, map[string]string{"Referer": rawURL, "User-Agent": defaultUserAgent})
 	media := []extract.MediaItem{{Index: 0, Type: "video", ThumbnailURL: strings.TrimSpace(payload.Data.OriginCover), FileSizeBytes: size, Sources: []extract.MediaSource{{FormatID: "hd", Quality: "hd", URL: videoURL, Referer: rawURL, Origin: extract.SourceOrigin(rawURL), MIMEType: "video/mp4", Protocol: "https", Container: "mp4", DurationSeconds: float64(payload.Data.Duration), FileSizeBytes: size, HasAudio: true, HasVideo: true, IsProgressive: true}}}}
-	return &extract.Result{SourceURL: rawURL, Platform: "tiktok", ExtractProfile: "native", ContentType: "video", Visibility: "public", Title: strings.TrimSpace(payload.Data.Title), Author: extract.Author{Name: strings.TrimSpace(payload.Data.Author.Nickname), Handle: strings.TrimSpace(payload.Data.Author.UniqueID)}, Engagement: extract.Engagement{Views: extract.SanitizeStat(payload.Data.PlayCount), Likes: extract.SanitizeStat(payload.Data.DiggCount), Comments: extract.SanitizeStat(payload.Data.CommentCount), Shares: extract.SanitizeStat(payload.Data.ShareCount)}, FileSizeBytes: size, Media: media}, nil
+	return extract.NewResultBuilder(rawURL, "tiktok", "native").
+		ContentType("video").
+		Title(strings.TrimSpace(payload.Data.Title)).
+		Author(strings.TrimSpace(payload.Data.Author.Nickname), strings.TrimSpace(payload.Data.Author.UniqueID)).
+		Engagement(payload.Data.PlayCount, payload.Data.DiggCount, payload.Data.CommentCount, payload.Data.ShareCount, 0).
+		Media(media).
+		Build(), nil
 }
 
 func decodedBody(resp *http.Response) io.Reader {

@@ -128,7 +128,7 @@ func (s *Converter) Convert(ctx context.Context, req ConvertRequest) (*ConvertRe
 	if s.ffmpegPath == "" {
 		return nil, extract.WrapCode(extract.KindInternal, "ffmpeg_unavailable", "ffmpeg is unavailable", false, nil)
 	}
-	s.log(ctx, slog.LevelInfo, "convert_stage", slog.String("stage", "start"), slog.String("url", req.URL), slog.String("format", strings.TrimSpace(req.Format)))
+	s.logInfo(ctx, "convert_stage", slog.String("stage", "start"), slog.String("url", req.URL), slog.String("format", strings.TrimSpace(req.Format)))
 	format := normalizeConvertFormat(req.Format, req.AudioOnly)
 	filename := sanitizeConvertOutputName(req.Filename, format)
 	convertRoot, err := runtimepaths.EnsureSubdir("conversions")
@@ -147,7 +147,7 @@ func (s *Converter) Convert(ctx context.Context, req ConvertRequest) (*ConvertRe
 	cmd.Env = procenv.MinimalEnv()
 	if output, err := cmd.CombinedOutput(); err != nil {
 		_ = os.Remove(outputPath)
-		s.log(ctx, slog.LevelWarn, "convert_stage", slog.String("stage", "command_failed"), slog.String("url", req.URL), slog.String("error", strings.TrimSpace(string(output))))
+		s.logWarn(ctx, "convert_stage", slog.String("stage", "command_failed"), slog.String("url", req.URL), slog.String("error", strings.TrimSpace(string(output))))
 		return nil, extract.WrapCode(extract.KindConvertFailed, "convert_command_failed", strings.TrimSpace(string(output)), false, err)
 	}
 	info, err := os.Stat(outputPath)
@@ -158,7 +158,7 @@ func (s *Converter) Convert(ctx context.Context, req ConvertRequest) (*ConvertRe
 		_ = os.Remove(outputPath)
 		return nil, err
 	}
-	s.log(ctx, slog.LevelInfo, "convert_stage", slog.String("stage", "completed"), slog.String("url", req.URL), slog.String("format", format), slog.Int64("bytes", info.Size()))
+	s.logInfo(ctx, "convert_stage", slog.String("stage", "completed"), slog.String("url", req.URL), slog.String("format", format), slog.Int64("bytes", info.Size()))
 	return &ConvertResult{FilePath: outputPath, Filename: filename, ContentType: convertContentTypeFromFormat(format), ContentBytes: info.Size()}, nil
 }
 
@@ -329,7 +329,7 @@ func (s *Merger) Merge(ctx context.Context, req MergeRequest, update func(storag
 		ctx = context.Background()
 	}
 	if strings.TrimSpace(req.URL) != "" {
-		s.log(ctx, slog.LevelInfo, "merge_stage", slog.String("stage", "source_request"), slog.String("url", req.URL), slog.String("quality", req.Quality), slog.String("format", req.Format))
+		s.logInfo(ctx, "merge_stage", slog.String("stage", "source_request"), slog.String("url", req.URL), slog.String("quality", req.Quality), slog.String("format", req.Format))
 		return s.mergeFromSource(ctx, req, update)
 	}
 	if strings.TrimSpace(req.VideoURL) == "" || strings.TrimSpace(req.AudioURL) == "" {
@@ -926,10 +926,34 @@ func (s *Converter) log(ctx context.Context, level slog.Level, message string, a
 	s.logger.LogAttrs(ctx, level, message, attrs...)
 }
 
+func (s *Converter) logInfo(ctx context.Context, msg string, attrs ...slog.Attr) {
+	s.log(ctx, slog.LevelInfo, msg, attrs...)
+}
+
+func (s *Converter) logWarn(ctx context.Context, msg string, attrs ...slog.Attr) {
+	s.log(ctx, slog.LevelWarn, msg, attrs...)
+}
+
+func (s *Converter) logError(ctx context.Context, msg string, attrs ...slog.Attr) {
+	s.log(ctx, slog.LevelError, msg, attrs...)
+}
+
 func (s *Merger) log(ctx context.Context, level slog.Level, message string, attrs ...slog.Attr) {
 	if s == nil || s.logger == nil {
 		return
 	}
 	attrs = append([]slog.Attr{slog.String("request_id", middleware.FromContext(ctx))}, attrs...)
 	s.logger.LogAttrs(ctx, level, message, attrs...)
+}
+
+func (s *Merger) logInfo(ctx context.Context, msg string, attrs ...slog.Attr) {
+	s.log(ctx, slog.LevelInfo, msg, attrs...)
+}
+
+func (s *Merger) logWarn(ctx context.Context, msg string, attrs ...slog.Attr) {
+	s.log(ctx, slog.LevelWarn, msg, attrs...)
+}
+
+func (s *Merger) logError(ctx context.Context, msg string, attrs ...slog.Attr) {
+	s.log(ctx, slog.LevelError, msg, attrs...)
 }

@@ -128,6 +128,49 @@ func (g *Guard) ValidateHost(ctx context.Context, host string) error {
 	}
 	return nil
 }
+const (
+	defaultHTTPTimeout = 30 * time.Second
+
+	// dialTimeout is the maximum time to establish a TCP connection.
+	dialTimeout = 10 * time.Second
+	// keepAliveTimeout is the interval for TCP keep-alive probes.
+	keepAliveTimeout = 30 * time.Second
+	// tlsHandshakeTimeout is the maximum time to complete a TLS handshake.
+	tlsHandshakeTimeout = 10 * time.Second
+	// expectContinueTimeout is the time to wait for a 100-continue response before sending the request body.
+	expectContinueTimeout = 1 * time.Second
+
+	defaultMaxIdleConns        = 100
+	defaultMaxIdleConnsPerHost = 10
+)
+
+var (
+	defaultHTTPClientOnce sync.Once
+	defaultHTTPClientInst *http.Client
+)
+
+// NewDefaultHTTPClient returns a shared singleton HTTP client with connection pooling.
+// Safe for concurrent use; connections are reused across calls.
+func NewDefaultHTTPClient() *http.Client {
+	defaultHTTPClientOnce.Do(func() {
+		defaultHTTPClientInst = &http.Client{
+			Timeout: defaultHTTPTimeout,
+			Transport: &http.Transport{
+				Proxy:                 http.ProxyFromEnvironment,
+				DialContext:           (&net.Dialer{Timeout: dialTimeout, KeepAlive: keepAliveTimeout}).DialContext,
+				ForceAttemptHTTP2:     true,
+				MaxIdleConns:          defaultMaxIdleConns,
+				MaxIdleConnsPerHost:   defaultMaxIdleConnsPerHost,
+				IdleConnTimeout:       90 * time.Second,
+				TLSHandshakeTimeout:   tlsHandshakeTimeout,
+				ExpectContinueTimeout: expectContinueTimeout,
+				DisableKeepAlives:     false,
+			},
+		}
+	})
+	return defaultHTTPClientInst
+}
+
 func NewHTTPClient(guard *Guard, opts HTTPClientOptions) *Client {
 	httpClient := opts.Client
 	if httpClient == nil {
@@ -149,14 +192,14 @@ func NewHTTPClient(guard *Guard, opts HTTPClientOptions) *Client {
 		}
 		transport := &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
-			DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			DialContext:           (&net.Dialer{Timeout: dialTimeout, KeepAlive: keepAliveTimeout}).DialContext,
 			ForceAttemptHTTP2:     true,
 			MaxIdleConns:          maxIdleConns,
 			MaxIdleConnsPerHost:   maxConnsPerHost,
 			MaxConnsPerHost:       maxConnsPerHost,
 			IdleConnTimeout:       idleConnTimeout,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ExpectContinueTimeout: 1 * time.Second,
+			TLSHandshakeTimeout:   tlsHandshakeTimeout,
+			ExpectContinueTimeout: expectContinueTimeout,
 		}
 		httpClient = &http.Client{Timeout: timeout, Transport: transport}
 	}

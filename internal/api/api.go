@@ -66,6 +66,10 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 	if logger == nil {
 		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
 	}
+	if options.Stats == nil {
+		options.Stats = newStatsStore()
+	}
+	statsStore := options.Stats
 	mux := http.NewServeMux()
 	mux.Handle("GET /health", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeSuccess(w, r, http.StatusOK, buildHealthData(options.Health))
@@ -93,7 +97,7 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 			writeError(w, r, err)
 			return
 		}
-		stats.recordExtraction(1)
+		statsStore.recordExtraction(1)
 		writeSuccess(w, r, http.StatusOK, buildExtractResponse(result))
 	}))
 	mux.Handle("POST /api/v1/download", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -141,7 +145,7 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 		if strings.TrimSpace(result.DownloadMethod) != "" {
 			w.Header().Set("X-Fetchmoona-Downloader", result.DownloadMethod)
 		}
-		stats.recordDownload(1)
+		statsStore.recordDownload(1)
 		serveFileDownload(w, r, result.FilePath, result.Filename, result.ContentType, result.ContentBytes)
 	}))
 	mux.Handle("POST /api/v1/convert", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -164,7 +168,7 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 			return
 		}
 		defer os.Remove(result.FilePath)
-		stats.recordDownload(1)
+		statsStore.recordDownload(1)
 		serveFileDownload(w, r, result.FilePath, result.Filename, result.ContentType, result.ContentBytes)
 	}))
 	mux.Handle("POST /api/v1/merge", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -187,7 +191,7 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 			return
 		}
 		defer os.Remove(result.FilePath)
-		stats.recordDownload(1)
+		statsStore.recordDownload(1)
 		serveFileDownload(w, r, result.FilePath, result.Filename, result.ContentType, result.ContentBytes)
 	}))
 	mux.Handle("POST /api/v1/jobs", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -233,12 +237,12 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 			writeError(w, r, extract.WrapCode(extract.KindInvalidInput, "artifact_missing", "artifact is unavailable", false, err))
 			return
 		}
-		stats.recordDownload(1)
+		statsStore.recordDownload(1)
 		serveFileDownload(w, r, artifact.Path, artifact.Filename, artifact.ContentType, artifact.ContentBytes)
 	}))
 	mux.Handle("GET /api/v1/proxy", handleProxy(options))
-	mux.Handle("GET /api/v1/stats", http.HandlerFunc(handleStats))
-	mux.Handle("POST /api/v1/stats/log", http.HandlerFunc(handleStatsLog))
+	mux.Handle("GET /api/v1/stats", handleStats(statsStore))
+	mux.Handle("POST /api/v1/stats/log", handleStatsLog(statsStore))
 	return mux
 }
 

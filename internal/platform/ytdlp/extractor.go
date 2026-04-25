@@ -22,6 +22,7 @@ type Runner interface {
 
 type ExecRunner struct{}
 
+// Extractor extracts media from URLs using yt-dlp.
 type Extractor struct {
 	binaryPath string
 	runner     Runner
@@ -32,10 +33,13 @@ type CommandOptions struct{ CookieFile string }
 type cookiePair struct{ name, value string }
 
 const (
+	// maxCommandOutputBytes caps yt-dlp stdout/stderr at 8MB to prevent memory exhaustion from unexpectedly large output.
 	maxCommandOutputBytes = 8 << 20
-	maxCookieFileBytes    = 16 << 10
+	// maxCookieFileBytes caps cookie file size at 16KB to limit exposure of sensitive credential data.
+	maxCookieFileBytes = 16 << 10
 )
 
+// NewExtractor creates a new yt-dlp extractor with the given binary path and runner.
 func NewExtractor(binaryPath string, runner Runner) *Extractor {
 	if strings.TrimSpace(binaryPath) == "" {
 		binaryPath = "yt-dlp"
@@ -46,6 +50,7 @@ func NewExtractor(binaryPath string, runner Runner) *Extractor {
 	return &Extractor{binaryPath: binaryPath, runner: runner}
 }
 
+// Run executes yt-dlp with the given arguments and returns its output.
 func (ExecRunner) Run(ctx context.Context, name string, args ...string) (Output, error) {
 	if err := validateBinaryPath(name); err != nil {
 		return Output{}, err
@@ -63,6 +68,7 @@ func (ExecRunner) Run(ctx context.Context, name string, args ...string) (Output,
 	return Output{Stdout: stdout.Bytes(), Stderr: stderr.Bytes()}, err
 }
 
+// Extract extracts media metadata from a URL using yt-dlp.
 func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.ExtractOptions) (*extract.Result, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -110,10 +116,10 @@ func classifyCommandError(ctx context.Context, stderr string, err error) *extrac
 		return extract.WrapCode(extract.KindTimeout, "ytdlp_cancelled", safeCommandMessage(stderr, "yt-dlp was cancelled"), true, err)
 	}
 	if isAuthError(lower) {
-		return extract.WrapCode(extract.KindAuthRequired, "ytdlp_auth_required", safeCommandMessage(stderr, "authentication is required"), false, err)
+		return extract.WrapCode(extract.KindAuthRequired, "ytdlp_auth_required", safeCommandMessage(stderr, extract.ErrMsgAuthRequired), false, err)
 	}
 	if isUpstreamError(lower) {
-		return extract.WrapCode(extract.KindUpstreamFailure, "ytdlp_upstream_failure", safeCommandMessage(stderr, "upstream request failed"), true, err)
+		return extract.WrapCode(extract.KindUpstreamFailure, "ytdlp_upstream_failure", safeCommandMessage(stderr, extract.ErrMsgUpstreamFailure), true, err)
 	}
 	return nil
 }

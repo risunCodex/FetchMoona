@@ -346,7 +346,7 @@ func TestDownloadEndpointCanAutoEscalateToAsyncJob(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	jobManager, err := storage.NewJobManager(filepath.Join(t.TempDir(), "jobs"), artifactStore, 30*time.Minute)
+	jobManager, err := storage.NewJobManager(filepath.Join(t.TempDir(), "jobs"), artifactStore, 30*time.Minute, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -379,7 +379,7 @@ func TestDownloadEndpointCanUsePreferRespondAsync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	jobManager, err := storage.NewJobManager(filepath.Join(t.TempDir(), "jobs"), artifactStore, 30*time.Minute)
+	jobManager, err := storage.NewJobManager(filepath.Join(t.TempDir(), "jobs"), artifactStore, 30*time.Minute, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -412,7 +412,7 @@ func TestAsyncJobLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	jobManager, err := storage.NewJobManager(filepath.Join(t.TempDir(), "jobs"), artifactStore, 30*time.Minute)
+	jobManager, err := storage.NewJobManager(filepath.Join(t.TempDir(), "jobs"), artifactStore, 30*time.Minute, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -548,7 +548,7 @@ func TestJobRejectsAmbiguousURLAndPairRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	jobManager, err := storage.NewJobManager(filepath.Join(t.TempDir(), "jobs"), artifactStore, 30*time.Minute)
+	jobManager, err := storage.NewJobManager(filepath.Join(t.TempDir(), "jobs"), artifactStore, 30*time.Minute, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -566,7 +566,7 @@ func TestAsyncDownloadJobUsesSmartDownloadModeMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	jobManager, err := storage.NewJobManager(filepath.Join(t.TempDir(), "jobs"), artifactStore, 30*time.Minute)
+	jobManager, err := storage.NewJobManager(filepath.Join(t.TempDir(), "jobs"), artifactStore, 30*time.Minute, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

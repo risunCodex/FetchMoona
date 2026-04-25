@@ -8,9 +8,9 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
-	"time"
 
 	"fetchmoona/internal/extract"
+	"fetchmoona/internal/outbound"
 	"fetchmoona/internal/platform/probe"
 )
 
@@ -21,6 +21,7 @@ const (
 
 var shortcodeRegex = regexp.MustCompile(`/(?:p|reels?|tv)/([A-Za-z0-9_-]+)`)
 
+// Extractor extracts media from Instagram posts.
 type Extractor struct{ client probe.Getter }
 
 func formatIGQualityLabel(width, height int, isVideo bool) string {
@@ -42,8 +43,10 @@ func formatIGQualityLabel(width, height int, isVideo bool) string {
 	return label
 }
 
+// NewExtractor creates a new Instagram extractor with the given HTTP client.
 func NewExtractor(client probe.Getter) *Extractor {
 	if client == nil {
+		c := outbound.NewDefaultHTTPClient()
 		client = probe.GetterFunc(func(ctx context.Context, rawURL string, headers map[string]string) (*http.Response, error) {
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 			if err != nil {
@@ -52,12 +55,13 @@ func NewExtractor(client probe.Getter) *Extractor {
 			for k, v := range headers {
 				req.Header.Set(k, v)
 			}
-			return (&http.Client{Timeout: 30 * time.Second}).Do(req)
+			return c.Do(req)
 		})
 	}
 	return &Extractor{client: client}
 }
 
+// Match returns true if the URL is a valid Instagram URL.
 func Match(rawURL string) bool {
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
@@ -68,10 +72,11 @@ func Match(rawURL string) bool {
 }
 func (e *Extractor) Match(rawURL string) bool { return Match(rawURL) }
 
+// Extract extracts media metadata from an Instagram URL.
 func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.ExtractOptions) (*extract.Result, error) {
 	shortcode := extractShortcode(rawURL)
 	if shortcode == "" {
-		return nil, extract.Wrap(extract.KindInvalidInput, "invalid instagram url", nil)
+		return nil, extract.Wrap(extract.KindInvalidInput, extract.ErrMsgInvalidURL, nil)
 	}
 	variables := fmt.Sprintf(`{"shortcode":"%s","fetch_tagged_user_count":null,"hoisted_comment_id":null,"hoisted_reply_id":null}`, shortcode)
 	apiURL := fmt.Sprintf("%s?doc_id=%s&variables=%s", graphQLAPI, graphQLDocID, url.QueryEscape(variables))
@@ -81,7 +86,7 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 	}
 	resp, err := e.client.Get(ctx, apiURL, headers)
 	if err != nil {
-		return nil, extract.Wrap(extract.KindUpstreamFailure, "instagram upstream request failed", err)
+		return nil, extract.Wrap(extract.KindUpstreamFailure, extract.ErrMsgUpstreamFailure, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -182,7 +187,13 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 	} else {
 		appendNode(0, m.IsVideo, m.DisplayURL, m.VideoURL, m.Dimensions.Width, m.Dimensions.Height)
 	}
-	return &extract.Result{SourceURL: rawURL, Platform: "instagram", ExtractProfile: "native", ContentType: detectContentType(rawURL, items), Visibility: "public", Title: caption, Author: extract.Author{Name: strings.TrimSpace(m.Owner.FullName), Handle: strings.TrimSpace(m.Owner.Username)}, Engagement: extract.Engagement{Views: extract.SanitizeStat(m.VideoViewCount), Likes: extract.SanitizeStat(m.PreviewLike.Count), Comments: extract.SanitizeStat(m.CommentCount.Count)}, FileSizeBytes: extract.SumMediaSizes(items), Media: items}, nil
+	return extract.NewResultBuilder(rawURL, "instagram", "native").
+		ContentType(detectContentType(rawURL, items)).
+		Title(caption).
+		Author(strings.TrimSpace(m.Owner.FullName), strings.TrimSpace(m.Owner.Username)).
+		Engagement(m.VideoViewCount, m.PreviewLike.Count, m.CommentCount.Count, 0, 0).
+		Media(items).
+		Build(), nil
 }
 
 func extractShortcode(rawURL string) string {

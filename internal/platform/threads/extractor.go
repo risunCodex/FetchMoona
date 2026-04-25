@@ -11,9 +11,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"fetchmoona/internal/extract"
+	"fetchmoona/internal/outbound"
 	"fetchmoona/internal/platform/probe"
 )
 
@@ -49,28 +49,32 @@ var fetchProfiles = []map[string]string{
 	},
 }
 
+// Extractor extracts media from Threads posts.
 type Extractor struct{ client probe.Getter }
 type mediaCandidate struct {
 	url   string
 	score int
 }
 
+// NewExtractor creates a new Threads extractor with the given HTTP client.
 func NewExtractor(client probe.Getter) *Extractor {
 	if client == nil {
 		client = probe.GetterFunc(defaultGet)
 	}
 	return &Extractor{client: client}
 }
+// Match returns true if the URL is a valid Threads URL.
 func Match(rawURL string) bool                { return isThreadsURL(rawURL) }
 func (e *Extractor) Match(rawURL string) bool { return Match(rawURL) }
 
+// Extract extracts media metadata from a Threads URL.
 func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.ExtractOptions) (*extract.Result, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	normalizedURL, err := normalizeThreadsURL(rawURL)
 	if err != nil {
-		return nil, extract.Wrap(extract.KindInvalidInput, "invalid threads url", err)
+		return nil, extract.Wrap(extract.KindInvalidInput, extract.ErrMsgInvalidURL, err)
 	}
 	var (
 		body        []byte
@@ -122,10 +126,10 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 		}
 	}
 	if len(body) == 0 {
-		return nil, extract.Wrap(extract.KindUpstreamFailure, "threads fetch failed", nil)
+		return nil, extract.Wrap(extract.KindUpstreamFailure, extract.ErrMsgUpstreamFailure, nil)
 	}
 	if len(videos) == 0 && len(images) == 0 {
-		return nil, extract.WrapCode(extract.KindExtractionFailed, "selector_empty_result", "threads media not found", false, nil)
+		return nil, extract.WrapCode(extract.KindExtractionFailed, extract.ErrCodeNoMedia, extract.ErrMsgNoMediaFound, false, nil)
 	}
 	title := strings.TrimSpace(meta["og:title"])
 	description := strings.TrimSpace(meta["og:description"])
@@ -146,7 +150,13 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 		items = append(items, extract.MediaItem{Index: idx, Type: "image", ThumbnailURL: mediaURL, FileSizeBytes: size, Sources: []extract.MediaSource{{Quality: "original", URL: mediaURL, Referer: resolvedURL, Origin: extract.SourceOrigin(resolvedURL), MIMEType: mimeType, Protocol: protocolFromURL(mediaURL), Container: container, FileSizeBytes: size}}})
 		idx++
 	}
-	return &extract.Result{SourceURL: rawURL, Platform: "threads", ExtractProfile: "native", ContentType: contentType(items), Visibility: "public", Title: extract.FirstNonEmpty(title, description), Author: extract.Author{Handle: handle}, Engagement: extract.Engagement{Views: views, Likes: likes, Comments: comments, Shares: shares}, FileSizeBytes: extract.SumMediaSizes(items), Media: items}, nil
+	return extract.NewResultBuilder(rawURL, "threads", "native").
+		ContentType(contentType(items)).
+		Title(extract.FirstNonEmpty(title, description)).
+		Author("", handle).
+		Engagement(views, likes, comments, shares, 0).
+		Media(items).
+		Build(), nil
 }
 
 func defaultGet(ctx context.Context, rawURL string, headers map[string]string) (*http.Response, error) {
@@ -157,7 +167,7 @@ func defaultGet(ctx context.Context, rawURL string, headers map[string]string) (
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	return (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	return outbound.NewDefaultHTTPClient().Do(req)
 }
 func isThreadsURL(rawURL string) bool {
 	u, err := url.Parse(strings.TrimSpace(rawURL))

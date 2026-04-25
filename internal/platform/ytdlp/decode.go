@@ -80,7 +80,12 @@ func MapResult(rawURL string, dump *Dump) (*extract.Result, error) {
 	for i := range media {
 		media[i].Index = i
 	}
-	return &extract.Result{SourceURL: extract.FirstNonEmpty(strings.TrimSpace(dump.WebpageURL), rawURL), Platform: platform, ExtractProfile: "generic", ContentType: "post", Visibility: "public", Title: strings.TrimSpace(dump.Title), Author: extract.Author{Name: strings.TrimSpace(dump.Uploader), Handle: strings.TrimSpace(dump.UploaderID)}, Engagement: extract.Engagement{Views: extract.SanitizeStat(dump.ViewCount), Likes: extract.SanitizeStat(dump.LikeCount), Comments: extract.SanitizeStat(dump.CommentCount), Shares: extract.SanitizeStat(maxInt64(dump.RepostCount, dump.ShareCount)), Bookmarks: extract.SanitizeStat(dump.BookmarkCount)}, FileSizeBytes: extract.SumMediaSizes(media), Media: media}, nil
+	return extract.NewResultBuilder(extract.FirstNonEmpty(strings.TrimSpace(dump.WebpageURL), rawURL), platform, "generic").
+		Title(strings.TrimSpace(dump.Title)).
+		Author(strings.TrimSpace(dump.Uploader), strings.TrimSpace(dump.UploaderID)).
+		Engagement(dump.ViewCount, dump.LikeCount, dump.CommentCount, maxInt64(dump.RepostCount, dump.ShareCount), dump.BookmarkCount).
+		Media(media).
+		Build(), nil
 }
 
 func normalizeDirectProgressiveVideos(media []extract.MediaItem) []extract.MediaItem {

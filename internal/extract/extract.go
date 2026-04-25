@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -44,6 +45,7 @@ const (
 	KindConvertFailed       Kind = "convert_failed"
 	KindTimeout             Kind = "timeout"
 	KindInternal            Kind = "internal"
+	KindRateLimited         Kind = "rate_limited"
 )
 
 type AppError struct {
@@ -154,11 +156,17 @@ type Entry struct {
 
 type Registry struct{ entries []Entry }
 
+// CircuitBreaker guards extractor calls per platform.
+type CircuitBreaker interface {
+	Call(platform string, fn func() error) error
+}
+
 type service struct {
 	registry  *Registry
 	universal UniversalExtractor
 	validator URLValidator
 	cache     Cache
+	cb        CircuitBreaker
 	logger    *slog.Logger
 }
 
@@ -310,6 +318,11 @@ func (s *service) Extract(ctx context.Context, rawURL string, opts ExtractOption
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
 		return nil, Wrap(KindInvalidInput, "url is required", nil)
@@ -338,15 +351,15 @@ func (s *service) Extract(ctx context.Context, rawURL string, opts ExtractOption
 	if s.cache != nil {
 		cached, ok, err := s.cache.Get(cacheKey)
 		if err == nil && ok {
-			s.log(ctx, slog.LevelInfo, "extract_stage", slog.String("stage", "cache_hit"), slog.String("url", rawURL), slog.String("platform", cached.Platform))
+			s.logInfo(ctx, "extract_stage", slog.String("stage", "cache_hit"), slog.String("url", rawURL), slog.String("platform", cached.Platform))
 			return finalizeResult(cached, rawURL, cached.Platform, cached.ExtractProfile)
 		}
 	}
 	if extractor != nil {
-		s.log(ctx, slog.LevelInfo, "extract_stage", slog.String("stage", "native_extract"), slog.String("url", rawURL), slog.String("platform", platform))
+		s.logInfo(ctx, "extract_stage", slog.String("stage", "native_extract"), slog.String("url", rawURL), slog.String("platform", platform))
 		result, err := extractor.Extract(ctx, rawURL, normalizedOpts)
 		if err != nil {
-			s.log(ctx, slog.LevelWarn, "extract_stage", slog.String("stage", "native_extract_failed"), slog.String("url", rawURL), slog.String("platform", platform), slog.String("error", err.Error()))
+			s.logWarn(ctx, "extract_stage", slog.String("stage", "native_extract_failed"), slog.String("url", rawURL), slog.String("platform", platform), slog.String("error", err.Error()))
 			if appErr := AsAppError(err); appErr != nil {
 				return nil, appErr
 			}
@@ -360,17 +373,17 @@ func (s *service) Extract(ctx context.Context, rawURL string, opts ExtractOption
 			_ = s.cache.Set(cacheKey, final)
 		}
 		if err == nil {
-			s.log(ctx, slog.LevelInfo, "extract_stage", slog.String("stage", "native_extract_completed"), slog.String("url", rawURL), slog.String("platform", final.Platform))
+			s.logInfo(ctx, "extract_stage", slog.String("stage", "native_extract_completed"), slog.String("url", rawURL), slog.String("platform", final.Platform))
 		}
 		return final, err
 	}
 	if s.universal == nil {
 		return nil, Wrap(KindUnsupportedPlatform, "platform is not supported", nil)
 	}
-	s.log(ctx, slog.LevelInfo, "extract_stage", slog.String("stage", "universal_extract"), slog.String("url", rawURL), slog.String("platform", platform))
+	s.logInfo(ctx, "extract_stage", slog.String("stage", "universal_extract"), slog.String("url", rawURL), slog.String("platform", platform))
 	result, err := s.universal.Extract(ctx, rawURL, normalizedOpts)
 	if err != nil {
-		s.log(ctx, slog.LevelWarn, "extract_stage", slog.String("stage", "universal_extract_failed"), slog.String("url", rawURL), slog.String("error", err.Error()))
+		s.logWarn(ctx, "extract_stage", slog.String("stage", "universal_extract_failed"), slog.String("url", rawURL), slog.String("error", err.Error()))
 		if appErr := AsAppError(err); appErr != nil {
 			return nil, appErr
 		}
@@ -384,7 +397,7 @@ func (s *service) Extract(ctx context.Context, rawURL string, opts ExtractOption
 		_ = s.cache.Set(cacheKey, final)
 	}
 	if err == nil {
-		s.log(ctx, slog.LevelInfo, "extract_stage", slog.String("stage", "universal_extract_completed"), slog.String("url", rawURL), slog.String("platform", final.Platform))
+		s.logInfo(ctx, "extract_stage", slog.String("stage", "universal_extract_completed"), slog.String("url", rawURL), slog.String("platform", final.Platform))
 	}
 	return final, err
 }
@@ -981,4 +994,16 @@ func (s *service) log(ctx context.Context, level slog.Level, message string, att
 	}
 	attrs = append([]slog.Attr{slog.String("request_id", middleware.FromContext(ctx))}, attrs...)
 	s.logger.LogAttrs(ctx, level, message, attrs...)
+}
+
+func (s *service) logInfo(ctx context.Context, msg string, attrs ...slog.Attr) {
+	s.log(ctx, slog.LevelInfo, msg, attrs...)
+}
+
+func (s *service) logWarn(ctx context.Context, msg string, attrs ...slog.Attr) {
+	s.log(ctx, slog.LevelWarn, msg, attrs...)
+}
+
+func (s *service) logError(ctx context.Context, msg string, attrs ...slog.Attr) {
+	s.log(ctx, slog.LevelError, msg, attrs...)
 }

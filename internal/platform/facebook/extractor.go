@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"fetchmoona/internal/extract"
+	"fetchmoona/internal/outbound"
 	"fetchmoona/internal/platform/probe"
 )
 
@@ -69,6 +70,7 @@ var (
 	}
 )
 
+// Extractor extracts media from Facebook posts and videos.
 type Extractor struct{ client probe.Doer }
 
 type fbMetadata struct {
@@ -90,13 +92,15 @@ type rawFormat struct {
 
 const facebookUserAgent = "Mozilla/5.0 (iPad; CPU OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1"
 
+// NewExtractor creates a new Facebook extractor with the given HTTP client.
 func NewExtractor(client probe.Doer) *Extractor {
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = outbound.NewDefaultHTTPClient()
 	}
 	return &Extractor{client: client}
 }
 
+// Match returns true if the URL is a valid Facebook URL.
 func Match(rawURL string) bool {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
@@ -108,6 +112,7 @@ func Match(rawURL string) bool {
 
 func (e *Extractor) Match(rawURL string) bool { return Match(rawURL) }
 
+// Extract extracts media metadata from a Facebook URL.
 func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.ExtractOptions) (*extract.Result, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -125,7 +130,7 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 		formats = preferStoryFormats(formats)
 	}
 	if len(formats) == 0 {
-		return nil, extract.WrapCode(extract.KindExtractionFailed, "selector_empty_result", "no media found on facebook page", false, nil)
+		return nil, extract.WrapCode(extract.KindExtractionFailed, extract.ErrCodeNoMedia, extract.ErrMsgNoMediaFound, false, nil)
 	}
 	mediaItems := buildMediaItems(ctx, e.client, formats, metadata, finalURL)
 	contentType := "post"
@@ -136,7 +141,13 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 	} else if len(mediaItems) == 1 && mediaItems[0].Type == "image" {
 		contentType = "image"
 	}
-	return &extract.Result{SourceURL: rawURL, Platform: "facebook", ExtractProfile: "native", ContentType: contentType, Visibility: "public", Title: metadata.Title, Author: extract.Author{Name: metadata.Author}, Engagement: extract.Engagement{Views: metadata.Views, Likes: metadata.Likes, Comments: metadata.Comments, Shares: metadata.Shares}, FileSizeBytes: extract.SumMediaSizes(mediaItems), Media: mediaItems}, nil
+	return extract.NewResultBuilder(rawURL, "facebook", "native").
+		ContentType(contentType).
+		Title(metadata.Title).
+		Author(metadata.Author, "").
+		Engagement(metadata.Views, metadata.Likes, metadata.Comments, metadata.Shares, 0).
+		Media(mediaItems).
+		Build(), nil
 }
 
 func buildMediaItems(ctx context.Context, client probe.Doer, formats []rawFormat, metadata fbMetadata, finalURL string) []extract.MediaItem {
@@ -188,7 +199,7 @@ func (e *Extractor) fetch(rawURL string, opts extract.ExtractOptions, ctx contex
 	}
 	resp, err := e.client.Do(req)
 	if err != nil {
-		return "", "", extract.Wrap(extract.KindUpstreamFailure, "facebook upstream request failed", err)
+		return "", "", extract.Wrap(extract.KindUpstreamFailure, extract.ErrMsgUpstreamFailure, err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
@@ -224,11 +235,11 @@ func (e *Extractor) checkLoginRequired(html string) error {
 		}
 	}
 	if !hasMedia && hasLogin && (isSmallPage || isLoginRedirect) {
-		return extract.Wrap(extract.KindAuthRequired, "authentication is required", fmt.Errorf("login required to access this content"))
+		return extract.Wrap(extract.KindAuthRequired, extract.ErrMsgAuthRequired, fmt.Errorf("login required to access this content"))
 	}
 	for _, pattern := range []string{"age_restricted", "age restricted", "you must be 18", "you must be at least", "adult content", `"gating_type":"age_gating"`} {
 		if strings.Contains(lowerHTML, pattern) {
-			return extract.WrapCode(extract.KindAuthRequired, "age_restricted", "authentication is required", false, nil)
+			return extract.WrapCode(extract.KindAuthRequired, "age_restricted", extract.ErrMsgAuthRequired, false, nil)
 		}
 	}
 	return nil

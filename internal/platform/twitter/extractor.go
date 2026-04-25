@@ -12,10 +12,13 @@ import (
 
 var statusPattern = regexp.MustCompile(`/status/(\d+)`)
 
+// Extractor extracts media from Twitter/X posts.
 type Extractor struct{ client *Client }
 
+// NewExtractor creates a new Twitter extractor with the given HTTP client.
 func NewExtractor(client *Client) *Extractor { return &Extractor{client: client} }
 
+// Match returns true if the URL is a valid Twitter/X URL.
 func Match(rawURL string) bool {
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
@@ -42,18 +45,24 @@ func ExtractStatusID(rawURL string) (string, error) {
 	return matches[1], nil
 }
 
+// Extract extracts media metadata from a Twitter/X URL.
 func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.ExtractOptions) (*extract.Result, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	statusID, err := ExtractStatusID(rawURL)
 	if err != nil {
-		return nil, extract.Wrap(extract.KindInvalidInput, "invalid twitter url", err)
+		return nil, extract.Wrap(extract.KindInvalidInput, extract.ErrMsgInvalidURL, err)
 	}
 	data, err := e.client.FetchTweet(ctx, statusID, opts)
 	if err != nil {
 		return nil, err
 	}
 	data = e.client.enrichSizes(ctx, data, rawURL)
-	return &extract.Result{SourceURL: rawURL, Platform: "twitter", ExtractProfile: "native", ContentType: "post", Visibility: "public", Title: strings.TrimSpace(data.Text), Author: extract.Author{Name: data.AuthorName, Handle: data.AuthorHandle}, Engagement: data.Engagement, FileSizeBytes: extract.SumMediaSizes(data.Media), Media: data.Media}, nil
+	return extract.NewResultBuilder(rawURL, "twitter", "native").
+		Title(strings.TrimSpace(data.Text)).
+		Author(data.AuthorName, data.AuthorHandle).
+		Engagement(data.Engagement.Views, data.Engagement.Likes, data.Engagement.Comments, data.Engagement.Shares, data.Engagement.Bookmarks).
+		Media(data.Media).
+		Build(), nil
 }

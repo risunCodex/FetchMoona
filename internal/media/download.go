@@ -77,13 +77,13 @@ func (s *Downloader) Download(ctx context.Context, req DownloadRequest, update f
 	}
 	filename := sanitizeFilename(req.Filename, targetURL)
 	if s.shouldPreferYTDLP(targetURL) {
-		s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "ytdlp_direct_attempt"), slog.String("url", targetURL))
+		s.logInfo(ctx, "download_stage", slog.String("stage", "ytdlp_direct_attempt"), slog.String("url", targetURL))
 		result, err := s.downloadWithYTDLP(ctx, req, filename, update)
 		if err == nil {
-			s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "ytdlp_direct_completed"), slog.String("url", targetURL), slog.Int64("bytes", result.ContentBytes))
+			s.logInfo(ctx, "download_stage", slog.String("stage", "ytdlp_direct_completed"), slog.String("url", targetURL), slog.Int64("bytes", result.ContentBytes))
 			return result, nil
 		}
-		s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "ytdlp_direct_failed"), slog.String("url", targetURL), slog.String("error", err.Error()))
+		s.logWarn(ctx, "download_stage", slog.String("stage", "ytdlp_direct_failed"), slog.String("url", targetURL), slog.String("error", err.Error()))
 		return nil, err
 	}
 	result, err := s.downloadWithGrab(ctx, req, filename, update)
@@ -91,13 +91,13 @@ func (s *Downloader) Download(ctx context.Context, req DownloadRequest, update f
 		return result, nil
 	}
 	if s.shouldFallbackToYTDLP(targetURL, err) {
-		s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "ytdlp_direct_attempt"), slog.String("url", targetURL))
+		s.logWarn(ctx, "download_stage", slog.String("stage", "ytdlp_direct_attempt"), slog.String("url", targetURL))
 		fallback, fallbackErr := s.downloadWithYTDLP(ctx, req, filename, update)
 		if fallbackErr == nil {
-			s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "ytdlp_direct_completed"), slog.String("url", targetURL), slog.Int64("bytes", fallback.ContentBytes))
+			s.logInfo(ctx, "download_stage", slog.String("stage", "ytdlp_direct_completed"), slog.String("url", targetURL), slog.Int64("bytes", fallback.ContentBytes))
 			return fallback, nil
 		}
-		s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "ytdlp_direct_failed"), slog.String("url", targetURL), slog.String("error", fallbackErr.Error()))
+		s.logWarn(ctx, "download_stage", slog.String("stage", "ytdlp_direct_failed"), slog.String("url", targetURL), slog.String("error", fallbackErr.Error()))
 	}
 	return nil, err
 }
@@ -225,7 +225,7 @@ func (s *Downloader) downloadWithGrab(ctx context.Context, req DownloadRequest, 
 	grabClient := grab.NewClient()
 	grabClient.HTTPClient = s.client.HTTPClient()
 
-	s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "grab_start"), slog.String("url", req.URL))
+	s.logInfo(ctx, "download_stage", slog.String("stage", "grab_start"), slog.String("url", req.URL))
 	resp := grabClient.Do(grabReq.WithContext(ctx))
 
 	if update != nil {
@@ -251,7 +251,7 @@ func (s *Downloader) downloadWithGrab(ctx context.Context, req DownloadRequest, 
 
 	if err := resp.Err(); err != nil {
 		_ = os.RemoveAll(tmpDir)
-		s.log(ctx, slog.LevelWarn, "download_stage", slog.String("stage", "grab_failed"), slog.String("url", req.URL), slog.String("error", err.Error()))
+		s.logWarn(ctx, "download_stage", slog.String("stage", "grab_failed"), slog.String("url", req.URL), slog.String("error", err.Error()))
 		return nil, extract.WrapCode(extract.KindDownloadFailed, "download_save_failed", fmt.Sprintf("failed to save download: %v", err), true, err)
 	}
 
@@ -269,7 +269,7 @@ func (s *Downloader) downloadWithGrab(ctx context.Context, req DownloadRequest, 
 	if contentType == "" || contentType == "application/octet-stream" {
 		contentType = detectContentType(targetPath, filename)
 	}
-	s.log(ctx, slog.LevelInfo, "download_stage", slog.String("stage", "grab_complete"), slog.String("url", req.URL), slog.Int64("bytes", info.Size()), slog.String("content_type", contentType))
+	s.logInfo(ctx, "download_stage", slog.String("stage", "grab_complete"), slog.String("url", req.URL), slog.Int64("bytes", info.Size()), slog.String("content_type", contentType))
 	return &DownloadResult{FilePath: targetPath, Filename: filename, ContentType: contentType, ContentBytes: info.Size(), Method: "grab"}, nil
 }
 
@@ -504,4 +504,16 @@ func (s *Downloader) log(ctx context.Context, level slog.Level, message string, 
 	}
 	attrs = append([]slog.Attr{slog.String("request_id", middleware.FromContext(ctx))}, attrs...)
 	s.logger.LogAttrs(ctx, level, message, attrs...)
+}
+
+func (s *Downloader) logInfo(ctx context.Context, msg string, attrs ...slog.Attr) {
+	s.log(ctx, slog.LevelInfo, msg, attrs...)
+}
+
+func (s *Downloader) logWarn(ctx context.Context, msg string, attrs ...slog.Attr) {
+	s.log(ctx, slog.LevelWarn, msg, attrs...)
+}
+
+func (s *Downloader) logError(ctx context.Context, msg string, attrs ...slog.Attr) {
+	s.log(ctx, slog.LevelError, msg, attrs...)
 }

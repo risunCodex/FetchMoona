@@ -111,11 +111,15 @@ func TestNewServer(t *testing.T) {
 		Logging:    config.LoggingConfig{Level: "info", Format: "json"},
 	}
 
-	server, logger, err := newServer(cfg)
+	d, err := buildDependencies(cfg)
+	if err != nil {
+		t.Fatalf("buildDependencies() error = %v", err)
+	}
+	server, err := newServer(cfg, d)
 	if err != nil {
 		t.Fatalf("newServer() error = %v", err)
 	}
-	if server == nil || logger == nil {
+	if server == nil || d.logger == nil {
 		t.Fatal("expected server and logger")
 	}
 }

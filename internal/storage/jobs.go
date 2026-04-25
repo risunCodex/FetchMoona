@@ -34,6 +34,7 @@ type Job struct {
 	Type            string    `json:"type"`
 	State           string    `json:"state"`
 	CreatedAt       time.Time `json:"created_at"`
+	StartedAt       time.Time `json:"started_at,omitempty"`
 	UpdatedAt       time.Time `json:"updated_at"`
 	Message         string    `json:"message,omitempty"`
 	SelectedFormats []string  `json:"selected_formats,omitempty"`
@@ -50,7 +51,10 @@ type JobManager struct {
 	artifacts  *ArtifactStore
 	jobTimeout time.Duration
 	mu         sync.Mutex
-	active     map[string]struct{}
+	active     map[string]time.Time
+	semaphore  chan struct{}
+	done       chan struct{}
+	closeOnce  sync.Once
 }
 
 type JobUpdate struct {
@@ -60,22 +64,46 @@ type JobUpdate struct {
 
 type JobRunner func(context.Context, func(JobUpdate)) (*Artifact, JobMetadata, *JobError)
 
-func NewJobManager(dir string, artifactStore *ArtifactStore, jobTimeout time.Duration) (*JobManager, error) {
+func NewJobManager(dir string, artifactStore *ArtifactStore, jobTimeout time.Duration, maxConcurrent int) (*JobManager, error) {
 	if strings.TrimSpace(dir) == "" {
 		dir = runtimepaths.Subdir("jobs")
 	}
 	if jobTimeout <= 0 {
 		jobTimeout = 30 * time.Minute
 	}
+	if maxConcurrent <= 0 {
+		maxConcurrent = 10
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("create job dir: %w", err)
 	}
-	return &JobManager{
+	m := &JobManager{
 		dir:        dir,
 		artifacts:  artifactStore,
 		jobTimeout: jobTimeout,
-		active:     map[string]struct{}{},
-	}, nil
+		active:     map[string]time.Time{},
+		semaphore:  make(chan struct{}, maxConcurrent),
+		done:       make(chan struct{}),
+	}
+	go func() {
+		t := time.NewTicker(5 * time.Minute)
+		defer t.Stop()
+		for {
+			select {
+			case <-t.C:
+				m.cleanupStuckJobs(30 * time.Minute)
+			case <-m.done:
+				return
+			}
+		}
+	}()
+	return m, nil
+}
+
+// Close stops background goroutines. Safe to call multiple times.
+func (m *JobManager) Close() error {
+	m.closeOnce.Do(func() { close(m.done) })
+	return nil
 }
 
 func (m *JobManager) Create(jobType string, runner JobRunner) (*Job, error) {
@@ -91,13 +119,23 @@ func (m *JobManager) Create(jobType string, runner JobRunner) (*Job, error) {
 		return nil, err
 	}
 	m.mu.Lock()
-	m.active[id] = struct{}{}
+	m.active[id] = time.Now().UTC()
 	m.mu.Unlock()
+
+	select {
+	case m.semaphore <- struct{}{}:
+	default:
+		m.mu.Lock()
+		delete(m.active, id)
+		m.mu.Unlock()
+		return nil, fmt.Errorf("too many concurrent jobs")
+	}
 	go m.run(job, runner)
 	return job, nil
 }
 
 func (m *JobManager) run(job *Job, runner JobRunner) {
+	defer func() { <-m.semaphore }()
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			m.mu.Lock()
@@ -119,6 +157,7 @@ func (m *JobManager) run(job *Job, runner JobRunner) {
 		job.UpdatedAt = time.Now().UTC()
 		_ = m.save(job)
 	}
+	job.StartedAt = time.Now().UTC()
 	update(JobUpdate{State: stageForType(job.Type)})
 	ctx, cancel := context.WithTimeout(context.Background(), m.jobTimeout)
 	defer cancel()
@@ -180,6 +219,30 @@ func (m *JobManager) ActiveCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return len(m.active)
+}
+
+func (m *JobManager) cleanupStuckJobs(maxDuration time.Duration) {
+	m.mu.Lock()
+	var stuck []string
+	cutoff := time.Now().UTC().Add(-maxDuration)
+	for id, startedAt := range m.active {
+		if startedAt.Before(cutoff) {
+			stuck = append(stuck, id)
+		}
+	}
+	for _, id := range stuck {
+		delete(m.active, id)
+	}
+	m.mu.Unlock()
+
+	for _, id := range stuck {
+		if job, err := m.read(id); err == nil {
+			job.State = StateFailed
+			job.Error = &JobError{Code: "job_timeout", Message: "job exceeded maximum duration"}
+			job.UpdatedAt = time.Now().UTC()
+			_ = m.save(job)
+		}
+	}
 }
 
 func (m *JobManager) save(job *Job) error {

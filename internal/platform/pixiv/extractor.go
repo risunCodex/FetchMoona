@@ -8,18 +8,21 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
-	"time"
 
 	"fetchmoona/internal/extract"
+	"fetchmoona/internal/outbound"
 	"fetchmoona/internal/platform/probe"
 )
 
 var artworkIDRegex = regexp.MustCompile(`artworks/(\d+)`)
 
+// Extractor extracts media from Pixiv artworks.
 type Extractor struct{ client probe.Getter }
 
+// NewExtractor creates a new Pixiv extractor with the given HTTP client.
 func NewExtractor(client probe.Getter) *Extractor {
 	if client == nil {
+		c := outbound.NewDefaultHTTPClient()
 		client = probe.GetterFunc(func(ctx context.Context, rawURL string, headers map[string]string) (*http.Response, error) {
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 			if err != nil {
@@ -28,20 +31,22 @@ func NewExtractor(client probe.Getter) *Extractor {
 			for k, v := range headers {
 				req.Header.Set(k, v)
 			}
-			return (&http.Client{Timeout: 30 * time.Second}).Do(req)
+			return c.Do(req)
 		})
 	}
 	return &Extractor{client: client}
 }
+// Match returns true if the URL is a valid Pixiv URL.
 func Match(rawURL string) bool {
 	p, err := url.Parse(strings.TrimSpace(rawURL))
 	return err == nil && strings.Contains(strings.ToLower(p.Hostname()), "pixiv.net")
 }
 func (e *Extractor) Match(rawURL string) bool { return Match(rawURL) }
+// Extract extracts media metadata from a Pixiv URL.
 func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.ExtractOptions) (*extract.Result, error) {
 	id := extractArtworkID(rawURL)
 	if id == "" {
-		return nil, extract.Wrap(extract.KindInvalidInput, "invalid pixiv url", nil)
+		return nil, extract.Wrap(extract.KindInvalidInput, extract.ErrMsgInvalidURL, nil)
 	}
 	apiURL := fmt.Sprintf("https://www.pixiv.net/ajax/illust/%s", id)
 	headers := map[string]string{"Referer": "https://www.pixiv.net/", "User-Agent": defaultUserAgent}
@@ -50,7 +55,7 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 	}
 	resp, err := e.client.Get(ctx, apiURL, headers)
 	if err != nil {
-		return nil, extract.Wrap(extract.KindUpstreamFailure, "pixiv upstream request failed", err)
+		return nil, extract.Wrap(extract.KindUpstreamFailure, extract.ErrMsgUpstreamFailure, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -80,7 +85,7 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 		return nil, extract.WrapCode(extract.KindExtractionFailed, "pixiv_extract_failed", extract.FirstNonEmpty(strings.TrimSpace(payload.Message), "pixiv extraction failed"), false, nil)
 	}
 	if strings.TrimSpace(payload.Body.URLs.Original) == "" {
-		return nil, extract.WrapCode(extract.KindExtractionFailed, "selector_empty_result", "no media found in pixiv payload", false, nil)
+		return nil, extract.WrapCode(extract.KindExtractionFailed, extract.ErrCodeNoMedia, extract.ErrMsgNoMediaFound, false, nil)
 	}
 	items := make([]extract.MediaItem, 0, maxInt(1, payload.Body.PageCount))
 	totalSize := int64(0)
@@ -93,7 +98,12 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 		totalSize += size
 		items = append(items, extract.MediaItem{Index: i, Type: "image", ThumbnailURL: pageURL, FileSizeBytes: size, Sources: []extract.MediaSource{{Quality: "original", URL: pageURL, Referer: "https://www.pixiv.net/", Origin: "https://www.pixiv.net", MIMEType: mimeTypeFromPixivURL(pageURL), Protocol: "https", Container: containerFromPixivURL(pageURL), FileSizeBytes: size}}})
 	}
-	return &extract.Result{SourceURL: rawURL, Platform: "pixiv", ExtractProfile: "native", ContentType: "post", Visibility: "public", Title: strings.TrimSpace(payload.Body.IllustTitle), Author: extract.Author{Name: strings.TrimSpace(payload.Body.UserName), Handle: strings.TrimSpace(payload.Body.UserAccount)}, Engagement: extract.Engagement{Views: extract.SanitizeStat(payload.Body.ViewCount), Likes: extract.SanitizeStat(payload.Body.LikeCount), Comments: extract.SanitizeStat(payload.Body.CommentCount), Bookmarks: extract.SanitizeStat(payload.Body.BookmarkCount)}, FileSizeBytes: totalSize, Media: items}, nil
+	return extract.NewResultBuilder(rawURL, "pixiv", "native").
+		Title(strings.TrimSpace(payload.Body.IllustTitle)).
+		Author(strings.TrimSpace(payload.Body.UserName), strings.TrimSpace(payload.Body.UserAccount)).
+		Engagement(payload.Body.ViewCount, payload.Body.LikeCount, payload.Body.CommentCount, 0, payload.Body.BookmarkCount).
+		Media(items).
+		Build(), nil
 }
 func extractArtworkID(rawURL string) string {
 	m := artworkIDRegex.FindStringSubmatch(rawURL)
