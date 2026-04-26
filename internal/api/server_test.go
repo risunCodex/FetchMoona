@@ -185,6 +185,20 @@ func TestHealthzEndpoints(t *testing.T) {
 	if !strings.Contains(htmlRec.Body.String(), "<!DOCTYPE html>") {
 		t.Fatalf("expected html response, got: %s", htmlRec.Body.String())
 	}
+
+	jsonReq := httptest.NewRequest(http.MethodGet, "/health", nil)
+	jsonRec := httptest.NewRecorder()
+	mux.ServeHTTP(jsonRec, jsonReq)
+	if jsonRec.Code != http.StatusOK {
+		t.Fatalf("json health status = %d", jsonRec.Code)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(jsonRec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("expected json response, got: %s", jsonRec.Body.String())
+	}
+	if payload["success"] != true {
+		t.Fatalf("bad json response: %v", payload)
+	}
 }
 
 func TestMediaRoutesAreRateLimited(t *testing.T) {
