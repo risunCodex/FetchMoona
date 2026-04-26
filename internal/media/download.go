@@ -218,7 +218,7 @@ func (s *Downloader) downloadWithGot(ctx context.Context, req DownloadRequest, f
 					}
 					update(storage.JobUpdate{
 						Progress: int(pct),
-						Message:  fmt.Sprintf("Downloading: %.2f%% (%.2f MB/s)", pct, float64(download.Speed())/1024/1024),
+						Message:  fmt.Sprintf("Downloading to server: %.1f%% (%.2f MB/s) [%s / %s]", pct, float64(download.Speed())/1024/1024, fmtSize(download.Size()), fmtSize(download.TotalSize())),
 					})
 				case <-stopProgress:
 					return
@@ -255,6 +255,19 @@ func (s *Downloader) downloadWithGot(ctx context.Context, req DownloadRequest, f
 	}
 
 	return &DownloadResult{FilePath: targetPath, Filename: filename, ContentType: detectContentType(targetPath, filename), ContentBytes: info.Size(), Method: "got"}, nil
+}
+
+func fmtSize(b uint64) string {
+	const unit = 1024
+	if b < unit {
+		return fmt.Sprintf("%d B", b)
+	}
+	div, exp := uint64(unit), 0
+	for n := b / unit; n >= unit; n /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %cB", float64(b)/float64(div), "KMGTPE"[exp])
 }
 
 

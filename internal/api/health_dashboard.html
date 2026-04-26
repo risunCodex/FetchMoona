@@ -346,9 +346,19 @@
         if (!d) return;
 
         // Update basic text
-        byId('status').textContent = (d.status || 'online').toUpperCase();
+        const activeCount = (d.jobs && d.jobs.active) || 0;
+        const jobSummary = (d.jobs && d.jobs.summary) || '';
+        
+        if (activeCount > 0) {
+          byId('status').textContent = jobSummary.toUpperCase();
+          byId('status').style.color = 'var(--accent)';
+        } else {
+          byId('status').textContent = (d.status || 'online').toUpperCase();
+          byId('status').style.color = 'var(--ok)';
+        }
+
         byId('uptime').textContent = d.uptime || '-';
-        byId('jobs').textContent = String((d.jobs && d.jobs.active) || 0);
+        byId('jobs').textContent = String(activeCount);
         byId('gomax').textContent = 'CORES: ' + (d.runtime ? d.runtime.gomaxprocs : '-');
         byId('goroutines').textContent = d.runtime ? d.runtime.goroutines : '-';
         

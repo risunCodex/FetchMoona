@@ -15,6 +15,7 @@ import (
 	"fetchmoona/internal/api/middleware"
 	"fetchmoona/internal/extract"
 	"fetchmoona/internal/outbound"
+	"fetchmoona/internal/storage"
 	"github.com/shirou/gopsutil/v4/host"
 	psnet "github.com/shirou/gopsutil/v4/net"
 )
@@ -25,7 +26,8 @@ type HealthOptions struct {
 	Dependencies map[string]string
 	Cache        CacheStatsProvider
 	TempDir      string
-	ActiveJobs   func() int
+	ActiveCount  func() int
+	ActiveJobs   func() []*storage.Job
 }
 
 type SecurityOptions struct {
@@ -122,7 +124,9 @@ type cpuState struct {
 }
 
 type jobsState struct {
-	Active int `json:"active"`
+	Active  int      `json:"active"`
+	States  []string `json:"states,omitempty"`
+	Summary string   `json:"summary,omitempty"`
 }
 
 type networkState struct {
@@ -203,8 +207,23 @@ func buildHealthData(options HealthOptions) healthData {
 		cache = cacheState{Entries: stats.Entries, BytesUsed: stats.BytesUsed, BytesUsedHuman: humanBytesInt64(stats.BytesUsed)}
 	}
 	jobs := jobsState{}
+	if options.ActiveCount != nil {
+		jobs.Active = options.ActiveCount()
+	}
 	if options.ActiveJobs != nil {
-		jobs.Active = options.ActiveJobs()
+		active := options.ActiveJobs()
+		typeCounts := make(map[string]int)
+		for _, j := range active {
+			typeCounts[j.State]++
+			jobs.States = append(jobs.States, j.State)
+		}
+		if len(typeCounts) > 0 {
+			var summary []string
+			for state, count := range typeCounts {
+				summary = append(summary, fmt.Sprintf("%d %s", count, state))
+			}
+			jobs.Summary = strings.Join(summary, ", ")
+		}
 	}
 	deps := map[string]string{}
 	for key, value := range options.Dependencies {

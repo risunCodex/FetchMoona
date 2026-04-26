@@ -41,6 +41,7 @@ type JobService interface {
 	Artifact(id string) (*storage.Job, *storage.Artifact, error)
 	Cancel(ctx context.Context, id string) error
 	ActiveCount() int
+	ActiveJobs() []*storage.Job
 }
 
 type ArtifactStore interface {

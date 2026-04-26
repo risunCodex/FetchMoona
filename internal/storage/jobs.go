@@ -286,6 +286,26 @@ func (m *JobManager) ActiveCount() int {
 	return len(m.active)
 }
 
+func (m *JobManager) ActiveJobs() []*Job {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	ids := make([]string, 0, len(m.active))
+	for id := range m.active {
+		ids = append(ids, id)
+	}
+	m.mu.Unlock()
+
+	var jobs []*Job
+	for _, id := range ids {
+		if job, err := m.read(id); err == nil {
+			jobs = append(jobs, job)
+		}
+	}
+	return jobs
+}
+
 func (m *JobManager) cleanupStuckJobs(maxDuration time.Duration) {
 	m.mu.Lock()
 	var stuck []string

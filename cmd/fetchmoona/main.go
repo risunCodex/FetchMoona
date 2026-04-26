@@ -221,7 +221,8 @@ func newServer(cfg config.Config, d *deps) (*http.Server, error) {
 			Dependencies: d.depStatus,
 			Cache:        d.cache,
 			TempDir:      runtime.Root(),
-			ActiveJobs:   d.jobManager.ActiveCount,
+			ActiveCount:  d.jobManager.ActiveCount,
+			ActiveJobs:   d.jobManager.ActiveJobs,
 		},
 		Security: api.SecurityOptions{
 			Guard:          d.guard,

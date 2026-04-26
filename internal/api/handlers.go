@@ -330,6 +330,10 @@ func streamMedia(w http.ResponseWriter, r *http.Request, options RouterOptions, 
 		return
 	}
 
+	// Disable write deadline for long streaming
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+
 	ctx := r.Context()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
@@ -392,6 +396,10 @@ func handleProxy(options RouterOptions) http.HandlerFunc {
 			writeError(w, r, extract.WrapCode(extract.KindInvalidInput, "proxy_url_required", "url parameter is required", false, nil))
 			return
 		}
+
+		// Disable write deadline for long streaming
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Time{})
 
 		if options.Security.Guard != nil {
 			if _, err := options.Security.Guard.Validate(r.Context(), targetURL); err != nil {
