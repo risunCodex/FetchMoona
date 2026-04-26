@@ -38,6 +38,7 @@ type Job struct {
 	StartedAt       time.Time `json:"started_at,omitempty"`
 	UpdatedAt       time.Time `json:"updated_at"`
 	Message         string    `json:"message,omitempty"`
+	Progress        int       `json:"progress,omitempty"` // 0-100
 	SelectedFormats []string  `json:"selected_formats,omitempty"`
 	Artifact        *Artifact `json:"artifact,omitempty"`
 	Error           *JobError `json:"error,omitempty"`
@@ -61,8 +62,9 @@ type JobManager struct {
 }
 
 type JobUpdate struct {
-	State   string
-	Message string
+	State    string
+	Message  string
+	Progress int
 }
 
 type JobRunner func(context.Context, func(JobUpdate)) (*Artifact, JobMetadata, *JobError)
@@ -175,6 +177,9 @@ func (m *JobManager) run(job *Job, runner JobRunner) {
 		}
 		if strings.TrimSpace(u.Message) != "" {
 			job.Message = u.Message
+		}
+		if u.Progress >= 0 {
+			job.Progress = u.Progress
 		}
 		job.UpdatedAt = time.Now().UTC()
 		_ = m.save(job)

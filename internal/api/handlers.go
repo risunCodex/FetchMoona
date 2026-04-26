@@ -24,7 +24,14 @@ func handleSmartDownload(ctx context.Context, req MediaRequest, extractSvc Extra
 		if convertSvc == nil {
 			return nil, extract.WrapCode(extract.KindInternal, "convert_service_unavailable", "convert service is not configured", false, nil)
 		}
-		result, err := convertSvc.Convert(ctx, media.ConvertRequest{URL: req.URL, Filename: req.Filename, Format: req.Format, AudioOnly: req.AudioOnly, UserAgent: req.UserAgent, CookieHeader: netutil.CookieForSameHost(req.Auth.Cookie, req.URL, req.URL)})
+		result, err := convertSvc.Convert(ctx, media.ConvertRequest{
+			URL:          req.URL,
+			Filename:     req.Filename,
+			Format:       req.Format,
+			AudioOnly:    req.AudioOnly,
+			UserAgent:    extract.FirstNonEmpty(req.UserAgent, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"),
+			CookieHeader: netutil.CookieForSameHost(req.Auth.Cookie, req.URL, req.URL),
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -43,7 +50,13 @@ func handleSmartDownload(ctx context.Context, req MediaRequest, extractSvc Extra
 	if downloadSvc == nil {
 		return nil, extract.WrapCode(extract.KindInternal, "download_service_unavailable", "download service is not configured", false, nil)
 	}
-	result, err := downloadSvc.Download(ctx, media.DownloadRequest{URL: req.URL, Filename: req.Filename, Platform: req.Platform, UserAgent: req.UserAgent, CookieHeader: netutil.CookieForSameHost(req.Auth.Cookie, req.URL, req.URL)}, update)
+	result, err := downloadSvc.Download(ctx, media.DownloadRequest{
+		URL:          req.URL,
+		Filename:     req.Filename,
+		Platform:     req.Platform,
+		UserAgent:    extract.FirstNonEmpty(req.UserAgent, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"),
+		CookieHeader: netutil.CookieForSameHost(req.Auth.Cookie, req.URL, req.URL),
+	}, update)
 	if err != nil {
 		return nil, err
 	}
@@ -80,13 +93,28 @@ func handleExtractedAudioDownload(ctx context.Context, req MediaRequest, extract
 		return nil, extract.WrapCode(extract.KindInternal, "convert_service_unavailable", "convert service is not configured", false, nil)
 	}
 	if canDirectDownloadAudioSource(strings.TrimSpace(req.Format), source) || convertSvc == nil {
-		downloaded, err := downloadSvc.Download(ctx, media.DownloadRequest{URL: source.URL, Filename: filename, Platform: result.Platform, UserAgent: req.UserAgent, CookieHeader: netutil.CookieForSameHost(req.Auth.Cookie, req.URL, source.URL), Referer: source.Referer, Origin: source.Origin}, update)
+		downloaded, err := downloadSvc.Download(ctx, media.DownloadRequest{
+			URL:          source.URL,
+			Filename:     filename,
+			Platform:     result.Platform,
+			UserAgent:    extract.FirstNonEmpty(req.UserAgent, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"),
+			CookieHeader: netutil.CookieForSameHost(req.Auth.Cookie, req.URL, source.URL),
+			Referer:      source.Referer,
+			Origin:       source.Origin,
+		}, update)
 		if err != nil {
 			return nil, err
 		}
 		return &smartDownloadResult{FilePath: downloaded.FilePath, Filename: downloaded.Filename, ContentType: downloaded.ContentType, ContentBytes: downloaded.ContentBytes, SelectionMode: "audio_direct", DownloadMethod: extract.FirstNonEmpty(strings.TrimSpace(downloaded.Method), "direct")}, nil
 	}
-	converted, err := convertSvc.Convert(ctx, media.ConvertRequest{URL: source.URL, Filename: filename, Format: req.Format, AudioOnly: true, UserAgent: req.UserAgent, CookieHeader: netutil.CookieForSameHost(req.Auth.Cookie, req.URL, source.URL)})
+	converted, err := convertSvc.Convert(ctx, media.ConvertRequest{
+		URL:          source.URL,
+		Filename:     filename,
+		Format:       req.Format,
+		AudioOnly:    true,
+		UserAgent:    extract.FirstNonEmpty(req.UserAgent, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"),
+		CookieHeader: netutil.CookieForSameHost(req.Auth.Cookie, req.URL, source.URL),
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -294,6 +322,65 @@ func serveFileDownload(w http.ResponseWriter, r *http.Request, path, filename, c
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Disposition", extract.AttachmentDisposition(filename))
 	http.ServeContent(w, r, filename, info.ModTime(), file)
+}
+
+func streamMedia(w http.ResponseWriter, r *http.Request, options RouterOptions, targetURL, filename, userAgent, cookieHeader string) {
+	if options.OutboundClient == nil {
+		writeError(w, r, extract.WrapCode(extract.KindInternal, "proxy_client_unavailable", "outbound client is not configured", false, nil))
+		return
+	}
+
+	ctx := r.Context()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		writeError(w, r, extract.WrapCode(extract.KindInternal, "proxy_request_build_failed", "failed to build upstream request", false, err))
+		return
+	}
+
+	// Forward important headers
+	copyHeader(req.Header, r.Header, "Range")
+	copyHeader(req.Header, r.Header, "Accept")
+
+	if userAgent != "" {
+		req.Header.Set("User-Agent", userAgent)
+	} else {
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+	}
+
+	if cookieHeader != "" {
+		req.Header.Set("Cookie", cookieHeader)
+	}
+
+	// Execute request
+	resp, err := proxyHTTPClient(options.OutboundClient.HTTPClientWithoutTimeout()).Do(req)
+	if err != nil {
+		writeError(w, r, extract.WrapCode(extract.KindUpstreamFailure, "proxy_request_failed", "failed to fetch upstream media", true, err))
+		return
+	}
+	defer resp.Body.Close()
+
+	// Forward response headers
+	copyHeader(w.Header(), resp.Header, "Content-Type")
+	copyHeader(w.Header(), resp.Header, "Content-Length")
+	copyHeader(w.Header(), resp.Header, "Content-Range")
+	copyHeader(w.Header(), resp.Header, "Accept-Ranges")
+	copyHeader(w.Header(), resp.Header, "ETag")
+	copyHeader(w.Header(), resp.Header, "Last-Modified")
+	copyHeader(w.Header(), resp.Header, "Cache-Control")
+
+	// Override Content-Disposition to force download with correct filename
+	if filename != "" {
+		w.Header().Set("Content-Disposition", extract.AttachmentDisposition(filename))
+	}
+
+	if resp.StatusCode >= 400 {
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, io.LimitReader(resp.Body, 64*1024))
+		return
+	}
+
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, resp.Body)
 }
 
 const proxyResponseHeaderTimeout = 20 * time.Second

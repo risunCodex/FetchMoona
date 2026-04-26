@@ -74,10 +74,6 @@ func LoadFromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	ytdlpConcurrentFragments, err := intEnvOrDefault("YTDLP_CONCURRENT_FRAGMENTS", 16)
-	if err != nil {
-		return Config{}, err
-	}
 
 	cfg := Config{
 		HTTP: httpCfg,
@@ -119,8 +115,7 @@ func LoadFromEnv() (Config, error) {
 			JobBurst:   jobRateBurst,
 		},
 		Media: MediaConfig{
-			WorkspaceTTL:             workspaceTTL,
-			YTDLPConcurrentFragments: ytdlpConcurrentFragments,
+			WorkspaceTTL: workspaceTTL,
 		},
 	}
 	if err := validate(cfg); err != nil {

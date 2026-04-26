@@ -3,8 +3,8 @@ module fetchmoona
 go 1.24.0
 
 require (
-	github.com/cavaliergopher/grab/v3 v3.0.1
 	github.com/joho/godotenv v1.5.1
+	github.com/melbahja/got v0.7.0
 	github.com/shirou/gopsutil/v4 v4.26.3
 	golang.org/x/sys v0.41.0
 )

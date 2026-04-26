@@ -118,7 +118,6 @@ func buildDependencies(cfg config.Config) (*deps, error) {
 
 	// Media services
 	downloader := media.NewDownloader(httpClient, cfg.Security.MaxDownloadBytes, cfg.YTDLP.BinaryPath, logger)
-	downloader.SetYTDLPConcurrentFragments(cfg.Media.YTDLPConcurrentFragments)
 	converter := media.NewConverter(logger)
 	merger := media.NewMerger(downloader, cfg.YTDLP.BinaryPath, extractSvc, cfg.Security.MaxOutputBytes, cfg.Security.MaxDuration, logger)
 	merger.SetWorkspaceTTL(cfg.Media.WorkspaceTTL)
@@ -127,7 +126,7 @@ func buildDependencies(cfg config.Config) (*deps, error) {
 		"yt_dlp":  dependencyStatus(cfg.YTDLP.BinaryPath, "yt-dlp", "yt-dlp.exe"),
 		"ffmpeg":  dependencyStatus("ffmpeg", "ffmpeg.exe"),
 		"ffprobe": dependencyStatus("ffprobe", "ffprobe.exe"),
-		"grab":    "native",
+		"got":     "native",
 	}
 
 	return &deps{
@@ -215,7 +214,7 @@ func loadDotEnv() {
 
 func newServer(cfg config.Config, d *deps) (*http.Server, error) {
 	logging.PrintStartupBanner(os.Stdout, cfg.HTTP.Addr, d.depStatus, cfg.Logging.Format)
-	d.logger.Info("dependency_readiness", "yt_dlp", d.depStatus["yt_dlp"], "ffmpeg", d.depStatus["ffmpeg"], "ffprobe", d.depStatus["ffprobe"], "grab", d.depStatus["grab"])
+	d.logger.Info("dependency_readiness", "yt_dlp", d.depStatus["yt_dlp"], "ffmpeg", d.depStatus["ffmpeg"], "ffprobe", d.depStatus["ffprobe"])
 
 	baseHandler := api.NewMux(d.logger, d.extractSvc, d.downloader, d.converter, d.merger, api.RouterOptions{
 		Health: api.HealthOptions{

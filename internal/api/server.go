@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -137,6 +138,14 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 				writeSuccess(w, r, http.StatusAccepted, map[string]any{"mode": "async", "job": buildJobResponse(job, prefix)})
 				return
 			}
+
+			// If it's a direct media URL and sync request, stream it directly to browser
+			if looksLikeDirectMediaURL(req.URL) {
+				filename := extract.SanitizeFilename(req.Filename, filepath.Base(strings.TrimSpace(req.URL)))
+				streamMedia(w, r, options, req.URL, filename, req.UserAgent, req.Auth.Cookie)
+				return
+			}
+
 			result, err := handleSmartDownload(r.Context(), req, service, downloadSvc, convertSvc, mergeSvc, nil)
 			if err != nil {
 				writeError(w, r, err)

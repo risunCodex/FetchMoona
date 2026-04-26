@@ -58,8 +58,5 @@ func validate(cfg Config) error {
 	if cfg.Media.WorkspaceTTL <= 0 {
 		return fmt.Errorf("Media.WorkspaceTTL must be > 0")
 	}
-	if cfg.Media.YTDLPConcurrentFragments <= 0 {
-		return fmt.Errorf("Media.YTDLPConcurrentFragments must be > 0")
-	}
 	return nil
 }

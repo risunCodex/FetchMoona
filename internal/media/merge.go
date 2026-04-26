@@ -109,13 +109,6 @@ func (s *Merger) SetWorkspaceTTL(value time.Duration) {
 	}
 }
 
-func (s *Merger) ytdlpConcurrentFragments() int {
-	if s == nil || s.downloader == nil {
-		return 16
-	}
-	return s.downloader.ytdlpConcurrentFragments()
-}
-
 func (s *Merger) Merge(ctx context.Context, req MergeRequest, update func(storage.JobUpdate)) (*MergeResult, error) {
 	if ctx == nil {
 		ctx = context.Background()

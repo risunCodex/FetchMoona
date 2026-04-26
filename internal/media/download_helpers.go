@@ -1,14 +1,10 @@
 package media
 
 import (
-	"bufio"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
-
-	"fetchmoona/internal/storage"
 )
 
 func sanitizeHeaderValue(value string) string {
@@ -29,20 +25,6 @@ func sanitizeHeaderToken(value string) string {
 		return r
 	}, value)
 	return strings.TrimSpace(clean)
-}
-
-func scanYTDLPProgress(reader io.Reader, update func(storage.JobUpdate)) {
-	if update == nil || reader == nil {
-		return
-	}
-	scanner := bufio.NewScanner(reader)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.HasPrefix(line, "download:[download]") {
-			progress := strings.TrimPrefix(line, "download:[download]")
-			update(storage.JobUpdate{Message: strings.TrimSpace(progress)})
-		}
-	}
 }
 
 func resolveDownloadedFile(dir string, expected string) (string, os.FileInfo, error) {

@@ -59,8 +59,7 @@ type SecurityConfig struct {
 type YTDLPConfig struct{ BinaryPath string }
 
 type MediaConfig struct {
-	WorkspaceTTL             time.Duration
-	YTDLPConcurrentFragments int
+	WorkspaceTTL time.Duration
 }
 
 type LoggingConfig struct{ Level, Format string }

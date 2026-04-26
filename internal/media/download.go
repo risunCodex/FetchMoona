@@ -8,14 +8,12 @@ import (
 	"mime"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/cavaliergopher/grab/v3"
+	"github.com/melbahja/got"
 
 	"fetchmoona/internal/api/middleware"
 	"fetchmoona/internal/extract"
@@ -54,25 +52,11 @@ type Downloader struct {
 	ytdlpPath string
 	logger    *slog.Logger
 	maxBytes  int64
-	fragments int
 }
 
 func NewDownloader(client *outbound.Client, maxBytes int64, ytdlpBinary string, loggers ...*slog.Logger) *Downloader {
 	ytdlpPath := ResolveBinary(strings.TrimSpace(ytdlpBinary), "yt-dlp", "yt-dlp.exe")
-	return &Downloader{client: client, ytdlpPath: ytdlpPath, logger: logging.FallbackLogger(loggers...), maxBytes: maxBytes, fragments: 16}
-}
-
-func (s *Downloader) SetYTDLPConcurrentFragments(value int) {
-	if s != nil && value > 0 {
-		s.fragments = value
-	}
-}
-
-func (s *Downloader) ytdlpConcurrentFragments() int {
-	if s == nil || s.fragments <= 0 {
-		return 16
-	}
-	return s.fragments
+	return &Downloader{client: client, ytdlpPath: ytdlpPath, logger: logging.FallbackLogger(loggers...), maxBytes: maxBytes}
 }
 
 func (s *Downloader) Download(ctx context.Context, req DownloadRequest, update func(storage.JobUpdate)) (*DownloadResult, error) {
@@ -84,31 +68,10 @@ func (s *Downloader) Download(ctx context.Context, req DownloadRequest, update f
 		return nil, extract.WrapCode(extract.KindInvalidInput, "download_url_required", "url is required", false, nil)
 	}
 	filename := sanitizeFilename(req.Filename, targetURL)
-	if s.shouldPreferYTDLP(targetURL) {
-		s.logInfo(ctx, "download_stage", slog.String("stage", "ytdlp_direct_attempt"), slog.String("url", targetURL))
-		result, err := s.downloadWithYTDLP(ctx, req, filename, update)
-		if err == nil {
-			s.logInfo(ctx, "download_stage", slog.String("stage", "ytdlp_direct_completed"), slog.String("url", targetURL), slog.Int64("bytes", result.ContentBytes))
-			return result, nil
-		}
-		s.logWarn(ctx, "download_stage", slog.String("stage", "ytdlp_direct_failed"), slog.String("url", targetURL), slog.String("error", err.Error()))
-		return nil, err
-	}
-	result, err := s.downloadWithGrab(ctx, req, filename, update)
-	if err == nil {
-		return result, nil
-	}
-	if s.shouldFallbackToYTDLP(targetURL, err) {
-		s.logWarn(ctx, "download_stage", slog.String("stage", "ytdlp_direct_attempt"), slog.String("url", targetURL))
-		fallback, fallbackErr := s.downloadWithYTDLP(ctx, req, filename, update)
-		if fallbackErr == nil {
-			s.logInfo(ctx, "download_stage", slog.String("stage", "ytdlp_direct_completed"), slog.String("url", targetURL), slog.Int64("bytes", fallback.ContentBytes))
-			return fallback, nil
-		}
-		s.logWarn(ctx, "download_stage", slog.String("stage", "ytdlp_direct_failed"), slog.String("url", targetURL), slog.String("error", fallbackErr.Error()))
-	}
-	return nil, err
+	
+	return s.downloadWithGot(ctx, req, filename, update)
 }
+
 
 func (s *Downloader) Preflight(ctx context.Context, req DownloadRequest) (*PreflightResult, error) {
 	if ctx == nil {
@@ -205,7 +168,7 @@ func (s *Downloader) DownloadPair(ctx context.Context, videoReq DownloadRequest,
 	return videoResult, audioResult, nil
 }
 
-func (s *Downloader) downloadWithGrab(ctx context.Context, req DownloadRequest, filename string, update func(storage.JobUpdate)) (*DownloadResult, error) {
+func (s *Downloader) downloadWithGot(ctx context.Context, req DownloadRequest, filename string, update func(storage.JobUpdate)) (*DownloadResult, error) {
 	if err := s.client.ValidateURL(ctx, req.URL); err != nil {
 		return nil, extract.WrapCode(extract.KindUpstreamFailure, "download_request_failed", "download request failed", false, err)
 	}
@@ -214,52 +177,62 @@ func (s *Downloader) downloadWithGrab(ctx context.Context, req DownloadRequest, 
 	if err != nil {
 		return nil, extract.WrapCode(extract.KindInternal, "download_temp_create_failed", "failed to create temp directory", false, err)
 	}
-	tmpDir, err := os.MkdirTemp(downloadRoot, "grab-*")
+	tmpDir, err := os.MkdirTemp(downloadRoot, "got-*")
 	if err != nil {
 		return nil, extract.WrapCode(extract.KindInternal, "download_temp_create_failed", "failed to create temp directory", false, err)
 	}
 	targetPath := filepath.Join(tmpDir, filepath.Base(filename))
 
-	grabReq, err := grab.NewRequest(targetPath, req.URL)
+	// Configure Got downloader
+	g := got.New()
+	g.Client = s.client.HTTPClient()
+
+	headers := buildHeaders(req)
+	gotHeaders := make([]got.GotHeader, 0, len(headers))
+	for k, v := range headers {
+		gotHeaders = append(gotHeaders, got.GotHeader{Key: k, Value: v})
+	}
+
+	download := &got.Download{
+		URL:         req.URL,
+		Dest:        targetPath,
+		Header:      gotHeaders,
+		Concurrency: 8, // Support multi-connection for speed
+		Interval:    500,
+	}
+
+	s.logInfo(ctx, "download_stage", slog.String("stage", "got_start"), slog.String("url", req.URL))
+
+	// Handle progress
+	stopProgress := make(chan struct{})
+	if update != nil {
+		go func() {
+			ticker := time.NewTicker(500 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					pct := 0.0
+					if total := download.TotalSize(); total > 0 {
+						pct = float64(download.Size()) / float64(total) * 100
+					}
+					update(storage.JobUpdate{
+						Progress: int(pct),
+						Message:  fmt.Sprintf("Downloading: %.2f%% (%.2f MB/s)", pct, float64(download.Speed())/1024/1024),
+					})
+				case <-stopProgress:
+					return
+				}
+			}
+		}()
+	}
+
+	err = g.Do(download)
+	close(stopProgress)
+
 	if err != nil {
 		_ = os.RemoveAll(tmpDir)
-		return nil, extract.WrapCode(extract.KindInternal, "download_request_build_failed", "failed to build grab request", false, err)
-	}
-
-	for k, v := range buildHeaders(req) {
-		grabReq.HTTPRequest.Header.Set(k, v)
-	}
-
-	grabClient := grab.NewClient()
-	grabClient.HTTPClient = s.client.HTTPClient()
-
-	s.logInfo(ctx, "download_stage", slog.String("stage", "grab_start"), slog.String("url", req.URL))
-	resp := grabClient.Do(grabReq.WithContext(ctx))
-
-	if update != nil {
-		t := time.NewTicker(500 * time.Millisecond)
-		defer t.Stop()
-
-	loop:
-		for {
-			select {
-			case <-t.C:
-				pct := 100 * resp.Progress()
-				update(storage.JobUpdate{
-					Message: fmt.Sprintf("Downloading with Grab: %.2f%% (%.2f MB/s)", pct, resp.BytesPerSecond()/1024/1024),
-				})
-			case <-resp.Done:
-				break loop
-			}
-		}
-	} else {
-		// Wait for completion even if no update function is provided
-		<-resp.Done
-	}
-
-	if err := resp.Err(); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		s.logWarn(ctx, "download_stage", slog.String("stage", "grab_failed"), slog.String("url", req.URL), slog.String("error", err.Error()))
+		s.logWarn(ctx, "download_stage", slog.String("stage", "got_failed"), slog.String("url", req.URL), slog.String("error", err.Error()))
 		return nil, extract.WrapCode(extract.KindDownloadFailed, "download_save_failed", fmt.Sprintf("failed to save download: %v", err), true, err)
 	}
 
@@ -273,90 +246,45 @@ func (s *Downloader) downloadWithGrab(ctx context.Context, req DownloadRequest, 
 		return nil, extract.WrapCode(extract.KindDownloadFailed, "download_too_large", "download exceeds configured size limit", false, nil)
 	}
 
-	contentType := resp.HTTPResponse.Header.Get("Content-Type")
-	if contentType == "" || contentType == "application/octet-stream" {
-		contentType = detectContentType(targetPath, filename)
+	// Move file out of isolated temp dir to a stable location
+	finalRoot, _ := runtime.EnsureSubdir("final")
+	finalPath := filepath.Join(finalRoot, filepath.Base(targetPath))
+	if err := atomicMove(targetPath, finalPath); err == nil {
+		_ = os.RemoveAll(tmpDir)
+		return &DownloadResult{FilePath: finalPath, Filename: filename, ContentType: detectContentType(finalPath, filename), ContentBytes: info.Size(), Method: "got"}, nil
 	}
-	s.logInfo(ctx, "download_stage", slog.String("stage", "grab_complete"), slog.String("url", req.URL), slog.Int64("bytes", info.Size()), slog.String("content_type", contentType))
-	return &DownloadResult{FilePath: targetPath, Filename: filename, ContentType: contentType, ContentBytes: info.Size(), Method: "grab"}, nil
+
+	return &DownloadResult{FilePath: targetPath, Filename: filename, ContentType: detectContentType(targetPath, filename), ContentBytes: info.Size(), Method: "got"}, nil
 }
 
-func (s *Downloader) downloadWithYTDLP(ctx context.Context, req DownloadRequest, filename string, update func(storage.JobUpdate)) (*DownloadResult, error) {
-	if s.ytdlpPath == "" {
-		return nil, extract.WrapCode(extract.KindInternal, "ytdlp_unavailable", "yt-dlp is unavailable", false, nil)
-	}
-	root, err := ensureDownloadRoot(req.TempRoot)
-	if err != nil {
-		return nil, extract.WrapCode(extract.KindInternal, "download_root_failed", "failed to prepare download directory", false, err)
-	}
-	tmpDir, err := os.MkdirTemp(root, "ytdlp-*")
-	if err != nil {
-		return nil, extract.WrapCode(extract.KindInternal, "download_tmpdir_failed", "failed to create temp directory", false, err)
-	}
-	outName := filepath.Base(filename)
-	outPath := filepath.Join(tmpDir, outName)
-	args := []string{
-		"--no-playlist",
-		"--no-warnings",
-		"--no-mtime",
-		"--no-cache-dir",
-		"--no-part",
-		"--force-overwrites",
-		"--newline",
-		"--progress",
-		"--progress-template", "download:[download] %(progress._percent_str)s of %(progress._total_bytes_str)s at %(progress._speed_str)s ETA %(progress._eta_str)s",
-		"-o", outPath,
-	}
 
-	// Add concurrent download flags
-	args = append(args, "--concurrent-fragments", strconv.Itoa(s.ytdlpConcurrentFragments()))
-
-	for key, value := range buildHeaders(req) {
-		if strings.TrimSpace(key) == "" || strings.TrimSpace(value) == "" {
-			continue
-		}
-		args = append(args, "--add-header", key+": "+value)
+func atomicMove(src, dst string) error {
+	if err := os.Rename(src, dst); err == nil {
+		return nil
 	}
-	args = append(args, "--", req.URL)
-
-	cmd := exec.CommandContext(ctx, s.ytdlpPath, args...)
-	cmd.Env = runtime.MinimalEnv()
-
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return nil, err
-	}
-	cmd.Stderr = cmd.Stdout // Redirect stderr to stdout to capture everything
-
-	if err := cmd.Start(); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return nil, err
-	}
-
-	if update != nil {
-		scanYTDLPProgress(stdout, update)
-	} else {
-		// Drain output if no update func
-		_, _ = io.Copy(io.Discard, stdout)
-	}
-
-	if err := cmd.Wait(); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return nil, extract.WrapCode(extract.KindDownloadFailed, "download_command_failed", "yt-dlp download failed", true, err)
-	}
-
-	path, info, err := resolveDownloadedFile(tmpDir, outPath)
-	if err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return nil, err
-	}
-	if s.maxBytes > 0 && info.Size() > s.maxBytes {
-		_ = os.RemoveAll(tmpDir)
-		return nil, extract.WrapCode(extract.KindDownloadFailed, "download_too_large", "download exceeds configured size limit", false, nil)
-	}
-	return &DownloadResult{FilePath: path, Filename: filename, ContentType: detectContentType(path, filename), ContentBytes: info.Size(), Method: "ytdlp"}, nil
+	// Fallback to copy+delete if partitions are different
+	return moveByCopy(src, dst)
 }
+
+func moveByCopy(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+
+	if _, err := io.Copy(out, in); err != nil {
+		return err
+	}
+	return os.Remove(src)
+}
+
 
 func buildHeaders(req DownloadRequest) map[string]string {
 	headers := map[string]string{}
@@ -402,32 +330,6 @@ func cleanupResult(result *DownloadResult) error {
 		return nil
 	}
 	return os.RemoveAll(filepath.Dir(result.FilePath))
-}
-
-func (s *Downloader) shouldFallbackToYTDLP(targetURL string, err error) bool {
-	if s == nil || s.ytdlpPath == "" {
-		return false
-	}
-	appErr := extract.AsAppError(err)
-	if appErr == nil {
-		return false
-	}
-	if appErr.Code != "download_save_failed" && appErr.Code != "download_request_failed" {
-		return false
-	}
-	return isGoogleVideoURL(targetURL)
-}
-
-func (s *Downloader) shouldPreferYTDLP(targetURL string) bool {
-	if s == nil || s.ytdlpPath == "" {
-		return false
-	}
-	return isGoogleVideoURL(targetURL)
-}
-
-func isGoogleVideoURL(targetURL string) bool {
-	urlLower := strings.ToLower(strings.TrimSpace(targetURL))
-	return strings.Contains(urlLower, "googlevideo.com") || strings.Contains(urlLower, "youtube.com") || strings.Contains(urlLower, "youtu.be")
 }
 
 func detectContentType(path string, fallbackName string) string {

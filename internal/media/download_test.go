@@ -29,10 +29,3 @@ func TestEnsureDownloadRootCreatesCustomRoot(t *testing.T) {
 		t.Fatalf("root not created: %v", err)
 	}
 }
-
-func TestShouldPreferYTDLPForYouTubeHosts(t *testing.T) {
-	d := &Downloader{ytdlpPath: "yt-dlp"}
-	if !d.shouldPreferYTDLP("https://rr1---sn.googlevideo.com/videoplayback") {
-		t.Fatal("expected yt-dlp preference")
-	}
-}

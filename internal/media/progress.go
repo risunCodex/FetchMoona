@@ -2,15 +2,11 @@ package media
 
 import (
 	"context"
-	"strconv"
 
 	"fetchmoona/internal/extract"
 	"fetchmoona/internal/netutil"
-	runtime "fetchmoona/internal/runtime"
 	"fetchmoona/internal/storage"
-	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -24,34 +20,27 @@ func (s *Merger) downloadCandidate(ctx context.Context, pageURL, outputBase stri
 			return &downloadedArtifact{Path: existing, Method: "reuse_existing"}, nil
 		}
 	}
-	if s.shouldUseDirectCandidate(candidate) {
-		if err := s.preflightCandidate(ctx, candidate, req); err != nil {
-			if strings.TrimSpace(candidate.FormatID) != "" {
-				return s.downloadWithYTDLP(ctx, pageURL, candidate.FormatID, outputBase, req, candidate, update)
-			}
-			return nil, err
-		}
-		if s.downloader == nil {
-			return nil, extract.WrapCode(extract.KindInternal, "downloader_unavailable", "downloader is unavailable", false, nil)
-		}
-		result, err := s.downloader.Download(ctx, DownloadRequest{URL: candidate.URL, Filename: filepath.Base(outputBase), UserAgent: req.UserAgent, CookieHeader: netutil.CookieForSameHost(req.CookieHeader, pageURL, candidate.URL), Referer: candidate.Referer, Origin: candidate.Origin, TempRoot: filepath.Dir(outputBase)}, update)
-		if err != nil {
-			return nil, err
-		}
-		return &downloadedArtifact{Path: result.FilePath, Method: result.Method}, nil
-	}
-	if strings.TrimSpace(candidate.FormatID) != "" {
-		return s.downloadWithYTDLP(ctx, pageURL, candidate.FormatID, outputBase, req, candidate, update)
-	}
+
 	if s.downloader == nil {
 		return nil, extract.WrapCode(extract.KindInternal, "downloader_unavailable", "downloader is unavailable", false, nil)
 	}
-	result, err := s.downloader.Download(ctx, DownloadRequest{URL: candidate.URL, Filename: filepath.Base(outputBase), UserAgent: req.UserAgent, CookieHeader: netutil.CookieForSameHost(req.CookieHeader, pageURL, candidate.URL), Referer: candidate.Referer, Origin: candidate.Origin, TempRoot: filepath.Dir(outputBase)}, update)
+
+	result, err := s.downloader.Download(ctx, DownloadRequest{
+		URL:          candidate.URL,
+		Filename:     filepath.Base(outputBase),
+		UserAgent:    req.UserAgent,
+		CookieHeader: netutil.CookieForSameHost(req.CookieHeader, pageURL, candidate.URL),
+		Referer:      candidate.Referer,
+		Origin:       candidate.Origin,
+		TempRoot:     filepath.Dir(outputBase),
+	}, update)
+
 	if err != nil {
 		return nil, err
 	}
 	return &downloadedArtifact{Path: result.FilePath, Method: result.Method}, nil
 }
+
 
 func (s *Merger) preflightCandidate(ctx context.Context, candidate *Candidate, req MergeRequest) error {
 	if candidate == nil || s.downloader == nil || !s.shouldUseDirectCandidate(candidate) {
@@ -66,64 +55,6 @@ func (s *Merger) extractFromSource(ctx context.Context, rawURL, cookie string) (
 		return s.extractor.Extract(ctx, rawURL, extract.ExtractOptions{CookieHeader: cookie, UseAuth: strings.TrimSpace(cookie) != ""})
 	}
 	return s.metadata.Extract(ctx, rawURL, extract.ExtractOptions{CookieHeader: cookie, UseAuth: strings.TrimSpace(cookie) != ""})
-}
-
-func (s *Merger) downloadWithYTDLP(ctx context.Context, rawURL string, selectorValue string, outputBase string, req MergeRequest, candidate *Candidate, update func(storage.JobUpdate)) (*downloadedArtifact, error) {
-	outputTemplate := outputBase + ".%(ext)s"
-	args := s.buildYTDLPDownloadArgs(rawURL, selectorValue, outputTemplate, req, candidate)
-
-	// Add progress flags
-	args = append([]string{"--newline", "--progress", "--progress-template", "download:[download] %(progress._percent_str)s of %(progress._total_bytes_str)s at %(progress._speed_str)s ETA %(progress._eta_str)s"}, args...)
-
-	cmd := exec.CommandContext(ctx, s.ytdlpPath, args...)
-	cmd.Env = runtime.MinimalEnv()
-
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	cmd.Stderr = cmd.Stdout
-
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-
-	if update != nil {
-		scanYTDLPProgress(stdout, update)
-	} else {
-		_, _ = io.Copy(io.Discard, stdout)
-	}
-
-	if err := cmd.Wait(); err != nil {
-		trimmed := "yt-dlp download failed"
-		return nil, extract.WrapCode(extract.KindDownloadFailed, "download_command_failed", trimmed, true, err)
-	}
-
-	matches, err := filepath.Glob(outputBase + ".*")
-	if err != nil || len(matches) == 0 {
-		return nil, extract.WrapCode(extract.KindInternal, "download_output_missing", "downloaded output not found", false, err)
-	}
-	return &downloadedArtifact{Path: matches[0], Method: "ytdlp"}, nil
-}
-
-func (s *Merger) buildYTDLPDownloadArgs(rawURL string, selectorValue string, outputTemplate string, req MergeRequest, candidate *Candidate) []string {
-	args := []string{"--ignore-config", "--no-config-locations", "--continue", "--retries", "5", "--fragment-retries", "5", "--downloader", "native", "--concurrent-fragments", strconv.Itoa(s.ytdlpConcurrentFragments()), "--http-chunk-size", "10M"}
-	if ua := sanitizeHeaderValue(req.UserAgent); ua != "" {
-		args = append(args, "--user-agent", ua)
-	}
-	if cookie := sanitizeHeaderValue(req.CookieHeader); cookie != "" {
-		args = append(args, "--add-header", "Cookie: "+cookie)
-	}
-	if candidate != nil {
-		if referer := sanitizeHeaderValue(candidate.Referer); referer != "" {
-			args = append(args, "--add-header", "Referer: "+referer)
-		}
-		if origin := sanitizeHeaderValue(candidate.Origin); origin != "" {
-			args = append(args, "--add-header", "Origin: "+origin)
-		}
-	}
-	args = append(args, "-f", selectorValue, "-o", outputTemplate, "--", rawURL)
-	return args
 }
 
 func (s *Merger) downloadSelectionPair(ctx context.Context, req MergeRequest, tmpDir string, selection *Selection, update func(storage.JobUpdate)) (*downloadedArtifact, *downloadedArtifact, error) {
