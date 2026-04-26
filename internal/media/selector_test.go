@@ -30,3 +30,17 @@ func TestSelectSeparateVideoAudio(t *testing.T) {
 		t.Fatalf("selection = %#v", selection)
 	}
 }
+
+func TestSelectPrefersDirectHTTPOverHLSForSameQuality(t *testing.T) {
+	result := &extract.Result{Media: []extract.MediaItem{{Type: "video", Sources: []extract.MediaSource{
+		{FormatID: "hls-720", URL: "https://cdn/hls.m3u8", Container: "mp4", Height: 720, HasVideo: true, HasAudio: true, IsProgressive: true, Protocol: "m3u8_native"},
+		{FormatID: "http-720", URL: "https://cdn/direct.mp4", Container: "mp4", Height: 720, HasVideo: true, HasAudio: true, IsProgressive: true, Protocol: "https"},
+	}}}}
+	selection, err := Select(result, "720p", "mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if selection.Video == nil || selection.Video.FormatID != "http-720" {
+		t.Fatalf("expected direct http candidate, got %#v", selection)
+	}
+}

@@ -68,10 +68,9 @@ func (s *Downloader) Download(ctx context.Context, req DownloadRequest, update f
 		return nil, extract.WrapCode(extract.KindInvalidInput, "download_url_required", "url is required", false, nil)
 	}
 	filename := sanitizeFilename(req.Filename, targetURL)
-	
+
 	return s.downloadWithGot(ctx, req, filename, update)
 }
-
 
 func (s *Downloader) Preflight(ctx context.Context, req DownloadRequest) (*PreflightResult, error) {
 	if ctx == nil {
@@ -185,7 +184,7 @@ func (s *Downloader) downloadWithGot(ctx context.Context, req DownloadRequest, f
 
 	// Configure Got downloader
 	g := got.New()
-	g.Client = s.client.HTTPClient()
+	g.Client = s.client.HTTPClientWithoutTimeout()
 
 	headers := buildHeaders(req)
 	gotHeaders := make([]got.GotHeader, 0, len(headers))
@@ -270,7 +269,6 @@ func fmtSize(b uint64) string {
 	return fmt.Sprintf("%.1f %cB", float64(b)/float64(div), "KMGTPE"[exp])
 }
 
-
 func atomicMove(src, dst string) error {
 	if err := os.Rename(src, dst); err == nil {
 		return nil
@@ -297,7 +295,6 @@ func moveByCopy(src, dst string) error {
 	}
 	return os.Remove(src)
 }
-
 
 func buildHeaders(req DownloadRequest) map[string]string {
 	headers := map[string]string{}

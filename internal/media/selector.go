@@ -34,11 +34,17 @@ type Selection struct {
 }
 
 func Select(result *extract.Result, quality, format string) (*Selection, error) {
+	return selectWithExcludedURLs(result, quality, format, nil)
+}
+
+func selectWithExcludedURLs(result *extract.Result, quality, format string, excludedURLs map[string]struct{}) (*Selection, error) {
 	if result == nil {
 		return nil, extract.WrapCode(extract.KindExtractionFailed, "selector_empty_result", "extraction result is empty", false, nil)
 	}
 	container := normalizeContainer(format)
 	videoCandidates, audioCandidates := collectCandidates(result)
+	videoCandidates = filterExcludedCandidates(videoCandidates, excludedURLs)
+	audioCandidates = filterExcludedCandidates(audioCandidates, excludedURLs)
 	targetHeight := parseTargetHeight(quality)
 
 	if container == "mp4" {
@@ -154,6 +160,20 @@ func dedupeCandidates(candidates []Candidate) []Candidate {
 		result = append(result, bestByURL[key])
 	}
 	return result
+}
+
+func filterExcludedCandidates(candidates []Candidate, excludedURLs map[string]struct{}) []Candidate {
+	if len(candidates) == 0 || len(excludedURLs) == 0 {
+		return candidates
+	}
+	filtered := make([]Candidate, 0, len(candidates))
+	for _, candidate := range candidates {
+		if _, blocked := excludedURLs[strings.TrimSpace(candidate.URL)]; blocked {
+			continue
+		}
+		filtered = append(filtered, candidate)
+	}
+	return filtered
 }
 
 func candidateRichness(candidate Candidate) int {
@@ -403,18 +423,24 @@ func idRank(formatID string, preferred []string) int {
 }
 
 func protocolRank(protocol string) int {
-	switch strings.ToLower(strings.TrimSpace(protocol)) {
-	case "https", "http", "m3u8_native", "http_dash_segments":
+	switch normalizedProtocol(protocol) {
+	case "https", "http":
 		return 0
-	case "m3u8":
+	case "http_dash_segments":
 		return 1
-	case "dash":
+	case "m3u8_native", "m3u8":
 		return 2
-	case "":
+	case "dash":
 		return 3
+	case "":
+		return 4
 	default:
-		return 1
+		return 2
 	}
+}
+
+func normalizedProtocol(protocol string) string {
+	return strings.ToLower(strings.TrimSpace(protocol))
 }
 
 func normalizeContainer(value string) string {

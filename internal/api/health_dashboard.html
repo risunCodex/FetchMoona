@@ -410,12 +410,12 @@
         if (d.system && d.system.storage) {
           const disk = d.system.storage;
           byId('diskTempUsed').textContent = disk.app_used || '-';
-          byId('diskAppLimit').textContent = disk.app_limit || '765.0 MB';
+          byId('diskAppLimit').textContent = disk.app_limit || '892.0 MB';
           
           byId('diskLocalUsed').textContent = disk.used + ' / ' + disk.total;
           byId('diskGlobalUsed').textContent = (disk.global_used || disk.used) + ' / ' + (disk.global_total || disk.total);
           
-          const diskLimit = (765 * 1024 * 1024); // 765MB for App context
+          const diskLimit = (892 * 1024 * 1024); // 892MB for App context
           const diskUsed = disk.app_used_bytes || 0;
           byId('diskBar').style.width = Math.min(100, (diskUsed / diskLimit) * 100) + '%';
         }

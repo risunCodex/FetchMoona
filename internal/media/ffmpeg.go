@@ -107,3 +107,33 @@ func buildFFmpegArgs(videoPath, audioPath, format, outputPath string) []string {
 	args = append(args, "-f", format, outputPath)
 	return args
 }
+
+func (s *Merger) runFFmpegContainerConvert(ctx context.Context, inputPath, format, outputPath string) ([]byte, error) {
+	var output []byte
+	for attempt := 0; attempt < 2; attempt++ {
+		_ = os.Remove(outputPath)
+		cmd := exec.CommandContext(ctx, s.ffmpegPath, buildFFmpegContainerConvertArgs(inputPath, format, outputPath)...)
+		cmd.Env = runtime.MinimalEnv()
+		output, _ = cmd.CombinedOutput()
+		if cmd.ProcessState != nil && cmd.ProcessState.Success() {
+			return output, nil
+		}
+		if attempt == 0 && s != nil && s.logger != nil {
+			s.logger.Warn("ffmpeg container convert first attempt failed, retrying", "output", strings.TrimSpace(string(output)))
+		}
+	}
+	trimmed := strings.TrimSpace(string(output))
+	if trimmed == "" {
+		trimmed = "ffmpeg container convert failed"
+	}
+	return nil, extract.WrapCode(extract.KindMergeFailed, "merge_container_convert_failed", trimmed, false, nil)
+}
+
+func buildFFmpegContainerConvertArgs(inputPath, format, outputPath string) []string {
+	args := []string{"-hide_banner", "-loglevel", "error", "-i", inputPath, "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "copy", "-c:a", "aac"}
+	if format == "mp4" {
+		args = append(args, "-movflags", "+faststart")
+	}
+	args = append(args, "-f", format, outputPath)
+	return args
+}

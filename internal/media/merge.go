@@ -167,81 +167,132 @@ func (s *Merger) mergeFromSource(ctx context.Context, req MergeRequest, update f
 	if err := s.validateDuration(result); err != nil {
 		return nil, err
 	}
-	selection, err := Select(result, req.Quality, format)
-	if err != nil {
-		return nil, err
-	}
-	tmpDir, err := s.workspaceDir(req, selection)
-	if err != nil {
-		return nil, extract.WrapCode(extract.KindInternal, "merge_workspace_create_failed", "failed to create temp dir", false, err)
-	}
-	if selection.Mode == "progressive" {
-		if err := s.preflightCandidate(ctx, selection.Video, req); err != nil {
-			if strings.TrimSpace(selection.Video.FormatID) != "" {
-				selection.Video.IsProgressive = false
-				selection.Mode = "fallback"
-			} else {
+	excludedURLs := map[string]struct{}{}
+	var lastErr error
+	for attempt := 0; attempt < 8; attempt++ {
+		selection, err := selectWithExcludedURLs(result, req.Quality, format, excludedURLs)
+		if err != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, err
+		}
+
+		if selection.Mode == "progressive" {
+			if err := s.preflightCandidate(ctx, selection.Video, req); err != nil {
+				lastErr = err
+				s.logWarn(ctx, "merge_stage", slog.String("stage", "candidate_preflight_failed"), slog.Int("attempt", attempt+1), slog.String("mode", selection.Mode), slog.String("video_url", strings.TrimSpace(selection.Video.URL)), slog.String("error", extract.SafeMessage(err)))
+				if markSelectionSourcesExcluded(selection, excludedURLs) {
+					s.logInfo(ctx, "merge_stage", slog.String("stage", "candidate_fallback_switch"), slog.Int("attempt", attempt+1), slog.String("mode", selection.Mode))
+					continue
+				}
 				return nil, err
 			}
 		}
-	}
-	if selection.Mode == "progressive" {
-		artifact, err := s.downloadCandidate(ctx, req.URL, filepath.Join(tmpDir, "progressive"), selection.Video, req, update)
+
+		tmpDir, err := s.workspaceDir(req, selection)
+		if err != nil {
+			return nil, extract.WrapCode(extract.KindInternal, "merge_workspace_create_failed", "failed to create temp dir", false, err)
+		}
+
+		if selection.Mode == "progressive" {
+			artifact, err := s.downloadCandidate(ctx, req.URL, filepath.Join(tmpDir, "progressive"), selection.Video, req, update)
+			if err != nil {
+				lastErr = err
+				s.logWarn(ctx, "merge_stage", slog.String("stage", "candidate_download_failed"), slog.Int("attempt", attempt+1), slog.String("mode", selection.Mode), slog.String("video_url", strings.TrimSpace(selection.Video.URL)), slog.String("error", extract.SafeMessage(err)))
+				_ = os.RemoveAll(tmpDir)
+				if markSelectionSourcesExcluded(selection, excludedURLs) {
+					s.logInfo(ctx, "merge_stage", slog.String("stage", "candidate_fallback_switch"), slog.Int("attempt", attempt+1), slog.String("mode", selection.Mode))
+					continue
+				}
+				return nil, err
+			}
+			if err := s.verifyMediaArtifact(ctx, artifact.Path, true, true); err != nil {
+				_ = os.RemoveAll(tmpDir)
+				return nil, err
+			}
+			if err := s.validateRequestedQuality(ctx, artifact.Path, req.Quality); err != nil {
+				_ = os.RemoveAll(tmpDir)
+				return nil, err
+			}
+			outputPath := artifact.Path
+			if shouldConvertProgressiveForFormat(format, selection.Video, artifact.Path) {
+				if s.ffmpegPath == "" {
+					_ = os.RemoveAll(tmpDir)
+					return nil, extract.WrapCode(extract.KindInternal, "ffmpeg_unavailable", "ffmpeg is unavailable", false, nil)
+				}
+				outputPath = filepath.Join(tmpDir, filename)
+				if _, err := s.runFFmpegContainerConvert(ctx, artifact.Path, format, outputPath); err != nil {
+					_ = os.RemoveAll(tmpDir)
+					return nil, err
+				}
+				if err := s.verifyMediaArtifact(ctx, outputPath, true, true); err != nil {
+					_ = os.RemoveAll(tmpDir)
+					return nil, err
+				}
+				if err := s.validateRequestedQuality(ctx, outputPath, req.Quality); err != nil {
+					_ = os.RemoveAll(tmpDir)
+					return nil, err
+				}
+				if outputPath != artifact.Path {
+					_ = os.Remove(artifact.Path)
+				}
+			}
+			info, err := os.Stat(outputPath)
+			if err != nil {
+				_ = os.RemoveAll(tmpDir)
+				return nil, extract.WrapCode(extract.KindInternal, "artifact_missing", "downloaded artifact not found", false, err)
+			}
+			if err := s.ensureOutputSize(info.Size()); err != nil {
+				_ = os.RemoveAll(tmpDir)
+				return nil, err
+			}
+			return &MergeResult{FilePath: outputPath, Filename: filename, ContentType: mergeContentTypeFromFormat(format), ContentBytes: info.Size(), SelectionMode: selection.Mode, DownloadMethod: artifact.Method, SelectedFormatIDs: selection.SelectedIDs, SelectedSourceURLs: collectSelectionURLs(selection)}, nil
+		}
+
+		if s.ffmpegPath == "" {
+			_ = os.RemoveAll(tmpDir)
+			return nil, extract.WrapCode(extract.KindInternal, "ffmpeg_unavailable", "ffmpeg is unavailable", false, nil)
+		}
+		videoArtifact, audioArtifact, err := s.downloadSelectionPair(ctx, req, tmpDir, selection, update)
+		if err != nil {
+			lastErr = err
+			s.logWarn(ctx, "merge_stage", slog.String("stage", "candidate_pair_download_failed"), slog.Int("attempt", attempt+1), slog.String("mode", selection.Mode), slog.String("video_url", strings.TrimSpace(selection.Video.URL)), slog.String("audio_url", strings.TrimSpace(selection.Audio.URL)), slog.String("error", extract.SafeMessage(err)))
+			_ = os.RemoveAll(tmpDir)
+			if markSelectionSourcesExcluded(selection, excludedURLs) {
+				s.logInfo(ctx, "merge_stage", slog.String("stage", "candidate_fallback_switch"), slog.Int("attempt", attempt+1), slog.String("mode", selection.Mode))
+				continue
+			}
+			return nil, err
+		}
+		outputPath := filepath.Join(tmpDir, filename)
+		if _, err := s.runFFmpegMerge(ctx, videoArtifact.Path, audioArtifact.Path, format, outputPath); err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return nil, err
+		}
+		if err := s.verifyMediaArtifact(ctx, outputPath, true, true); err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return nil, err
+		}
+		if err := s.validateRequestedQuality(ctx, outputPath, req.Quality); err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return nil, err
+		}
+		info, err := os.Stat(outputPath)
 		if err != nil {
 			_ = os.RemoveAll(tmpDir)
-			return nil, err
-		}
-		if err := s.verifyMediaArtifact(ctx, artifact.Path, true, true); err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return nil, err
-		}
-		if err := s.validateRequestedQuality(ctx, artifact.Path, req.Quality); err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return nil, err
-		}
-		info, err := os.Stat(artifact.Path)
-		if err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return nil, extract.WrapCode(extract.KindInternal, "artifact_missing", "downloaded artifact not found", false, err)
+			return nil, extract.WrapCode(extract.KindInternal, "merge_output_missing", "merged output not found", false, err)
 		}
 		if err := s.ensureOutputSize(info.Size()); err != nil {
 			_ = os.RemoveAll(tmpDir)
 			return nil, err
 		}
-		return &MergeResult{FilePath: artifact.Path, Filename: filename, ContentType: mergeContentTypeFromFormat(format), ContentBytes: info.Size(), SelectionMode: selection.Mode, DownloadMethod: artifact.Method, SelectedFormatIDs: selection.SelectedIDs, SelectedSourceURLs: collectSelectionURLs(selection)}, nil
+		return &MergeResult{FilePath: outputPath, Filename: filename, ContentType: mergeContentTypeFromFormat(format), ContentBytes: info.Size(), SelectionMode: selection.Mode, DownloadMethod: joinDownloadMethods(videoArtifact.Method, audioArtifact.Method), SelectedFormatIDs: selection.SelectedIDs, SelectedSourceURLs: collectSelectionURLs(selection)}, nil
 	}
-	if s.ffmpegPath == "" {
-		_ = os.RemoveAll(tmpDir)
-		return nil, extract.WrapCode(extract.KindInternal, "ffmpeg_unavailable", "ffmpeg is unavailable", false, nil)
+	if lastErr != nil {
+		return nil, lastErr
 	}
-	videoArtifact, audioArtifact, err := s.downloadSelectionPair(ctx, req, tmpDir, selection, update)
-	if err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return nil, err
-	}
-	outputPath := filepath.Join(tmpDir, filename)
-	if _, err := s.runFFmpegMerge(ctx, videoArtifact.Path, audioArtifact.Path, format, outputPath); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return nil, err
-	}
-	if err := s.verifyMediaArtifact(ctx, outputPath, true, true); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return nil, err
-	}
-	if err := s.validateRequestedQuality(ctx, outputPath, req.Quality); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return nil, err
-	}
-	info, err := os.Stat(outputPath)
-	if err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return nil, extract.WrapCode(extract.KindInternal, "merge_output_missing", "merged output not found", false, err)
-	}
-	if err := s.ensureOutputSize(info.Size()); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return nil, err
-	}
-	return &MergeResult{FilePath: outputPath, Filename: filename, ContentType: mergeContentTypeFromFormat(format), ContentBytes: info.Size(), SelectionMode: selection.Mode, DownloadMethod: joinDownloadMethods(videoArtifact.Method, audioArtifact.Method), SelectedFormatIDs: selection.SelectedIDs, SelectedSourceURLs: collectSelectionURLs(selection)}, nil
+	return nil, extract.WrapCode(extract.KindExtractionFailed, "selector_no_match", "no source matched request", false, nil)
 }
 
 func (s *Merger) mergeLocalFiles(ctx context.Context, videoPath, audioPath, format string) (string, os.FileInfo, error) {
@@ -365,6 +416,10 @@ func (s *Merger) logInfo(ctx context.Context, msg string, attrs ...slog.Attr) {
 	s.log(ctx, slog.LevelInfo, msg, attrs...)
 }
 
+func (s *Merger) logWarn(ctx context.Context, msg string, attrs ...slog.Attr) {
+	s.log(ctx, slog.LevelWarn, msg, attrs...)
+}
+
 func normalizeMergeFormat(value string) string {
 	format := strings.ToLower(strings.TrimSpace(value))
 	if format == "" {
@@ -386,6 +441,36 @@ func mergeFilenameFromExtract(result *extract.Result, format string) string {
 		return extract.EnsureFilenameExtension(strings.TrimSpace(result.Filename), format)
 	}
 	return sanitizeMergeOutputName("", format)
+}
+
+func shouldConvertProgressiveForFormat(format string, candidate *Candidate, artifactPath string) bool {
+	format = normalizeMergeFormat(format)
+	if format != "mp4" {
+		return false
+	}
+	if normalizeContainer(strings.TrimPrefix(strings.TrimSpace(filepath.Ext(artifactPath)), ".")) == "mp4" {
+		return false
+	}
+	if candidate == nil {
+		return true
+	}
+	return normalizeContainer(candidate.Container) != "mp4"
+}
+
+func markSelectionSourcesExcluded(selection *Selection, excluded map[string]struct{}) bool {
+	if selection == nil || excluded == nil {
+		return false
+	}
+	marked := false
+	if selection.Video != nil && strings.TrimSpace(selection.Video.URL) != "" {
+		excluded[strings.TrimSpace(selection.Video.URL)] = struct{}{}
+		marked = true
+	}
+	if selection.Audio != nil && strings.TrimSpace(selection.Audio.URL) != "" {
+		excluded[strings.TrimSpace(selection.Audio.URL)] = struct{}{}
+		marked = true
+	}
+	return marked
 }
 
 func mergeContentTypeFromFormat(format string) string {

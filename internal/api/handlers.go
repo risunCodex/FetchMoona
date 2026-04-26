@@ -305,6 +305,10 @@ func cleanupDownloadOutput(path string) {
 }
 
 func serveFileDownload(w http.ResponseWriter, r *http.Request, path, filename, contentType string, size int64) {
+	// Disable write deadline for long file transfers.
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+
 	file, err := os.Open(path)
 	if err != nil {
 		writeError(w, r, extract.WrapCode(extract.KindInternal, "artifact_open_failed", "failed to open output file", false, err))

@@ -181,8 +181,8 @@ func buildHealthData(options HealthOptions) healthData {
 	storage := cachedStorage(options.TempDir)
 	hostInfo, _ := host.Info()
 
-	// 765MB Default limit for App footprint context
-	appStorageLimit := "765.0 MB"
+	// 892MB Default limit for App footprint context
+	appStorageLimit := "892.0 MB"
 
 	// Sync folder scan usage to storage state
 	tempStats := readTempStorage(options.TempDir)

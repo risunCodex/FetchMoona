@@ -39,12 +39,12 @@ func LoadFromEnv() (Config, error) {
 		return Config{}, err
 	}
 
-	maxDownloadBytes, err := bytesEnvOrDefault("MAX_DOWNLOAD_BYTES", 765<<20)
+	maxDownloadBytes, err := bytesEnvOrDefault("MAX_DOWNLOAD_BYTES", 892<<20)
 	if err != nil {
 		return Config{}, err
 	}
 
-	maxOutputBytes, err := bytesEnvOrDefault("MAX_OUTPUT_BYTES", 765<<20)
+	maxOutputBytes, err := bytesEnvOrDefault("MAX_OUTPUT_BYTES", 892<<20)
 	if err != nil {
 		return Config{}, err
 	}
