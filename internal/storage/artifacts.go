@@ -2,7 +2,6 @@ package storage
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,7 +9,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"fetchmoona/internal/extract"
@@ -33,10 +31,12 @@ type ArtifactStats struct {
 }
 
 type ArtifactStore struct {
-	root     string
-	ttl      time.Duration
-	maxBytes int64
-	mu       sync.Mutex
+	root      string
+	ttl       time.Duration
+	maxBytes  int64
+	mu        sync.RWMutex
+	done      chan struct{}
+	closeOnce sync.Once
 }
 
 func NewArtifactStore(root string, ttl time.Duration, maxBytes int64) (*ArtifactStore, error) {
@@ -49,9 +49,15 @@ func NewArtifactStore(root string, ttl time.Duration, maxBytes int64) (*Artifact
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return nil, fmt.Errorf("create artifact dir: %w", err)
 	}
-	store := &ArtifactStore{root: root, ttl: ttl, maxBytes: maxBytes}
+	store := &ArtifactStore{root: root, ttl: ttl, maxBytes: maxBytes, done: make(chan struct{})}
 	go store.startCleanupLoop()
 	return store, nil
+}
+
+// Close stops the background cleanup goroutine. Safe to call multiple times.
+func (s *ArtifactStore) Close() error {
+	s.closeOnce.Do(func() { close(s.done) })
+	return nil
 }
 
 func (s *ArtifactStore) Root() string {
@@ -65,8 +71,6 @@ func (s *ArtifactStore) SaveFile(srcPath, filename, contentType string, size int
 	if s == nil {
 		return nil, fmt.Errorf("artifact store is nil")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	id, err := randomHexID("")
 	if err != nil {
 		return nil, err
@@ -78,20 +82,31 @@ func (s *ArtifactStore) SaveFile(srcPath, filename, contentType string, size int
 	name := sanitizeFilename(filename, srcPath)
 	dstPath := filepath.Join(dir, name)
 	if err := moveFile(srcPath, dstPath); err != nil {
+		_ = os.RemoveAll(dir)
 		return nil, fmt.Errorf("move artifact: %w", err)
 	}
 	if size <= 0 {
-		info, err := os.Stat(dstPath)
-		if err != nil {
-			return nil, fmt.Errorf("stat artifact: %w", err)
+		info, statErr := os.Stat(dstPath)
+		if statErr != nil {
+			_ = os.RemoveAll(dir)
+			return nil, fmt.Errorf("stat artifact: %w", statErr)
 		}
 		size = info.Size()
 	}
 	artifact := &Artifact{ID: id, Path: dstPath, Filename: name, ContentType: strings.TrimSpace(contentType), ContentBytes: size, CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(s.ttl)}
-	if err := s.writeManifestLocked(artifact); err != nil {
+	s.mu.Lock()
+	err = s.writeManifestLocked(artifact)
+	s.mu.Unlock()
+	if err != nil {
+		_ = os.RemoveAll(dir)
 		return nil, err
 	}
-	if err := s.cleanupForQuotaLocked(); err != nil {
+
+	s.mu.Lock()
+	err = s.cleanupForQuotaLocked()
+	s.mu.Unlock()
+	if err != nil {
+		_ = os.RemoveAll(dir)
 		return nil, err
 	}
 	if _, err := os.Stat(artifact.Path); err != nil {
@@ -103,7 +118,7 @@ func (s *ArtifactStore) SaveFile(srcPath, filename, contentType string, size int
 func moveFile(srcPath, dstPath string) error {
 	if err := os.Rename(srcPath, dstPath); err == nil {
 		return nil
-	} else if !errors.Is(err, syscall.EXDEV) {
+	} else if !isCrossDevice(err) {
 		return err
 	}
 	src, err := os.Open(srcPath)
@@ -178,8 +193,8 @@ func (s *ArtifactStore) Stats() ArtifactStats {
 	if s == nil {
 		return ArtifactStats{}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	items, _ := s.listArtifactsLocked()
 	stats := ArtifactStats{}
 	for _, artifact := range items {
@@ -284,8 +299,13 @@ func (s *ArtifactStore) cleanupForQuotaLocked() error {
 func (s *ArtifactStore) startCleanupLoop() {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
-	for range ticker.C {
-		_ = s.CleanupExpired()
+	for {
+		select {
+		case <-ticker.C:
+			_ = s.CleanupExpired()
+		case <-s.done:
+			return
+		}
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +19,7 @@ import (
 
 	"fetchmoona/internal/api/middleware"
 	"fetchmoona/internal/extract"
+	logging "fetchmoona/internal/logging"
 	"fetchmoona/internal/outbound"
 	runtime "fetchmoona/internal/runtime"
 	"fetchmoona/internal/storage"
@@ -52,17 +54,25 @@ type Downloader struct {
 	ytdlpPath string
 	logger    *slog.Logger
 	maxBytes  int64
+	fragments int
 }
 
 func NewDownloader(client *outbound.Client, maxBytes int64, ytdlpBinary string, loggers ...*slog.Logger) *Downloader {
-	ytdlpPath := strings.TrimSpace(ytdlpBinary)
-	if ytdlpPath == "" {
-		ytdlpPath = resolveBinary("yt-dlp", "yt-dlp.exe")
-	} else if resolved, _ := exec.LookPath(ytdlpPath); resolved != "" {
-		ytdlpPath = resolved
-	}
+	ytdlpPath := ResolveBinary(strings.TrimSpace(ytdlpBinary), "yt-dlp", "yt-dlp.exe")
+	return &Downloader{client: client, ytdlpPath: ytdlpPath, logger: logging.FallbackLogger(loggers...), maxBytes: maxBytes, fragments: 16}
+}
 
-	return &Downloader{client: client, ytdlpPath: ytdlpPath, logger: fallbackLogger(loggers...), maxBytes: maxBytes}
+func (s *Downloader) SetYTDLPConcurrentFragments(value int) {
+	if s != nil && value > 0 {
+		s.fragments = value
+	}
+}
+
+func (s *Downloader) ytdlpConcurrentFragments() int {
+	if s == nil || s.fragments <= 0 {
+		return 16
+	}
+	return s.fragments
 }
 
 func (s *Downloader) Download(ctx context.Context, req DownloadRequest, update func(storage.JobUpdate)) (*DownloadResult, error) {
@@ -299,7 +309,7 @@ func (s *Downloader) downloadWithYTDLP(ctx context.Context, req DownloadRequest,
 	}
 
 	// Add concurrent download flags
-	args = append(args, "--concurrent-fragments", "16")
+	args = append(args, "--concurrent-fragments", strconv.Itoa(s.ytdlpConcurrentFragments()))
 
 	for key, value := range buildHeaders(req) {
 		if strings.TrimSpace(key) == "" || strings.TrimSpace(value) == "" {

@@ -11,8 +11,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"fetchmoona/internal/extract"
 )
 
 type Config struct {
@@ -24,6 +22,15 @@ type startupInfo struct {
 	Addr         string
 	Mode         string
 	Dependencies map[string]string
+}
+
+func FallbackLogger(loggers ...*slog.Logger) *slog.Logger {
+	for _, l := range loggers {
+		if l != nil {
+			return l
+		}
+	}
+	return slog.Default()
 }
 
 func NewLogger(cfg Config) (*slog.Logger, error) {
@@ -408,11 +415,20 @@ func (p *prettyPrinter) downloadLine(fields map[string]string) string {
 		}
 	}
 	if stage != "direct_preflight_failed_fallback" && stage != "grab_upstream_status" && stage != "ytdlp_direct_attempt" && stage != "grab_start" {
-		if rawURL := strings.TrimSpace(extract.FirstNonEmpty(fields["source_url"], fields["url"])); rawURL != "" {
+		if rawURL := strings.TrimSpace(firstNonEmpty(fields["source_url"], fields["url"])); rawURL != "" {
 			parts = append(parts, p.plain(compactURL(rawURL)))
 		}
 	}
 	return strings.Join(parts, "   ")
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 func (p *prettyPrinter) httpStatus(value string) string {

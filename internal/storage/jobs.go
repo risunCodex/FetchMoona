@@ -21,6 +21,7 @@ const (
 	StateCompleted   = "completed"
 	StateFailed      = "failed"
 	StateExpired     = "expired"
+	StateCancelled   = "cancelled"
 )
 
 type JobError struct {
@@ -51,7 +52,9 @@ type JobManager struct {
 	artifacts  *ArtifactStore
 	jobTimeout time.Duration
 	mu         sync.Mutex
+	fileMu     sync.Mutex
 	active     map[string]time.Time
+	cancels    map[string]context.CancelFunc
 	semaphore  chan struct{}
 	done       chan struct{}
 	closeOnce  sync.Once
@@ -82,6 +85,7 @@ func NewJobManager(dir string, artifactStore *ArtifactStore, jobTimeout time.Dur
 		artifacts:  artifactStore,
 		jobTimeout: jobTimeout,
 		active:     map[string]time.Time{},
+		cancels:    map[string]context.CancelFunc{},
 		semaphore:  make(chan struct{}, maxConcurrent),
 		done:       make(chan struct{}),
 	}
@@ -140,6 +144,7 @@ func (m *JobManager) run(job *Job, runner JobRunner) {
 		if recovered := recover(); recovered != nil {
 			m.mu.Lock()
 			delete(m.active, job.ID)
+			delete(m.cancels, job.ID)
 			m.mu.Unlock()
 			job.State = StateFailed
 			job.Error = &JobError{Code: "job_panic", Message: fmt.Sprintf("job panicked: %v", recovered)}
@@ -147,7 +152,24 @@ func (m *JobManager) run(job *Job, runner JobRunner) {
 			_ = m.save(job)
 		}
 	}()
+	ctx, cancel := context.WithTimeout(context.Background(), m.jobTimeout)
+	defer cancel()
+	m.mu.Lock()
+	m.cancels[job.ID] = cancel
+	m.mu.Unlock()
+
+	if current, err := m.read(job.ID); err == nil && current.State == StateCancelled {
+		m.mu.Lock()
+		delete(m.active, job.ID)
+		delete(m.cancels, job.ID)
+		m.mu.Unlock()
+		return
+	}
+
 	update := func(u JobUpdate) {
+		if ctx.Err() != nil {
+			return
+		}
 		if strings.TrimSpace(u.State) != "" {
 			job.State = u.State
 		}
@@ -159,14 +181,19 @@ func (m *JobManager) run(job *Job, runner JobRunner) {
 	}
 	job.StartedAt = time.Now().UTC()
 	update(JobUpdate{State: stageForType(job.Type)})
-	ctx, cancel := context.WithTimeout(context.Background(), m.jobTimeout)
-	defer cancel()
 	artifact, meta, jobErr := runner(ctx, update)
 	m.mu.Lock()
 	delete(m.active, job.ID)
+	delete(m.cancels, job.ID)
 	m.mu.Unlock()
 	job.UpdatedAt = time.Now().UTC()
 	job.SelectedFormats = meta.SelectedFormats
+	if ctx.Err() == context.Canceled {
+		job.State = StateCancelled
+		job.Error = &JobError{Code: "job_cancelled", Message: "job was cancelled"}
+		_ = m.save(job)
+		return
+	}
 	if jobErr != nil {
 		job.State = StateFailed
 		job.Error = jobErr
@@ -177,6 +204,39 @@ func (m *JobManager) run(job *Job, runner JobRunner) {
 	job.Artifact = artifact
 	job.Error = nil
 	_ = m.save(job)
+}
+
+func (m *JobManager) Cancel(ctx context.Context, id string) error {
+	if m == nil {
+		return fmt.Errorf("job manager is nil")
+	}
+	id = strings.TrimSpace(id)
+	job, err := m.read(id)
+	if err != nil {
+		return err
+	}
+	switch job.State {
+	case StateCompleted, StateFailed, StateExpired, StateCancelled:
+		return nil
+	}
+	m.mu.Lock()
+	cancel := m.cancels[id]
+	delete(m.active, id)
+	delete(m.cancels, id)
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
+	job.State = StateCancelled
+	job.Message = "Job cancelled"
+	job.Error = &JobError{Code: "job_cancelled", Message: "job was cancelled"}
+	job.UpdatedAt = time.Now().UTC()
+	return m.save(job)
 }
 
 func (m *JobManager) Get(id string) (*Job, error) {
@@ -246,6 +306,8 @@ func (m *JobManager) cleanupStuckJobs(maxDuration time.Duration) {
 }
 
 func (m *JobManager) save(job *Job) error {
+	m.fileMu.Lock()
+	defer m.fileMu.Unlock()
 	path := filepath.Join(m.dir, job.ID+".json")
 	if err := writeJSONFile(path, job); err != nil {
 		return fmt.Errorf("encode job: %w", err)
@@ -254,6 +316,8 @@ func (m *JobManager) save(job *Job) error {
 }
 
 func (m *JobManager) read(id string) (*Job, error) {
+	m.fileMu.Lock()
+	defer m.fileMu.Unlock()
 	data, err := os.ReadFile(filepath.Join(m.dir, id+".json"))
 	if err != nil {
 		return nil, err

@@ -4,21 +4,19 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fetchmoona/internal/api/middleware"
 	"fetchmoona/internal/extract"
+	logging "fetchmoona/internal/logging"
 	"fetchmoona/internal/netutil"
 	"fetchmoona/internal/platform/ytdlp"
 	runtime "fetchmoona/internal/runtime"
 	"fetchmoona/internal/storage"
-	"io"
 	"log/slog"
 	"mime"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
-
-	"fetchmoona/internal/api/middleware"
 )
 
 type MergeRequest struct {
@@ -80,25 +78,10 @@ type ffprobeResult struct {
 	} `json:"streams"`
 }
 
-func fallbackLogger(loggers ...*slog.Logger) *slog.Logger {
-	if len(loggers) > 0 && loggers[0] != nil {
-		return loggers[0]
-	}
-	return slog.New(slog.NewJSONHandler(io.Discard, nil))
-}
-
 func NewMerger(dl *Downloader, ytdlpBinary string, sourceExtractor SourceExtractor, maxOutputBytes int64, maxDuration time.Duration, loggers ...*slog.Logger) *Merger {
-	ffmpegPath := resolveBinary("ffmpeg", "ffmpeg.exe")
-	ffprobePath := resolveBinary("ffprobe", "ffprobe.exe")
-	ytdlpPath := strings.TrimSpace(ytdlpBinary)
-	if ytdlpPath == "" {
-		ytdlpPath = resolveBinary("yt-dlp", "yt-dlp.exe")
-	} else {
-		resolved, _ := exec.LookPath(ytdlpPath)
-		if resolved != "" {
-			ytdlpPath = resolved
-		}
-	}
+	ffmpegPath := ResolveBinary("", "ffmpeg", "ffmpeg.exe")
+	ffprobePath := ResolveBinary("", "ffprobe", "ffprobe.exe")
+	ytdlpPath := ResolveBinary(strings.TrimSpace(ytdlpBinary), "yt-dlp", "yt-dlp.exe")
 	var metadata extract.UniversalExtractor
 	if ytdlpPath != "" {
 		metadata = ytdlp.NewExtractor(ytdlpPath, nil)
@@ -112,12 +95,25 @@ func NewMerger(dl *Downloader, ytdlpBinary string, sourceExtractor SourceExtract
 		ytdlpPath:      ytdlpPath,
 		metadata:       metadata,
 		extractor:      sourceExtractor,
-		logger:         fallbackLogger(loggers...),
+		logger:         logging.FallbackLogger(loggers...),
 		maxOutputBytes: maxOutputBytes,
 		maxDuration:    maxDuration,
 		workspaceRoot:  workspaceRoot,
 		workspaceTTL:   30 * time.Minute,
 	}
+}
+
+func (s *Merger) SetWorkspaceTTL(value time.Duration) {
+	if s != nil && value > 0 {
+		s.workspaceTTL = value
+	}
+}
+
+func (s *Merger) ytdlpConcurrentFragments() int {
+	if s == nil || s.downloader == nil {
+		return 16
+	}
+	return s.downloader.ytdlpConcurrentFragments()
 }
 
 func (s *Merger) Merge(ctx context.Context, req MergeRequest, update func(storage.JobUpdate)) (*MergeResult, error) {
@@ -260,26 +256,26 @@ func (s *Merger) mergeLocalFiles(ctx context.Context, videoPath, audioPath, form
 	if err != nil {
 		return "", nil, extract.WrapCode(extract.KindInternal, "merge_output_create_failed", "failed to create output file", false, err)
 	}
-	file, err := os.CreateTemp(mergeRoot, "merge-*")
+	tmpDir, err := os.MkdirTemp(mergeRoot, "merge-*")
 	if err != nil {
-		return "", nil, extract.WrapCode(extract.KindInternal, "merge_output_create_failed", "failed to create output file", false, err)
+		return "", nil, extract.WrapCode(extract.KindInternal, "merge_output_create_failed", "failed to create output directory", false, err)
 	}
-	outputPath := file.Name() + "." + format
-	_ = file.Close()
-	_ = os.Remove(file.Name())
+	outputPath := filepath.Join(tmpDir, "output."+format)
 	if _, err := s.runFFmpegMerge(ctx, videoPath, audioPath, format, outputPath); err != nil {
+		_ = os.RemoveAll(tmpDir)
 		return "", nil, err
 	}
 	if err := s.verifyMediaArtifact(ctx, outputPath, true, true); err != nil {
-		_ = os.Remove(outputPath)
+		_ = os.RemoveAll(tmpDir)
 		return "", nil, err
 	}
 	info, err := os.Stat(outputPath)
 	if err != nil {
+		_ = os.RemoveAll(tmpDir)
 		return "", nil, extract.WrapCode(extract.KindInternal, "merge_output_missing", "merged output not found", false, err)
 	}
 	if err := s.ensureOutputSize(info.Size()); err != nil {
-		_ = os.Remove(outputPath)
+		_ = os.RemoveAll(tmpDir)
 		return "", nil, err
 	}
 	return outputPath, info, nil
@@ -300,16 +296,6 @@ func collectSelectionURLs(selection *Selection) []string {
 		urls = append(urls, selection.Audio.URL)
 	}
 	return urls
-}
-
-func resolveBinary(names ...string) string {
-	for _, name := range names {
-		path, _ := exec.LookPath(name)
-		if path != "" {
-			return path
-		}
-	}
-	return ""
 }
 
 func (s *Merger) workspaceDir(req MergeRequest, selection *Selection) (string, error) {
@@ -342,13 +328,6 @@ func existingOutputPath(outputBase string) string {
 		return ""
 	}
 	return matches[0]
-}
-
-func (s *Merger) canReuseWorkspace(req MergeRequest) bool {
-	if s == nil {
-		return false
-	}
-	return strings.TrimSpace(req.CookieHeader) == ""
 }
 
 func shortCookieHash(cookie string) string {

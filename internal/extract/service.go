@@ -3,7 +3,7 @@ package extract
 import (
 	"context"
 	"fetchmoona/internal/api/middleware"
-	"io"
+	logging "fetchmoona/internal/logging"
 	"log/slog"
 	"net/url"
 	"strings"
@@ -33,7 +33,7 @@ func (r *Registry) Resolve(rawURL string) (Extractor, string, error) {
 }
 
 func NewService(registry *Registry, universal UniversalExtractor, validator URLValidator, cache Cache, loggers ...*slog.Logger) Service {
-	return &service{registry: registry, universal: universal, validator: validator, cache: cache, logger: fallbackLogger(loggers...)}
+	return &service{registry: registry, universal: universal, validator: validator, cache: cache, logger: logging.FallbackLogger(loggers...)}
 }
 
 func (s *service) Extract(ctx context.Context, rawURL string, opts ExtractOptions) (*Result, error) {
@@ -227,13 +227,6 @@ func normalizeOptions(opts ExtractOptions) ExtractOptions {
 	opts.CookieHeader = strings.TrimSpace(opts.CookieHeader)
 	opts.UseAuth = opts.UseAuth && opts.CookieHeader != ""
 	return opts
-}
-
-func fallbackLogger(loggers ...*slog.Logger) *slog.Logger {
-	if len(loggers) > 0 && loggers[0] != nil {
-		return loggers[0]
-	}
-	return slog.New(slog.NewJSONHandler(io.Discard, nil))
 }
 
 func (s *service) log(ctx context.Context, level slog.Level, message string, attrs ...slog.Attr) {

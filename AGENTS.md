@@ -12,19 +12,32 @@ It captures the project's build/test commands, API intent, and coding style.
   - `200` with a streamed file, or
   - `202` with async job metadata to poll.
 - `/api/v1/jobs` is a support endpoint for polling/artifact retrieval, not the normal first step for clients.
+- Async jobs can be cancelled with `DELETE /api/v1/jobs/{id}`.
+- Liveness/readiness probes are available at `/healthz/live` and `/healthz/ready`.
 
 ## Repo Layout
 
 - `cmd/fetchmoona/` - process entrypoint and wiring.
 - `internal/api/` - HTTP handlers, envelopes, validation, health, async job routing.
-- `internal/auth/` - HMAC and JWT authentication, middleware, key/nonce stores.
 - `internal/extract/` - shared extract pipeline, normalization, filename generation, cache.
 - `internal/media/` - download, select, merge, convert orchestration.
 - `internal/outbound/` - SSRF guard and outbound HTTP client behavior.
 - `internal/platform/` - native and generic extractor integrations.
 - `internal/storage/` - jobs and artifact persistence.
-- `internal/runtime/` - unified runtime/temp root helpers and process environment helpers.
+- `internal/runtime/` - temp root helpers, persistent stats path helpers, and process environment helpers.
 - `docs/` - API, models, examples, errors, config, authentication.
+
+## Runtime And Persistence
+
+- Ephemeral task data belongs under `runtime.Root()` / `runtime.Subdir(...)`, which defaults to `os.TempDir()/fetchmoona`.
+  - This includes artifacts, jobs, downloads, merges, conversions, workspaces, extract cache unless explicitly configured, and temporary cookie files.
+  - Override with `FETCHMOONA_TEMP_DIR`.
+- Stats are persistent local state and must not use the temp/runtime root.
+  - `newStatsStore()` uses `runtime.EnsureStatsDir()`.
+  - Default path is user local app data: `<local-app-data>/Fetchmoona/stats/stats.json`.
+  - Override with `FETCHMOONA_STATS_DIR`.
+- Do not reintroduce `FETCHMOONA_RUNTIME_DIR`; only `FETCHMOONA_TEMP_DIR` and `FETCHMOONA_STATS_DIR` are supported.
+- Keep `.env.example` minimal: required active values first, optional knobs commented out.
 
 ## External Rule Files
 
@@ -62,6 +75,14 @@ It captures the project's build/test commands, API intent, and coding style.
 - The codebase relies on standard Go formatting rather than custom formatting rules.
 - There is no dedicated lint configuration checked in right now; use idiomatic Go and keep code `gofmt`-clean.
 
+## Verified Command Notes
+
+- Full backend verification:
+  - `go test ./...`
+  - `go vet ./...`
+- Focused runtime/stats verification:
+  - `go test ./internal/runtime ./internal/api -count=1`
+
 ## Core Product Rules
 
 - Preserve native-first extraction ownership.
@@ -72,7 +93,8 @@ It captures the project's build/test commands, API intent, and coding style.
 - Keep `/download` as the main artifact doorway.
   - It may resolve to direct download, merge, convert, or async follow-up.
 - Keep `/jobs` as secondary support.
-- Keep runtime files under the unified runtime root, not scattered temp directories.
+- Keep ephemeral files under the temp runtime root and persistent stats under the dedicated stats dir.
+- Keep download/merge/convert source-page workflows on the shared extract pipeline.
 
 ## API Contract Rules
 
@@ -85,35 +107,41 @@ It captures the project's build/test commands, API intent, and coding style.
   - stable error `kind` / `code`
 - `X-Fetchmoona-Mode` is diagnostic metadata, not the main public contract.
 - If `/download` returns `202`, clients are expected to follow returned job URLs.
+- If clients cancel jobs, cancellation should propagate through `JobManager.Cancel` and mark state as `cancelled`.
 - Request-scoped cookies are accepted for any valid request host by default.
+- Cookie headers require at least one valid destination URL; reject cookie-only requests without a valid destination.
+- `/api/v1/download`, `/api/v1/merge`, and `/api/v1/convert` are media routes and should stay wrapped by rate limiting when a limiter is configured.
 
 ## Authentication
 
-Fetchmoona has dual authentication implementation:
+**Authentication has been completely removed from Fetchmoona.**
 
-### HMAC-SHA256 (Public API - `/api/v1/*`)
-- Enabled when `API_KEYS_JSON` is configured
-- Supports: API key/secret pairs, nonce-based replay prevention, timestamp validation
-- Signature: `HMAC-SHA256(METHOD\nPATH\nTIMESTAMP\nNONCE\nBODY_HASH, secret)`
-- `/api/v1/*` stays public only when HMAC config is absent
-
-### JWT HS256 (Web API - `/api/web/*`)
-- Active and documented for DownAria frontend integration
-- Session creation: `POST /api/web/session` with `client_id`
-- Token delivery: `Authorization: Bearer <token>` or `session` cookie (HttpOnly)
-- Claims: issuer=`fetchmoona`, audience=client_id, expiry=1h
-- Whitelist-based client ID validation
+All API endpoints are now public and do not require any authentication:
+- `/api/v1/*` endpoints are publicly accessible
+- No authentication layer is configured
+- No session management is required
+- All requests are processed without authentication checks
 
 ### Configuration
-- JWT secret: `JWT_SECRET`
-- JWT issuer: `JWT_ISSUER` (default: `fetchmoona`)
-- JWT expiry: `JWT_EXPIRY` (default: `1h`)
-- Web client IDs: `WEB_CLIENT_IDS` (comma-separated)
+- Media rate limiting: `MEDIA_RATE_LIMIT`, `MEDIA_RATE_BURST`
+- Runtime paths: `FETCHMOONA_TEMP_DIR`, `FETCHMOONA_STATS_DIR`
+- Media tuning: `WORKSPACE_TTL`, `YTDLP_CONCURRENT_FRAGMENTS`
 
 ### Standalone Mode
-- If JWT config is not provided, only `/api/v1/*` endpoints are available
-- `/api/web/*` endpoints require JWT configuration
-- Auth is optional for backward compatibility, but invalid partial auth config should fail clearly
+- All `/api/v1/*` endpoints are available without authentication
+- No auth configuration is required or processed
+- The service operates in public API mode by default
+
+## Health And Diagnostics
+
+- `/health` is the richer diagnostic endpoint and can render HTML or JSON.
+- When auth is configured, unauthenticated `/health` should expose only minimal safe data.
+- `/healthz/live` always returns basic liveness.
+- `/healthz/ready` reflects readiness via `RouterOptions.ReadyFn`.
+- Expensive health values are cached:
+  - process memory: 10 seconds
+  - disk/RAM/network: 5 seconds
+- Health dashboard HTML lives in `internal/api/health_dashboard.html` and is embedded with `go:embed`; do not move it back into a raw string.
 
 ## Code Style
 
@@ -139,6 +167,7 @@ Fetchmoona has dual authentication implementation:
 - Use interfaces for service boundaries and pluggable behaviors only where already consistent with the package.
 - Keep request/response structs explicit and JSON-tagged.
 - Preserve stable JSON field names and avoid renaming public fields casually.
+- Use explicit config structs in `internal/config`; validate new env knobs in `validate.go`.
 
 ## Error Handling
 
@@ -162,6 +191,9 @@ Fetchmoona has dual authentication implementation:
 - Do not reintroduce platform-specific outbound host allowlists unless product requirements explicitly change.
 - Defer `ffmpeg`/merge requirements until the selected mode actually needs them.
 - Validate merged/converted outputs with `ffprobe` where applicable.
+- Preserve cancellation-aware contexts in async jobs, download, merge, and convert flows.
+- Preserve job JSON read/write safety; job state files are synchronized by `JobManager`.
+- Preserve ArtifactStore's narrow lock scope: heavy file moves happen before manifest/quota locks.
 
 ## Filenames And Unicode
 
@@ -189,6 +221,9 @@ Fetchmoona has dual authentication implementation:
   - async parity
   - Windows filename edge cases
 - After substantial changes, run `go test ./...`.
+- Run `go vet ./...` after broad backend/security/runtime changes.
+- Add runtime path tests when touching `internal/runtime`.
+- Add API tests when changing auth, health, stats, cancellation, or rate limiting.
 
 ## Docs Expectations
 
@@ -200,6 +235,8 @@ Fetchmoona has dual authentication implementation:
 - Do preserve native-first behavior.
 - Do preserve smart `/download` behavior across sync and async flows.
 - Do keep runtime/temp handling centralized.
+- Do keep stats persistent and separate from temp runtime data.
 - Don't bypass the shared extract pipeline for source-page workflows.
 - Don't add platform-specific hacks when a generic heuristic can solve the issue.
 - Don't introduce a new public field or error code without updating docs and tests.
+- Don't reintroduce `FETCHMOONA_RUNTIME_DIR`.

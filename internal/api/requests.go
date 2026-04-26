@@ -194,26 +194,6 @@ func validateMediaRequestURLs(ctx context.Context, guard URLGuard, rawURL, video
 	return nil
 }
 
-func validateCookiePolicy(cookieHeader string, rawURLs ...string) error {
-	if strings.TrimSpace(cookieHeader) == "" {
-		return nil
-	}
-	for _, rawURL := range rawURLs {
-		rawURL = strings.TrimSpace(rawURL)
-		if rawURL == "" {
-			continue
-		}
-		parsed, err := url.Parse(rawURL)
-		if err != nil {
-			return extract.WrapCode(extract.KindInvalidInput, "cookie_host_invalid", "cookie host is invalid", false, err)
-		}
-		if strings.TrimSpace(parsed.Hostname()) == "" {
-			return extract.WrapCode(extract.KindInvalidInput, "cookie_host_invalid", "cookie host is invalid", false, nil)
-		}
-	}
-	return nil
-}
-
 func validateMediaRequestShape(rawURL, videoURL, audioURL string) error {
 	hasURL := strings.TrimSpace(rawURL) != ""
 	hasVideo := strings.TrimSpace(videoURL) != ""
@@ -312,19 +292,6 @@ func buildJobResponse(job *storage.Job, prefix string) jobResponseData {
 	out.StatusURL = prefix + "/jobs/" + job.ID
 	out.ArtifactURL = prefix + "/jobs/" + job.ID + "/artifact"
 	return out
-}
-
-func routePrefixForRequest(r *http.Request) string {
-	if r == nil {
-		return "/api/v1"
-	}
-	if prefix := strings.TrimSpace(r.Header.Get(RoutePrefixHeader)); prefix != "" {
-		return normalizeRoutePrefix(prefix)
-	}
-	if strings.HasPrefix(strings.TrimSpace(r.URL.Path), "/api/web/") {
-		return "/api/web"
-	}
-	return "/api/v1"
 }
 
 func normalizeRoutePrefix(prefix string) string {

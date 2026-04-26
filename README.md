@@ -12,7 +12,7 @@ Fetchmoona is a Go service for extracting media metadata and producing downloada
 - universal extraction and source selection through `yt-dlp`
 - synchronous `download`, `convert`, and `merge` endpoints, with `/download` as the primary smart artifact endpoint
 - asynchronous jobs with persisted manifests and artifact fetch endpoints used as the follow-up path when `/download` returns `202`
-- JWT authentication for web API integration (optional)
+- public API access without authentication
 - structured error model, health reporting, and runtime safeguards
 - pretty terminal logging mode with startup banner for interactive runs
 - Unicode-safe filenames and attachment headers with ASCII fallback
@@ -41,7 +41,7 @@ go run ./cmd/fetchmoona
 ## Documentation
 
 - API routes and async flow: `docs/api.md`
-- Authentication (API key + JWT): `docs/auth.md`
+- Authentication: removed (all APIs are public)
 - Error model and codes: `docs/errors.md`
 - Environment, limits, health, and operations: `docs/config.md`
 - Response and persistence schemas: `docs/models.md`

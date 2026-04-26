@@ -118,8 +118,10 @@ func buildDependencies(cfg config.Config) (*deps, error) {
 
 	// Media services
 	downloader := media.NewDownloader(httpClient, cfg.Security.MaxDownloadBytes, cfg.YTDLP.BinaryPath, logger)
+	downloader.SetYTDLPConcurrentFragments(cfg.Media.YTDLPConcurrentFragments)
 	converter := media.NewConverter(logger)
 	merger := media.NewMerger(downloader, cfg.YTDLP.BinaryPath, extractSvc, cfg.Security.MaxOutputBytes, cfg.Security.MaxDuration, logger)
+	merger.SetWorkspaceTTL(cfg.Media.WorkspaceTTL)
 
 	depStatus := map[string]string{
 		"yt_dlp":  dependencyStatus(cfg.YTDLP.BinaryPath, "yt-dlp", "yt-dlp.exe"),
@@ -229,6 +231,9 @@ func newServer(cfg config.Config, d *deps) (*http.Server, error) {
 		Jobs:           d.jobManager,
 		ArtifactStore:  d.artifactStore,
 		OutboundClient: d.httpClient,
+		ReadyFn:        func() bool { return true },
+		MediaLimiter:   apimiddleware.NewRateLimiter(cfg.RateLimit.MediaRPS, cfg.RateLimit.MediaBurst),
+		JobLimiter:     apimiddleware.NewRateLimiter(cfg.RateLimit.JobRPS, cfg.RateLimit.JobBurst),
 	})
 
 	handler, mode, err := setupAuthRoutes(cfg, baseHandler)
@@ -237,15 +242,10 @@ func newServer(cfg config.Config, d *deps) (*http.Server, error) {
 	}
 	handler = apimiddleware.Chain(handler, apimiddleware.RequestID(), apimiddleware.CORS(), apimiddleware.Logging(d.logger), apimiddleware.Recover(d.logger))
 
-	switch {
-	case mode.EnableJWT && mode.EnableAPIKey:
-		d.logger.Info("auth_enabled", "api_key_v1", "/api/v1/*", "jwt_api", "/api/web/*")
-	case mode.EnableJWT:
-		d.logger.Info("auth_enabled", "api_key_v1", "disabled", "jwt_api", "/api/web/*")
-	case mode.EnableAPIKey:
-		d.logger.Info("auth_enabled", "api_key_v1", "/api/v1/*", "jwt_api", "disabled")
-	default:
-		d.logger.Warn("auth_disabled", "using_public_api", true)
+	if mode.Enabled() {
+		d.logger.Info("auth_enabled", "api_v1", "/api/v1/*")
+	} else {
+		d.logger.Warn("auth_disabled", "using_public_api", "/api/v1/*")
 	}
 
 	return &http.Server{

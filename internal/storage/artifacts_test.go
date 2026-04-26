@@ -3,6 +3,7 @@ package storage
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -32,5 +33,30 @@ func TestArtifactStoreSaveGetDelete(t *testing.T) {
 	}
 	if _, err := store.Get(artifact.ID); err == nil {
 		t.Fatal("expected missing artifact")
+	}
+}
+
+func TestArtifactStoreCloseStopsGoroutine(t *testing.T) {
+	before := runtime.NumGoroutine()
+	store, err := NewArtifactStore(filepath.Join(t.TempDir(), "artifacts"), time.Minute, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Allow goroutine to start
+	time.Sleep(20 * time.Millisecond)
+	if runtime.NumGoroutine() <= before {
+		t.Fatal("expected cleanup goroutine to be running")
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Allow goroutine to exit
+	time.Sleep(20 * time.Millisecond)
+	if runtime.NumGoroutine() > before {
+		t.Errorf("expected goroutine count to return to baseline after Close()")
+	}
+	// Safe to call multiple times
+	if err := store.Close(); err != nil {
+		t.Fatal("second Close() should not error")
 	}
 }

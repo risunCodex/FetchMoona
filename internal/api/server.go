@@ -18,8 +18,6 @@ import (
 
 var startedAt = time.Now()
 
-const RoutePrefixHeader = "X-Fetchmoona-Route-Prefix"
-
 type ExtractService interface {
 	Extract(ctx context.Context, rawURL string, opts extract.ExtractOptions) (*extract.Result, error)
 }
@@ -40,6 +38,7 @@ type JobService interface {
 	Create(jobType string, runner storage.JobRunner) (*storage.Job, error)
 	Get(id string) (*storage.Job, error)
 	Artifact(id string) (*storage.Job, *storage.Artifact, error)
+	Cancel(ctx context.Context, id string) error
 	ActiveCount() int
 }
 
@@ -65,179 +64,198 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 		options.Stats = newStatsStore()
 	}
 	statsStore := options.Stats
+	mediaRateLimit := func(handler http.Handler) http.Handler {
+		if options.MediaLimiter == nil {
+			return handler
+		}
+		return middleware.RateLimit(options.MediaLimiter, nil)(handler)
+	}
+	jobRateLimit := func(handler http.Handler) http.Handler {
+		if options.JobLimiter == nil {
+			return handler
+		}
+		return middleware.RateLimit(options.JobLimiter, nil)(handler)
+	}
 	mux := http.NewServeMux()
-	mux.Handle("GET /health", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("GET /health", jobRateLimit(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeHealth(w, r, options.Health)
-	}))
-	mux.Handle("POST /api/v1/extract", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := requireService(service != nil, "extract_service_unavailable", "extract service is not configured"); err != nil {
-			writeError(w, r, err)
+	})))
+	mux.Handle("GET /healthz/live", jobRateLimit(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeSuccess(w, r, http.StatusOK, map[string]string{"status": "ok"})
+	})))
+	mux.Handle("GET /healthz/ready", jobRateLimit(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if options.ReadyFn != nil && !options.ReadyFn() {
+			writeSuccess(w, r, http.StatusServiceUnavailable, map[string]string{"status": "not_ready"})
 			return
 		}
-		req, err := decodeExtractRequest(r)
-		if err != nil {
-			writeError(w, r, err)
-			return
-		}
-		if err := validateCookiePolicy(req.Auth.Cookie, req.URL); err != nil {
-			writeError(w, r, err)
-			return
-		}
-		if err := validateURLPolicy(r.Context(), options.Security.Guard, req.URL, ""); err != nil {
-			writeError(w, r, err)
-			return
-		}
-		result, err := service.Extract(r.Context(), req.URL, extract.ExtractOptions{CookieHeader: req.Auth.Cookie, UseAuth: req.Auth.Cookie != ""})
-		if err != nil {
-			writeError(w, r, err)
-			return
-		}
-		statsStore.recordExtraction(1)
-		writeSuccess(w, r, http.StatusOK, buildExtractResponse(result))
-	}))
-	mux.Handle("POST /api/v1/download", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := requireService(downloadSvc != nil || mergeSvc != nil || convertSvc != nil, "download_service_unavailable", "download service is not configured"); err != nil {
-			writeError(w, r, err)
-			return
-		}
-		req, err := decodeMediaRequest(r)
-		if err != nil {
-			writeError(w, r, err)
-			return
-		}
-		if err := validateCookiePolicy(req.Auth.Cookie, req.URL, req.VideoURL, req.AudioURL); err != nil {
-			writeError(w, r, err)
-			return
-		}
-		if err := validateMediaRequestURLs(r.Context(), options.Security.Guard, req.URL, req.VideoURL, req.AudioURL, req.Platform); err != nil {
-			writeError(w, r, err)
-			return
-		}
-		if shouldRespondAsync(r, req, options) {
-			jobReq := JobRequest{Type: "download", MediaRequest: req}
+		writeSuccess(w, r, http.StatusOK, map[string]string{"status": "ok"})
+	})))
+	registerAPI := func(prefix string, includeProxy bool) {
+		mux.Handle("POST "+prefix+"/extract", mediaRateLimit(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := requireService(service != nil, "extract_service_unavailable", "extract service is not configured"); err != nil {
+				writeError(w, r, err)
+				return
+			}
+			req, err := decodeExtractRequest(r)
+			if err != nil {
+				writeError(w, r, err)
+				return
+			}
+			if err := validateURLPolicy(r.Context(), options.Security.Guard, req.URL, ""); err != nil {
+				writeError(w, r, err)
+				return
+			}
+			result, err := service.Extract(r.Context(), req.URL, extract.ExtractOptions{CookieHeader: req.Auth.Cookie, UseAuth: req.Auth.Cookie != ""})
+			if err != nil {
+				writeError(w, r, err)
+				return
+			}
+			statsStore.recordExtraction(1)
+			writeSuccess(w, r, http.StatusOK, buildExtractResponse(result))
+		})))
+		mux.Handle("POST "+prefix+"/download", mediaRateLimit(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := requireService(downloadSvc != nil || mergeSvc != nil || convertSvc != nil, "download_service_unavailable", "download service is not configured"); err != nil {
+				writeError(w, r, err)
+				return
+			}
+			req, err := decodeMediaRequest(r)
+			if err != nil {
+				writeError(w, r, err)
+				return
+			}
+			if err := validateMediaRequestURLs(r.Context(), options.Security.Guard, req.URL, req.VideoURL, req.AudioURL, req.Platform); err != nil {
+				writeError(w, r, err)
+				return
+			}
+			if shouldRespondAsync(r, req, options) {
+				jobReq := JobRequest{Type: "download", MediaRequest: req}
+				job, err := createAsyncJob(options, service, downloadSvc, convertSvc, mergeSvc, jobReq)
+				if err != nil {
+					writeError(w, r, err)
+					return
+				}
+				writeSuccess(w, r, http.StatusAccepted, map[string]any{"mode": "async", "job": buildJobResponse(job, prefix)})
+				return
+			}
+			result, err := handleSmartDownload(r.Context(), req, service, downloadSvc, convertSvc, mergeSvc, nil)
+			if err != nil {
+				writeError(w, r, err)
+				return
+			}
+			if err := validateOutputSize(result.ContentBytes, options.Security.MaxOutputBytes); err != nil {
+				cleanupDownloadOutput(result.FilePath)
+				writeError(w, r, err)
+				return
+			}
+			defer cleanupDownloadOutput(result.FilePath)
+			if strings.TrimSpace(result.SelectionMode) != "" {
+				w.Header().Set("X-Fetchmoona-Mode", result.SelectionMode)
+			}
+			if strings.TrimSpace(result.DownloadMethod) != "" {
+				w.Header().Set("X-Fetchmoona-Downloader", result.DownloadMethod)
+			}
+			statsStore.recordDownload(1)
+			serveFileDownload(w, r, result.FilePath, result.Filename, result.ContentType, result.ContentBytes)
+		})))
+		mux.Handle("POST "+prefix+"/convert", mediaRateLimit(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := requireService(convertSvc != nil, "convert_service_unavailable", "convert service is not configured"); err != nil {
+				writeError(w, r, err)
+				return
+			}
+			req, err := decodeMediaRequest(r)
+			if err != nil {
+				writeError(w, r, err)
+				return
+			}
+			result, err := executeConvert(r.Context(), req, convertSvc, options.Security.Guard, options.Security.MaxOutputBytes)
+			if err != nil {
+				writeError(w, r, err)
+				return
+			}
+			defer os.Remove(result.FilePath)
+			statsStore.recordDownload(1)
+			serveFileDownload(w, r, result.FilePath, result.Filename, result.ContentType, result.ContentBytes)
+		})))
+		mux.Handle("POST "+prefix+"/merge", mediaRateLimit(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := requireService(mergeSvc != nil, "merge_service_unavailable", "merge service is not configured"); err != nil {
+				writeError(w, r, err)
+				return
+			}
+			req, err := decodeMediaRequest(r)
+			if err != nil {
+				writeError(w, r, err)
+				return
+			}
+			result, err := executeMerge(r.Context(), req, mergeSvc, options.Security.Guard, options.Security.MaxOutputBytes, nil)
+			if err != nil {
+				writeError(w, r, err)
+				return
+			}
+			defer os.Remove(result.FilePath)
+			statsStore.recordDownload(1)
+			serveFileDownload(w, r, result.FilePath, result.Filename, result.ContentType, result.ContentBytes)
+		})))
+		mux.Handle("POST "+prefix+"/jobs", jobRateLimit(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := requireService(options.Jobs != nil && options.ArtifactStore != nil, "job_service_unavailable", "job service is not configured"); err != nil {
+				writeError(w, r, err)
+				return
+			}
+			jobReq, err := decodeJobRequest(r)
+			if err != nil {
+				writeError(w, r, err)
+				return
+			}
 			job, err := createAsyncJob(options, service, downloadSvc, convertSvc, mergeSvc, jobReq)
 			if err != nil {
 				writeError(w, r, err)
 				return
 			}
-			writeSuccess(w, r, http.StatusAccepted, map[string]any{"mode": "async", "job": buildJobResponse(job, routePrefixForRequest(r))})
-			return
+			writeSuccess(w, r, http.StatusAccepted, buildJobResponse(job, prefix))
+		})))
+		mux.Handle("GET "+prefix+"/jobs/{id}", jobRateLimit(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := requireService(options.Jobs != nil, "job_service_unavailable", "job service is not configured"); err != nil {
+				writeError(w, r, err)
+				return
+			}
+			job, err := options.Jobs.Get(r.PathValue("id"))
+			if err != nil {
+				writeError(w, r, extract.WrapCode(extract.KindInvalidInput, "job_not_found", "job not found", false, err))
+				return
+			}
+			writeSuccess(w, r, http.StatusOK, buildJobResponse(job, prefix))
+		})))
+		mux.Handle("DELETE "+prefix+"/jobs/{id}", jobRateLimit(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := requireService(options.Jobs != nil, "job_service_unavailable", "job service is not configured"); err != nil {
+				writeError(w, r, err)
+				return
+			}
+			id := r.PathValue("id")
+			if err := options.Jobs.Cancel(r.Context(), id); err != nil {
+				writeError(w, r, extract.WrapCode(extract.KindInvalidInput, "job_not_found", "job not found", false, err))
+				return
+			}
+			writeSuccess(w, r, http.StatusOK, map[string]string{"id": id, "state": storage.StateCancelled})
+		})))
+		mux.Handle("GET "+prefix+"/jobs/{id}/artifact", jobRateLimit(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := requireService(options.Jobs != nil, "job_service_unavailable", "job service is not configured"); err != nil {
+				writeError(w, r, err)
+				return
+			}
+			_, artifact, err := options.Jobs.Artifact(r.PathValue("id"))
+			if err != nil || artifact == nil {
+				writeError(w, r, extract.WrapCode(extract.KindInvalidInput, "artifact_missing", "artifact is unavailable", false, err))
+				return
+			}
+			statsStore.recordDownload(1)
+			serveFileDownload(w, r, artifact.Path, artifact.Filename, artifact.ContentType, artifact.ContentBytes)
+		})))
+		if includeProxy {
+			mux.Handle("GET "+prefix+"/proxy", mediaRateLimit(handleProxy(options)))
 		}
-		result, err := handleSmartDownload(r.Context(), req, service, downloadSvc, convertSvc, mergeSvc, nil)
-		if err != nil {
-			writeError(w, r, err)
-			return
-		}
-		if err := validateOutputSize(result.ContentBytes, options.Security.MaxOutputBytes); err != nil {
-			cleanupDownloadOutput(result.FilePath)
-			writeError(w, r, err)
-			return
-		}
-		defer cleanupDownloadOutput(result.FilePath)
-		if strings.TrimSpace(result.SelectionMode) != "" {
-			w.Header().Set("X-Fetchmoona-Mode", result.SelectionMode)
-		}
-		if strings.TrimSpace(result.DownloadMethod) != "" {
-			w.Header().Set("X-Fetchmoona-Downloader", result.DownloadMethod)
-		}
-		statsStore.recordDownload(1)
-		serveFileDownload(w, r, result.FilePath, result.Filename, result.ContentType, result.ContentBytes)
-	}))
-	mux.Handle("POST /api/v1/convert", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := requireService(convertSvc != nil, "convert_service_unavailable", "convert service is not configured"); err != nil {
-			writeError(w, r, err)
-			return
-		}
-		req, err := decodeMediaRequest(r)
-		if err != nil {
-			writeError(w, r, err)
-			return
-		}
-		if err := validateCookiePolicy(req.Auth.Cookie, req.URL); err != nil {
-			writeError(w, r, err)
-			return
-		}
-		result, err := executeConvert(r.Context(), req, convertSvc, options.Security.Guard, options.Security.MaxOutputBytes)
-		if err != nil {
-			writeError(w, r, err)
-			return
-		}
-		defer os.Remove(result.FilePath)
-		statsStore.recordDownload(1)
-		serveFileDownload(w, r, result.FilePath, result.Filename, result.ContentType, result.ContentBytes)
-	}))
-	mux.Handle("POST /api/v1/merge", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := requireService(mergeSvc != nil, "merge_service_unavailable", "merge service is not configured"); err != nil {
-			writeError(w, r, err)
-			return
-		}
-		req, err := decodeMediaRequest(r)
-		if err != nil {
-			writeError(w, r, err)
-			return
-		}
-		if err := validateCookiePolicy(req.Auth.Cookie, req.URL, req.VideoURL, req.AudioURL); err != nil {
-			writeError(w, r, err)
-			return
-		}
-		result, err := executeMerge(r.Context(), req, mergeSvc, options.Security.Guard, options.Security.MaxOutputBytes, nil)
-		if err != nil {
-			writeError(w, r, err)
-			return
-		}
-		defer os.Remove(result.FilePath)
-		statsStore.recordDownload(1)
-		serveFileDownload(w, r, result.FilePath, result.Filename, result.ContentType, result.ContentBytes)
-	}))
-	mux.Handle("POST /api/v1/jobs", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := requireService(options.Jobs != nil && options.ArtifactStore != nil, "job_service_unavailable", "job service is not configured"); err != nil {
-			writeError(w, r, err)
-			return
-		}
-		jobReq, err := decodeJobRequest(r)
-		if err != nil {
-			writeError(w, r, err)
-			return
-		}
-		if err := validateCookiePolicy(jobReq.Auth.Cookie, jobReq.URL, jobReq.VideoURL, jobReq.AudioURL); err != nil {
-			writeError(w, r, err)
-			return
-		}
-		job, err := createAsyncJob(options, service, downloadSvc, convertSvc, mergeSvc, jobReq)
-		if err != nil {
-			writeError(w, r, err)
-			return
-		}
-		writeSuccess(w, r, http.StatusAccepted, buildJobResponse(job, routePrefixForRequest(r)))
-	}))
-	mux.Handle("GET /api/v1/jobs/{id}", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := requireService(options.Jobs != nil, "job_service_unavailable", "job service is not configured"); err != nil {
-			writeError(w, r, err)
-			return
-		}
-		job, err := options.Jobs.Get(r.PathValue("id"))
-		if err != nil {
-			writeError(w, r, extract.WrapCode(extract.KindInvalidInput, "job_not_found", "job not found", false, err))
-			return
-		}
-		writeSuccess(w, r, http.StatusOK, buildJobResponse(job, routePrefixForRequest(r)))
-	}))
-	mux.Handle("GET /api/v1/jobs/{id}/artifact", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := requireService(options.Jobs != nil, "job_service_unavailable", "job service is not configured"); err != nil {
-			writeError(w, r, err)
-			return
-		}
-		_, artifact, err := options.Jobs.Artifact(r.PathValue("id"))
-		if err != nil || artifact == nil {
-			writeError(w, r, extract.WrapCode(extract.KindInvalidInput, "artifact_missing", "artifact is unavailable", false, err))
-			return
-		}
-		statsStore.recordDownload(1)
-		serveFileDownload(w, r, artifact.Path, artifact.Filename, artifact.ContentType, artifact.ContentBytes)
-	}))
-	mux.Handle("GET /api/v1/proxy", handleProxy(options))
-	mux.Handle("GET /api/v1/stats", handleStats(statsStore))
-	mux.Handle("POST /api/v1/stats/log", handleStatsLog(statsStore))
+		mux.Handle("GET "+prefix+"/stats", jobRateLimit(handleStats(statsStore)))
+		mux.Handle("POST "+prefix+"/stats/log", jobRateLimit(handleStatsLog(statsStore)))
+	}
+	registerAPI("/api/v1", true)
 	return mux
 }
 

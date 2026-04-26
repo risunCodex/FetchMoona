@@ -39,12 +39,12 @@ func LoadFromEnv() (Config, error) {
 		return Config{}, err
 	}
 
-	maxDownloadBytes, err := bytesEnvOrDefault("MAX_DOWNLOAD_BYTES", 512<<20)
+	maxDownloadBytes, err := bytesEnvOrDefault("MAX_DOWNLOAD_BYTES", 1024<<20)
 	if err != nil {
 		return Config{}, err
 	}
 
-	maxOutputBytes, err := bytesEnvOrDefault("MAX_OUTPUT_BYTES", 512<<20)
+	maxOutputBytes, err := bytesEnvOrDefault("MAX_OUTPUT_BYTES", 1024<<20)
 	if err != nil {
 		return Config{}, err
 	}
@@ -54,7 +54,27 @@ func LoadFromEnv() (Config, error) {
 		return Config{}, err
 	}
 
-	webAuthCfg, err := loadAuthConfig()
+	mediaRateLimit, err := intEnvOrDefault("MEDIA_RATE_LIMIT", 20)
+	if err != nil {
+		return Config{}, err
+	}
+	mediaRateBurst, err := intEnvOrDefault("MEDIA_RATE_BURST", 20)
+	if err != nil {
+		return Config{}, err
+	}
+	jobRateLimit, err := intEnvOrDefault("JOB_RATE_LIMIT", 50)
+	if err != nil {
+		return Config{}, err
+	}
+	jobRateBurst, err := intEnvOrDefault("JOB_RATE_BURST", 50)
+	if err != nil {
+		return Config{}, err
+	}
+	workspaceTTL, err := durationEnvOrDefault("WORKSPACE_TTL", 30*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+	ytdlpConcurrentFragments, err := intEnvOrDefault("YTDLP_CONCURRENT_FRAGMENTS", 16)
 	if err != nil {
 		return Config{}, err
 	}
@@ -92,7 +112,16 @@ func LoadFromEnv() (Config, error) {
 		Outbound: OutboundConfig{
 			BlockedCIDRs: csvEnv("OUTBOUND_BLOCKED_CIDRS"),
 		},
-		Auth: webAuthCfg,
+		RateLimit: RateLimitConfig{
+			MediaRPS:   float64(mediaRateLimit) / 60.0,
+			MediaBurst: mediaRateBurst,
+			JobRPS:     float64(jobRateLimit) / 60.0,
+			JobBurst:   jobRateBurst,
+		},
+		Media: MediaConfig{
+			WorkspaceTTL:             workspaceTTL,
+			YTDLPConcurrentFragments: ytdlpConcurrentFragments,
+		},
 	}
 	if err := validate(cfg); err != nil {
 		return Config{}, err
@@ -121,46 +150,6 @@ func loadHTTPConfig() (HTTPConfig, error) {
 		ReadTimeout:  readTimeout,
 		WriteTimeout: writeTimeout,
 		IdleTimeout:  idleTimeout,
-	}, nil
-}
-
-func loadAuthConfig() (AuthConfig, error) {
-	webSessionRateLimit, err := intEnvOrDefault("WEB_SESSION_RATE_LIMIT", 20)
-	if err != nil {
-		return AuthConfig{}, err
-	}
-
-	webSessionRateWindow, err := durationEnvOrDefault("WEB_SESSION_RATE_WINDOW", time.Minute)
-	if err != nil {
-		return AuthConfig{}, err
-	}
-
-	jwtExpiry, err := durationEnvOrDefault("JWT_EXPIRY", 15*time.Minute)
-	if err != nil {
-		return AuthConfig{}, err
-	}
-
-	nonceTTL, err := durationEnvOrDefault("NONCE_TTL", 5*time.Minute)
-	if err != nil {
-		return AuthConfig{}, err
-	}
-
-	timestampMaxAge, err := durationEnvOrDefault("TIMESTAMP_MAX_AGE", 5*time.Minute)
-	if err != nil {
-		return AuthConfig{}, err
-	}
-
-	return AuthConfig{
-		APIKeysJSON:          strings.TrimSpace(os.Getenv("API_KEYS_JSON")),
-		JWTSecret:            strings.TrimSpace(os.Getenv("JWT_SECRET")),
-		WebBootstrapSecret:   strings.TrimSpace(os.Getenv("WEB_BOOTSTRAP_SECRET")),
-		WebSessionRateLimit:  webSessionRateLimit,
-		WebSessionRateWindow: webSessionRateWindow,
-		JWTIssuer:            stringEnvOrDefault("JWT_ISSUER", "fetchmoona"),
-		JWTExpiry:            jwtExpiry,
-		WebClientIDs:         csvEnv("WEB_CLIENT_IDS"),
-		NonceTTL:             nonceTTL,
-		TimestampMaxAge:      timestampMaxAge,
 	}, nil
 }
 

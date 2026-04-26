@@ -49,8 +49,17 @@ func validate(cfg Config) error {
 	if cfg.Logging.Format != "json" && cfg.Logging.Format != "text" && cfg.Logging.Format != "pretty" && cfg.Logging.Format != "auto" {
 		return fmt.Errorf("LOG_FORMAT must be one of json, text, pretty, auto")
 	}
-	if cfg.Auth.WebSessionRateLimit < 0 || cfg.Auth.WebSessionRateWindow <= 0 {
-		return fmt.Errorf("invalid web session rate limit config")
+	if cfg.RateLimit.MediaRPS < 0 || cfg.RateLimit.MediaBurst < 0 {
+		return fmt.Errorf("invalid media rate limit config")
+	}
+	if cfg.RateLimit.JobRPS < 0 || cfg.RateLimit.JobBurst < 0 {
+		return fmt.Errorf("invalid job rate limit config")
+	}
+	if cfg.Media.WorkspaceTTL <= 0 {
+		return fmt.Errorf("Media.WorkspaceTTL must be > 0")
+	}
+	if cfg.Media.YTDLPConcurrentFragments <= 0 {
+		return fmt.Errorf("Media.YTDLPConcurrentFragments must be > 0")
 	}
 	return nil
 }

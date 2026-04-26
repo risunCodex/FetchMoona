@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fetchmoona/internal/api/middleware"
 	"fetchmoona/internal/extract"
+	logging "fetchmoona/internal/logging"
 	runtime "fetchmoona/internal/runtime"
 	"fmt"
 	"log/slog"
@@ -37,9 +38,9 @@ type Converter struct {
 }
 
 func NewConverter(loggers ...*slog.Logger) *Converter {
-	path := resolveBinary("ffmpeg", "ffmpeg.exe")
-	probePath := resolveBinary("ffprobe", "ffprobe.exe")
-	return &Converter{ffmpegPath: path, ffprobePath: probePath, logger: fallbackLogger(loggers...)}
+	path := ResolveBinary("", "ffmpeg", "ffmpeg.exe")
+	probePath := ResolveBinary("", "ffprobe", "ffprobe.exe")
+	return &Converter{ffmpegPath: path, ffprobePath: probePath, logger: logging.FallbackLogger(loggers...)}
 }
 
 func (s *Converter) Convert(ctx context.Context, req ConvertRequest) (*ConvertResult, error) {

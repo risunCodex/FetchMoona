@@ -23,9 +23,3 @@ func TestDecodeMediaValidatesShape(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
-
-func TestValidateCookiePolicyAllowsAnyValidHost(t *testing.T) {
-	if err := validateCookiePolicy("a=b", "https://one.example/a", "https://two.example/b"); err != nil {
-		t.Fatalf("unexpected err: %v", err)
-	}
-}

@@ -61,7 +61,7 @@ type statsLogRequest struct {
 var _ = newStatsStore // keep newStatsStore reachable for default init in NewMux
 
 func newStatsStore() *statsStore {
-	root, err := runtime.EnsureSubdir("stats")
+	root, err := runtime.EnsureStatsDir()
 	filePath := ""
 	if err == nil {
 		filePath = filepath.Join(root, "stats.json")

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"fetchmoona/internal/api/middleware"
 	"fetchmoona/internal/extract"
 	"fetchmoona/internal/outbound"
 	psnet "github.com/shirou/gopsutil/v4/net"
@@ -37,6 +38,9 @@ type RouterOptions struct {
 	ArtifactStore  ArtifactStore
 	OutboundClient *outbound.Client
 	Stats          *statsStore
+	ReadyFn        func() bool
+	MediaLimiter   *middleware.RateLimiter
+	JobLimiter     *middleware.RateLimiter
 }
 
 type healthData struct {
@@ -130,6 +134,10 @@ type healthCacheEntry struct {
 }
 
 var tempStorageCache healthCacheEntry
+var memStatsCache cachedValue[runtime.MemStats]
+var storageCache cachedValue[storageState]
+var ramCache cachedValue[storageState]
+var networkStateCache cachedValue[networkState]
 
 var networkCache = struct {
 	mu          sync.Mutex
@@ -141,10 +149,9 @@ var networkCache = struct {
 }{}
 
 func buildHealthData(options HealthOptions) healthData {
-	var mem runtime.MemStats
-	runtime.ReadMemStats(&mem)
-	ram := readSystemRAM()
-	storage := readStorage()
+	mem := cachedMemStats()
+	ram := cachedSystemRAM()
+	storage := cachedStorage()
 	cache := cacheState{}
 	if options.Cache != nil {
 		stats := options.Cache.Stats()
@@ -170,11 +177,31 @@ func buildHealthData(options HealthOptions) healthData {
 		},
 		Runtime:      runtimeState{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH, Goroutines: runtime.NumGoroutine(), GOMAXPROCS: runtime.GOMAXPROCS(0)},
 		Jobs:         jobs,
-		Network:      snapshotNetworkState(),
+		Network:      cachedNetworkState(),
 		Cache:        cache,
 		TempStorage:  readTempStorage(options.TempDir),
 		Dependencies: deps,
 	}
+}
+
+func cachedMemStats() runtime.MemStats {
+	return memStatsCache.get(10*time.Second, func() runtime.MemStats {
+		var mem runtime.MemStats
+		runtime.ReadMemStats(&mem)
+		return mem
+	})
+}
+
+func cachedStorage() storageState {
+	return storageCache.get(5*time.Second, readStorage)
+}
+
+func cachedSystemRAM() storageState {
+	return ramCache.get(5*time.Second, readSystemRAM)
+}
+
+func cachedNetworkState() networkState {
+	return networkStateCache.get(5*time.Second, snapshotNetworkState)
 }
 
 func snapshotNetworkState() networkState {
@@ -273,84 +300,7 @@ func writeHealth(w http.ResponseWriter, r *http.Request, options HealthOptions) 
 func writeHealthHTML(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(`<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Fetchmoona Health</title>
-  <style>
-    :root { --bg:#0b1020; --card:#111936; --fg:#e8eeff; --muted:#94a3b8; --ok:#22c55e; --accent:#38bdf8; }
-    body{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto;background:linear-gradient(160deg,#0b1020,#111936 45%,#0f172a);color:var(--fg)}
-    .wrap{max-width:980px;margin:24px auto;padding:0 16px}
-    .head{display:flex;justify-content:space-between;align-items:flex-end;gap:12px;margin-bottom:16px}
-    h1{margin:0;font-size:1.4rem}
-    .muted{color:var(--muted);font-size:.9rem}
-    .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
-    .card{background:rgba(17,25,54,.92);border:1px solid rgba(148,163,184,.18);border-radius:12px;padding:14px}
-    .k{font-size:.8rem;color:var(--muted);text-transform:uppercase;letter-spacing:.08em}
-    .v{font-size:1.35rem;margin-top:6px;font-weight:700}
-    .ok{color:var(--ok)}
-    .row{display:flex;justify-content:space-between;margin-top:8px;color:var(--muted);font-size:.9rem}
-    .bar{height:8px;background:#0f172a;border-radius:999px;overflow:hidden;margin-top:10px}
-    .fill{height:100%;background:linear-gradient(90deg,var(--accent),#60a5fa)}
-  </style>
-</head>
-<body>
-  <div class="wrap">
-    <div class="head">
-      <div>
-        <h1>Fetchmoona Health</h1>
-        <div class="muted">Realtime machine + app stats (jobs count only)</div>
-      </div>
-      <div class="muted" id="updated">-</div>
-    </div>
-    <div class="grid">
-      <div class="card"><div class="k">Status</div><div class="v ok" id="status">-</div><div class="row"><span>Uptime</span><span id="uptime">-</span></div></div>
-      <div class="card"><div class="k">Active Jobs</div><div class="v" id="jobs">0</div><div class="row"><span>Worker State</span><span id="gomax">-</span></div></div>
-      <div class="card"><div class="k">Inbound Speed</div><div class="v" id="in">0 B/s</div><div class="row"><span>Total In</span><span id="inTotal">0</span></div></div>
-      <div class="card"><div class="k">Outbound Speed</div><div class="v" id="out">0 B/s</div><div class="row"><span>Total Out</span><span id="outTotal">0</span></div></div>
-      <div class="card"><div class="k">RAM Used</div><div class="v" id="ramUsed">-</div><div class="bar"><div class="fill" id="ramBar" style="width:0%"></div></div></div>
-      <div class="card"><div class="k">Storage Used</div><div class="v" id="diskUsed">-</div><div class="bar"><div class="fill" id="diskBar" style="width:0%"></div></div></div>
-    </div>
-  </div>
-  <script>
-    const byId = (id) => document.getElementById(id);
-    const formatTotal = (n) => {
-      let v = Number(n || 0), u = ['B','KB','MB','GB','TB'], i = 0;
-      while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
-      return v.toFixed(1) + ' ' + u[i];
-    };
-    async function tick() {
-      try {
-        const res = await fetch('/health?format=json', { cache: 'no-store' });
-        const payload = await res.json();
-        const d = payload && payload.data ? payload.data : null;
-        if (!d) return;
-        byId('status').textContent = d.status || '-';
-        byId('uptime').textContent = d.uptime || '-';
-        byId('jobs').textContent = String((d.jobs && d.jobs.active) || 0);
-        byId('gomax').textContent = 'GOMAXPROCS ' + (d.runtime ? d.runtime.gomaxprocs : '-');
-        byId('in').textContent = d.network ? d.network.in_human : '0 B/s';
-        byId('out').textContent = d.network ? d.network.out_human : '0 B/s';
-        byId('inTotal').textContent = d.network ? formatTotal(d.network.in_bytes_total) : '0';
-        byId('outTotal').textContent = d.network ? formatTotal(d.network.out_bytes_total) : '0';
-        byId('updated').textContent = 'Updated: ' + new Date().toLocaleTimeString();
-        const ramUsed = Number(d.system && d.system.ram ? d.system.ram.used_bytes : 0);
-        const ramTotal = Number(d.system && d.system.ram ? d.system.ram.total_bytes : 0);
-        const diskUsed = Number(d.system && d.system.storage ? d.system.storage.used_bytes : 0);
-        const diskTotal = Number(d.system && d.system.storage ? d.system.storage.total_bytes : 0);
-        byId('ramUsed').textContent = d.system && d.system.ram ? d.system.ram.used : '-';
-        byId('diskUsed').textContent = d.system && d.system.storage ? d.system.storage.used : '-';
-        byId('ramBar').style.width = ramTotal > 0 ? (Math.min(100, (ramUsed / ramTotal) * 100) + '%') : '0%';
-        byId('diskBar').style.width = diskTotal > 0 ? (Math.min(100, (diskUsed / diskTotal) * 100) + '%') : '0%';
-      } catch {}
-    }
-    tick();
-    setInterval(tick, 2000);
-  </script>
-</body>
-</html>`))
+	_, _ = w.Write([]byte(healthDashboardHTML))
 }
 
 func readTempStorage(root string) tempStorageState {

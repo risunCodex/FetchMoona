@@ -2,6 +2,8 @@ package media
 
 import (
 	"context"
+	"strconv"
+
 	"fetchmoona/internal/extract"
 	"fetchmoona/internal/netutil"
 	runtime "fetchmoona/internal/runtime"
@@ -17,7 +19,7 @@ func (s *Merger) downloadCandidate(ctx context.Context, pageURL, outputBase stri
 	if candidate == nil {
 		return nil, extract.WrapCode(extract.KindExtractionFailed, "selector_candidate_missing", "selected source is missing", false, nil)
 	}
-	if s.canReuseWorkspace(req) {
+	if strings.TrimSpace(req.CookieHeader) == "" {
 		if existing := existingOutputPath(outputBase); existing != "" {
 			return &downloadedArtifact{Path: existing, Method: "reuse_existing"}, nil
 		}
@@ -105,7 +107,7 @@ func (s *Merger) downloadWithYTDLP(ctx context.Context, rawURL string, selectorV
 }
 
 func (s *Merger) buildYTDLPDownloadArgs(rawURL string, selectorValue string, outputTemplate string, req MergeRequest, candidate *Candidate) []string {
-	args := []string{"--ignore-config", "--no-config-locations", "--continue", "--retries", "5", "--fragment-retries", "5", "--downloader", "native", "--concurrent-fragments", "16", "--http-chunk-size", "10M"}
+	args := []string{"--ignore-config", "--no-config-locations", "--continue", "--retries", "5", "--fragment-retries", "5", "--downloader", "native", "--concurrent-fragments", strconv.Itoa(s.ytdlpConcurrentFragments()), "--http-chunk-size", "10M"}
 	if ua := sanitizeHeaderValue(req.UserAgent); ua != "" {
 		args = append(args, "--user-agent", ua)
 	}

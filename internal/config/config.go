@@ -12,8 +12,8 @@ type Config struct {
 	YTDLP      YTDLPConfig
 	Logging    LoggingConfig
 	Outbound   OutboundConfig
-	Auth       AuthConfig
 	RateLimit  RateLimitConfig
+	Media      MediaConfig
 }
 
 // RateLimitConfig controls per-platform upstream request rate limiting.
@@ -21,6 +21,10 @@ type RateLimitConfig struct {
 	// PerPlatformRPS sets the maximum requests per second for each platform.
 	// Platforms not listed use the default of 10 req/sec.
 	PerPlatformRPS map[string]int
+	MediaRPS       float64
+	MediaBurst     int
+	JobRPS         float64
+	JobBurst       int
 }
 
 type HTTPConfig struct {
@@ -54,21 +58,13 @@ type SecurityConfig struct {
 
 type YTDLPConfig struct{ BinaryPath string }
 
+type MediaConfig struct {
+	WorkspaceTTL             time.Duration
+	YTDLPConcurrentFragments int
+}
+
 type LoggingConfig struct{ Level, Format string }
 
 type OutboundConfig struct {
 	BlockedCIDRs []string
-}
-
-type AuthConfig struct {
-	APIKeysJSON          string
-	JWTSecret            string
-	WebBootstrapSecret   string
-	WebSessionRateLimit  int
-	WebSessionRateWindow time.Duration
-	JWTIssuer            string
-	JWTExpiry            time.Duration
-	WebClientIDs         []string
-	NonceTTL             time.Duration
-	TimestampMaxAge      time.Duration
 }
