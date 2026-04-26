@@ -132,14 +132,14 @@
     }
 
     .card-value {
-      font-size: 32px;
+      font-size: 28px;
       font-weight: 700;
       letter-spacing: -0.03em;
       font-family: var(--font-main);
     }
 
     .spec-value {
-      font-size: 16px;
+      font-size: 15px;
       font-weight: 600;
       font-family: var(--font-mono);
     }
@@ -153,11 +153,19 @@
       justify-content: space-between;
     }
 
+    .global-info {
+      margin-top: 16px;
+      font-size: 10px;
+      color: var(--muted);
+      opacity: 0.6;
+      display: block;
+    }
+
     .progress-track {
       height: 4px;
       background: rgba(255,255,255,0.05);
       border-radius: 2px;
-      margin-top: 20px;
+      margin-top: 12px;
       overflow: hidden;
     }
 
@@ -195,7 +203,7 @@
     @media (max-width: 640px) {
       .container { padding: 24px 16px; }
       header { flex-direction: column; gap: 16px; margin-bottom: 32px; }
-      .card-value { font-size: 28px; }
+      .card-value { font-size: 24px; }
       .subtitle-wrap { flex-direction: column; align-items: flex-start !important; gap: 4px !important; }
       .sep { display: none; }
     }
@@ -266,20 +274,22 @@
 
       <!-- RAM -->
       <div class="card">
-        <div class="card-label">MEMORY USAGE</div>
-        <div class="card-value" id="ramUsed">-</div>
+        <div class="card-label">MEMORY USAGE (PROCESS)</div>
+        <div class="card-value"><span id="ramUsed">-</span> <span style="opacity: 0.3; font-size: 0.6em; font-weight: 400">/ <span id="ramTotal">-</span></span></div>
         <div class="progress-track">
           <div class="progress-fill" id="ramBar" style="width: 0%"></div>
         </div>
+        <span class="global-info" id="ramGlobal">Global: -</span>
       </div>
 
       <!-- Storage -->
       <div class="card">
-        <div class="card-label">STORAGE USAGE</div>
-        <div class="card-value" id="diskUsed">-</div>
+        <div class="card-label">STORAGE USAGE (MOUNT)</div>
+        <div class="card-value"><span id="diskUsed">-</span> <span style="opacity: 0.3; font-size: 0.6em; font-weight: 400">/ <span id="diskTotal">-</span></span></div>
         <div class="progress-track">
           <div class="progress-fill" id="diskBar" style="width: 0%"></div>
         </div>
+        <span class="global-info" id="diskGlobal">Global: -</span>
       </div>
     </div>
 
@@ -290,12 +300,12 @@
         <div class="spec-value" id="spec-os">-</div>
       </div>
       <div class="card spec-card">
-        <div class="card-label spec-label">PLATFORM</div>
-        <div class="spec-value" id="spec-platform">-</div>
+        <div class="card-label spec-label">CORES / RAM</div>
+        <div class="spec-value" id="spec-hardware">-</div>
       </div>
       <div class="card spec-card">
-        <div class="card-label spec-label">KERNEL</div>
-        <div class="spec-value" id="spec-kernel">-</div>
+        <div class="card-label spec-label">PLATFORM / KERNEL</div>
+        <div class="spec-value" id="spec-platform">-</div>
       </div>
       <div class="card spec-card">
         <div class="card-label spec-label">GO VERSION</div>
@@ -344,8 +354,8 @@
         // Specs
         if (d.system && d.system.host) {
           byId('spec-os').textContent = d.system.host.os || '-';
-          byId('spec-platform').textContent = d.system.host.platform || '-';
-          byId('spec-kernel').textContent = d.system.host.kernel || '-';
+          byId('spec-hardware').textContent = (d.system.host.cores || '-') + ' Cores / ' + (d.system.host.ram_total_human || '-');
+          byId('spec-platform').textContent = (d.system.host.platform || '-') + ' (' + (d.system.host.kernel || '-') + ')';
           byId('spec-host').textContent = d.system.host.hostname || '-';
         }
         if (d.runtime) {
@@ -366,7 +376,17 @@
         const diskTotal = Number(d.system && d.system.storage ? d.system.storage.total_bytes : 0);
 
         byId('ramUsed').textContent = d.system && d.system.ram ? d.system.ram.used : '-';
+        byId('ramTotal').textContent = d.system && d.system.ram ? d.system.ram.total : '-';
         byId('diskUsed').textContent = d.system && d.system.storage ? d.system.storage.used : '-';
+        byId('diskTotal').textContent = d.system && d.system.storage ? d.system.storage.total : '-';
+
+        // Global stats
+        if (d.system && d.system.ram && d.system.ram.global_used) {
+          byId('ramGlobal').textContent = 'Global: ' + d.system.ram.global_used + ' / ' + d.system.ram.global_total;
+        }
+        if (d.system && d.system.storage && d.system.storage.global_used) {
+          byId('diskGlobal').textContent = 'Global Host: ' + d.system.storage.global_used + ' / ' + d.system.storage.global_total;
+        }
 
         byId('ramBar').style.width = ramTotal > 0 ? (Math.min(100, (ramUsed / ramTotal) * 100) + '%') : '0%';
         byId('diskBar').style.width = diskTotal > 0 ? (Math.min(100, (diskUsed / diskTotal) * 100) + '%') : '0%';

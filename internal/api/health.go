@@ -83,6 +83,8 @@ type hostState struct {
 	Platform string `json:"platform"`
 	Kernel   string `json:"kernel"`
 	Uptime   uint64 `json:"uptime"`
+	Cores    int    `json:"cores"`
+	RAMTotal string `json:"ram_total_human"`
 }
 
 type memoryState struct {
@@ -100,6 +102,10 @@ type storageState struct {
 	Free       string `json:"free"`
 	UsedBytes  uint64 `json:"used_bytes"`
 	Used       string `json:"used"`
+
+	// Global machine stats
+	GlobalTotal string `json:"global_total,omitempty"`
+	GlobalUsed  string `json:"global_used,omitempty"`
 }
 
 type cpuState struct {
@@ -162,8 +168,19 @@ var networkCache = struct {
 func buildHealthData(options HealthOptions) healthData {
 	mem := cachedMemStats()
 	ram := cachedSystemRAM()
-	storage := cachedStorage()
+	storage := cachedStorage(options.TempDir)
 	hostInfo, _ := host.Info()
+
+	// Update host state with additional info
+	hState := hostState{
+		Hostname: hostInfo.Hostname,
+		OS:       hostInfo.OS,
+		Platform: hostInfo.Platform,
+		Kernel:   hostInfo.KernelVersion,
+		Uptime:   hostInfo.Uptime,
+		Cores:    runtime.NumCPU(),
+		RAMTotal: humanBytes(ram.TotalBytes),
+	}
 
 	cache := cacheState{}
 	if options.Cache != nil {
@@ -186,14 +203,8 @@ func buildHealthData(options HealthOptions) healthData {
 		System: systemState{
 			RAM:     ram,
 			Storage: storage,
-			CPU:     cpuState{Cores: runtime.NumCPU(), Name: os.Getenv("PROCESSOR_IDENTIFIER"), Arch: runtime.GOARCH, UsageNote: "cpu usage percentage is not collected in the minimal build"},
-			Host: hostState{
-				Hostname: hostInfo.Hostname,
-				OS:       hostInfo.OS,
-				Platform: hostInfo.Platform,
-				Kernel:   hostInfo.KernelVersion,
-				Uptime:   hostInfo.Uptime,
-			},
+			CPU:     cpuState{Cores: hState.Cores, Name: os.Getenv("PROCESSOR_IDENTIFIER"), Arch: runtime.GOARCH, UsageNote: "cpu usage percentage is not collected in the minimal build"},
+			Host:    hState,
 		},
 		Runtime:      runtimeState{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH, Goroutines: runtime.NumGoroutine(), GOMAXPROCS: runtime.GOMAXPROCS(0), Version: runtime.Version()},
 		Jobs:         jobs,
@@ -212,8 +223,10 @@ func cachedMemStats() runtime.MemStats {
 	})
 }
 
-func cachedStorage() storageState {
-	return storageCache.get(5*time.Second, readStorage)
+func cachedStorage(tempDir string) storageState {
+	return storageCache.get(5*time.Second, func() storageState {
+		return readStorage(tempDir)
+	})
 }
 
 func cachedSystemRAM() storageState {
@@ -367,14 +380,37 @@ func readTempStorage(root string) tempStorageState {
 	return state
 }
 
-func readStorage() storageState {
-	root := os.TempDir()
-	total, free := diskUsage(root)
+func readStorage(tempDir string) storageState {
+	if tempDir == "" {
+		tempDir = os.TempDir()
+	}
+	total, free := diskUsage(tempDir)
 	used := uint64(0)
 	if total >= free {
 		used = total - free
 	}
-	return storageState{TotalBytes: total, Total: humanBytes(total), FreeBytes: free, Free: humanBytes(free), UsedBytes: used, Used: humanBytes(used)}
+
+	state := storageState{
+		TotalBytes: total,
+		Total:      humanBytes(total),
+		FreeBytes:  free,
+		Free:       humanBytes(free),
+		UsedBytes:  used,
+		Used:       humanBytes(used),
+	}
+
+	// Add global root stats
+	gTotal, gFree := rootDiskUsage()
+	if gTotal > 0 {
+		gUsed := uint64(0)
+		if gTotal >= gFree {
+			gUsed = gTotal - gFree
+		}
+		state.GlobalTotal = humanBytes(gTotal)
+		state.GlobalUsed = humanBytes(gUsed)
+	}
+
+	return state
 }
 
 func readSystemRAM() storageState {
@@ -383,7 +419,36 @@ func readSystemRAM() storageState {
 	if total >= free {
 		used = total - free
 	}
-	return storageState{TotalBytes: total, Total: humanBytes(total), FreeBytes: free, Free: humanBytes(free), UsedBytes: used, Used: humanBytes(used)}
+
+	state := storageState{
+		TotalBytes: total,
+		Total:      humanBytes(total),
+		FreeBytes:  free,
+		Free:       humanBytes(free),
+		UsedBytes:  used,
+		Used:       humanBytes(used),
+	}
+
+	// For RAM, "Global" is the same as the main system RAM.
+	// But let's add Process-specific "Local" memory as well if needed.
+	// Actually, the user wants "Local first... global host dibawahnya".
+	// In the UI we can show Process Memory as primary and System RAM as secondary.
+	// Or System RAM as primary and maybe something else?
+	// User: "Memory usage dan storage usage juga kurang akurat, ini punya local atau semuanya njir wkwkwkw.. Local first, only dari host kita aja, dan global host dibawahnya"
+	
+	// Let's use runtime.MemStats for "Process" (Local) and gopsutil for "Global"
+	mem := cachedMemStats()
+	pUsed := mem.Sys // Total memory obtained from OS
+	
+	state.GlobalTotal = state.Total
+	state.GlobalUsed = state.Used
+	
+	state.UsedBytes = pUsed
+	state.Used = humanBytes(pUsed)
+	// For process, "Total" is tricky, usually we look at cgroup limits. 
+	// But let's just use the system total as the context.
+	
+	return state
 }
 
 func humanBytes(value uint64) string {

@@ -19,17 +19,27 @@ func diskUsage(path string) (uint64, uint64) {
 	
 	// Use the directory of the path if it's a file
 	if info, err := os.Stat(path); err == nil && !info.IsDir() {
-		// Just use the root/current dir if it's not a directory
 		path = "."
 	}
 
 	usage, err := disk.Usage(path)
 	if err != nil {
-		// Fallback to current directory
 		usage, err = disk.Usage(".")
 		if err != nil {
 			return 0, 0
 		}
+	}
+	return usage.Total, usage.Free
+}
+
+func rootDiskUsage() (uint64, uint64) {
+	root := "/"
+	if runtime.GOOS == "windows" {
+		root = "C:\\"
+	}
+	usage, err := disk.Usage(root)
+	if err != nil {
+		return 0, 0
 	}
 	return usage.Total, usage.Free
 }
