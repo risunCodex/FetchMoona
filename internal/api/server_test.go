@@ -174,6 +174,17 @@ func TestHealthzEndpoints(t *testing.T) {
 	if readyRec.Code != http.StatusOK {
 		t.Fatalf("ready status after ready = %d", readyRec.Code)
 	}
+
+	htmlReq := httptest.NewRequest(http.MethodGet, "/health", nil)
+	htmlReq.Header.Set("Accept", "text/html")
+	htmlRec := httptest.NewRecorder()
+	mux.ServeHTTP(htmlRec, htmlReq)
+	if htmlRec.Code != http.StatusOK {
+		t.Fatalf("html status = %d", htmlRec.Code)
+	}
+	if !strings.Contains(htmlRec.Body.String(), "<!DOCTYPE html>") {
+		t.Fatalf("expected html response, got: %s", htmlRec.Body.String())
+	}
 }
 
 func TestMediaRoutesAreRateLimited(t *testing.T) {
