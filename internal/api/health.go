@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -103,6 +104,11 @@ type storageState struct {
 	UsedBytes  uint64 `json:"used_bytes"`
 	Used       string `json:"used"`
 
+	// App specific footprints
+	AppUsed      string `json:"app_used,omitempty"`
+	AppUsedBytes int64  `json:"app_used_bytes,omitempty"`
+	AppLimit     string `json:"app_limit,omitempty"`
+
 	// Global machine stats
 	GlobalTotal string `json:"global_total,omitempty"`
 	GlobalUsed  string `json:"global_used,omitempty"`
@@ -170,6 +176,15 @@ func buildHealthData(options HealthOptions) healthData {
 	ram := cachedSystemRAM()
 	storage := cachedStorage(options.TempDir)
 	hostInfo, _ := host.Info()
+
+	// 1GB Default limit for App footprint context
+	appStorageLimit := "1.0 GB"
+
+	// Sync folder scan usage to storage state
+	tempStats := readTempStorage(options.TempDir)
+	storage.AppUsed = tempStats.BytesUsedHuman
+	storage.AppUsedBytes = tempStats.BytesUsed
+	storage.AppLimit = appStorageLimit
 
 	// Update host state with additional info
 	hState := hostState{
@@ -429,25 +444,40 @@ func readSystemRAM() storageState {
 		Used:       humanBytes(used),
 	}
 
-	// For RAM, "Global" is the same as the main system RAM.
-	// But let's add Process-specific "Local" memory as well if needed.
-	// Actually, the user wants "Local first... global host dibawahnya".
-	// In the UI we can show Process Memory as primary and System RAM as secondary.
-	// Or System RAM as primary and maybe something else?
-	// User: "Memory usage dan storage usage juga kurang akurat, ini punya local atau semuanya njir wkwkwkw.. Local first, only dari host kita aja, dan global host dibawahnya"
-	
-	// Let's use runtime.MemStats for "Process" (Local) and gopsutil for "Global"
+	// Local Process Specific
 	mem := cachedMemStats()
 	pUsed := mem.Sys // Total memory obtained from OS
+
+	state.AppUsed = humanBytes(pUsed)
+	state.AppUsedBytes = int64(pUsed)
+
+	// Try to detect local limit (e.g. Docker/Railway cgroup)
+	localLimit := total
+	if runtime.GOOS == "linux" {
+		if data, err := os.ReadFile("/sys/fs/cgroup/memory/memory.limit_in_bytes"); err == nil {
+			if limit, err := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64); err == nil && limit < total {
+				localLimit = limit
+			}
+		} else if data, err := os.ReadFile("/sys/fs/cgroup/memory.max"); err == nil {
+			// Cgroup v2
+			if limit, err := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64); err == nil && limit < total {
+				localLimit = limit
+			}
+		}
+	}
 	
+	// Check for Railway specific limit env if cgroup failed or returned host total
+	if envLimit := os.Getenv("RAILWAY_MEMORY_LIMIT_MB"); envLimit != "" {
+		if limitMB, err := strconv.ParseUint(envLimit, 10, 64); err == nil {
+			localLimit = limitMB * 1024 * 1024
+		}
+	}
+	
+	state.AppLimit = humanBytes(localLimit)
+
 	state.GlobalTotal = state.Total
 	state.GlobalUsed = state.Used
-	
-	state.UsedBytes = pUsed
-	state.Used = humanBytes(pUsed)
-	// For process, "Total" is tricky, usually we look at cgroup limits. 
-	// But let's just use the system total as the context.
-	
+
 	return state
 }
 
