@@ -35,7 +35,7 @@ import (
 	"fetchmoona/internal/storage"
 )
 
-const Version = "2.1.0"
+const Version = "2.2.0"
 
 type app struct {
 	server     *http.Server
