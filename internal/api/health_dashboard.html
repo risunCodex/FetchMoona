@@ -178,10 +178,26 @@
       color: var(--fg);
     }
 
+    .frontend-link {
+      color: var(--accent);
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      opacity: 0.7;
+      transition: opacity 0.2s;
+    }
+
+    .frontend-link:hover {
+      opacity: 1;
+    }
+
     @media (max-width: 640px) {
       .container { padding: 24px 16px; }
       header { flex-direction: column; gap: 16px; margin-bottom: 32px; }
       .card-value { font-size: 28px; }
+      .subtitle-wrap { flex-direction: column; align-items: flex-start !important; gap: 4px !important; }
+      .sep { display: none; }
     }
 
     /* Animation */
@@ -198,7 +214,14 @@
     <header>
       <div>
         <h1><span class="status-dot" id="dot"></span> Backend Status</h1>
-        <div style="margin-top: 4px; font-size: 14px; color: var(--muted)">System integrity and resource monitoring</div>
+        <div class="subtitle-wrap" style="margin-top: 6px; font-size: 14px; color: var(--muted); display: flex; align-items: center; gap: 8px;">
+          <span>System integrity and resource monitoring</span>
+          <span class="sep" style="opacity: 0.3">|</span>
+          <a href="https://downaria.vercel.app" target="_blank" class="frontend-link">
+             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
+             DownAria Frontend
+          </a>
+        </div>
       </div>
       <div class="timestamp" id="updated">Initializing...</div>
     </header>
