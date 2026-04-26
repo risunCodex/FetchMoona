@@ -1,6 +1,6 @@
 # Fetchmoona Agent Guide
 
-This file is for coding agents working in this repository.
+This file is for coding agents working in this repository. (v2.2.0)
 It captures the project's build/test commands, API intent, and coding style.
 
 ## Project Summary
@@ -11,6 +11,7 @@ It captures the project's build/test commands, API intent, and coding style.
 - `/api/v1/download` may return either:
   - `200` with a streamed file, or
   - `202` with async job metadata to poll.
+- Smart Selection (YouTube): Prefer direct non-HLS candidates first. Automatically fall back to alternate/HLS sources if primary choice fails preflight or download.
 - `/api/v1/jobs` is a support endpoint for polling/artifact retrieval, not the normal first step for clients.
 - Async jobs can be cancelled with `DELETE /api/v1/jobs/{id}`.
 - Liveness/readiness probes are available at `/healthz/live` and `/healthz/ready`.
@@ -125,6 +126,7 @@ All API endpoints are now public and do not require any authentication:
 ### Configuration
 - Media rate limiting: `MEDIA_RATE_LIMIT`, `MEDIA_RATE_BURST`
 - Runtime paths: `FETCHMOONA_TEMP_DIR`, `FETCHMOONA_STATS_DIR`
+- Limits: `MAX_DOWNLOAD_BYTES` (default 892MB), `MAX_OUTPUT_BYTES` (default 892MB)
 - Media tuning: `WORKSPACE_TTL`, `YTDLP_CONCURRENT_FRAGMENTS`
 
 ### Standalone Mode
@@ -138,6 +140,7 @@ All API endpoints are now public and do not require any authentication:
 - When auth is configured, unauthenticated `/health` should expose only minimal safe data.
 - `/healthz/live` always returns basic liveness.
 - `/healthz/ready` reflects readiness via `RouterOptions.ReadyFn`.
+- File transfer stability: response write deadlines are disabled for `/proxy`, `/download` (stream), and job artifact delivery.
 - Expensive health values are cached:
   - process memory: 10 seconds
   - disk/RAM/network: 5 seconds
