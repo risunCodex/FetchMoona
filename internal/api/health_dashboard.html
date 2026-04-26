@@ -74,10 +74,26 @@
       text-transform: uppercase;
     }
 
+    section-title {
+      display: block;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--muted);
+      letter-spacing: 0.1em;
+      margin: 40px 0 20px 0;
+      text-transform: uppercase;
+    }
+
     .dashboard-grid {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
       gap: 20px;
+    }
+
+    .specs-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 16px;
     }
 
     .card {
@@ -95,6 +111,11 @@
       background: var(--surface-raised);
     }
 
+    .spec-card {
+      padding: 16px 20px;
+      border-radius: 12px;
+    }
+
     .card-label {
       font-size: 13px;
       font-weight: 500;
@@ -105,11 +126,22 @@
       align-items: center;
     }
 
+    .spec-label {
+      margin-bottom: 8px;
+      font-size: 11px;
+    }
+
     .card-value {
       font-size: 32px;
       font-weight: 700;
       letter-spacing: -0.03em;
       font-family: var(--font-main);
+    }
+
+    .spec-value {
+      font-size: 16px;
+      font-weight: 600;
+      font-family: var(--font-mono);
     }
 
     .card-sub {
@@ -171,6 +203,7 @@
       <div class="timestamp" id="updated">Initializing...</div>
     </header>
 
+    <section-title>Live Performance</section-title>
     <div class="dashboard-grid">
       <!-- App Status -->
       <div class="card">
@@ -186,7 +219,7 @@
         <div class="card-label">ACTIVE JOBS <span class="badge" id="gomax">-</span></div>
         <div class="card-value" id="jobs">0</div>
         <div class="card-sub">
-          <span>QUEUE STATE: IDLE</span>
+          <span>GO ROUTINES: <span id="goroutines">-</span></span>
         </div>
       </div>
 
@@ -226,6 +259,34 @@
         </div>
       </div>
     </div>
+
+    <section-title>System Configuration</section-title>
+    <div class="specs-grid">
+      <div class="card spec-card">
+        <div class="card-label spec-label">OPERATING SYSTEM</div>
+        <div class="spec-value" id="spec-os">-</div>
+      </div>
+      <div class="card spec-card">
+        <div class="card-label spec-label">PLATFORM</div>
+        <div class="spec-value" id="spec-platform">-</div>
+      </div>
+      <div class="card spec-card">
+        <div class="card-label spec-label">KERNEL</div>
+        <div class="spec-value" id="spec-kernel">-</div>
+      </div>
+      <div class="card spec-card">
+        <div class="card-label spec-label">GO VERSION</div>
+        <div class="spec-value" id="spec-go">-</div>
+      </div>
+      <div class="card spec-card">
+        <div class="card-label spec-label">CPU ARCH</div>
+        <div class="spec-value" id="spec-arch">-</div>
+      </div>
+      <div class="card spec-card">
+        <div class="card-label spec-label">HOSTNAME</div>
+        <div class="spec-value" id="spec-host">-</div>
+      </div>
+    </div>
   </div>
 
   <script>
@@ -249,6 +310,7 @@
         byId('uptime').textContent = d.uptime || '-';
         byId('jobs').textContent = String((d.jobs && d.jobs.active) || 0);
         byId('gomax').textContent = 'CORES: ' + (d.runtime ? d.runtime.gomaxprocs : '-');
+        byId('goroutines').textContent = d.runtime ? d.runtime.goroutines : '-';
         
         // Network
         byId('in').textContent = d.network ? d.network.in_human : '0 B/s';
@@ -256,6 +318,18 @@
         byId('inTotal').textContent = d.network ? formatTotal(d.network.in_bytes_total) : '0';
         byId('outTotal').textContent = d.network ? formatTotal(d.network.out_bytes_total) : '0';
         
+        // Specs
+        if (d.system && d.system.host) {
+          byId('spec-os').textContent = d.system.host.os || '-';
+          byId('spec-platform').textContent = d.system.host.platform || '-';
+          byId('spec-kernel').textContent = d.system.host.kernel || '-';
+          byId('spec-host').textContent = d.system.host.hostname || '-';
+        }
+        if (d.runtime) {
+          byId('spec-go').textContent = d.runtime.go_version || '-';
+          byId('spec-arch').textContent = d.runtime.goarch || '-';
+        }
+
         // Timestamp
         header.textContent = 'Last sync: ' + new Date().toLocaleTimeString('en-GB', { hour12: false });
         header.classList.remove('updating');

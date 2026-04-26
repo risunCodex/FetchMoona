@@ -14,6 +14,7 @@ import (
 	"fetchmoona/internal/api/middleware"
 	"fetchmoona/internal/extract"
 	"fetchmoona/internal/outbound"
+	"github.com/shirou/gopsutil/v4/host"
 	psnet "github.com/shirou/gopsutil/v4/net"
 )
 
@@ -65,6 +66,7 @@ type systemState struct {
 	RAM     storageState `json:"ram"`
 	Storage storageState `json:"storage"`
 	CPU     cpuState     `json:"cpu"`
+	Host    hostState    `json:"host"`
 }
 
 type runtimeState struct {
@@ -72,6 +74,15 @@ type runtimeState struct {
 	GOARCH     string `json:"goarch"`
 	Goroutines int    `json:"goroutines"`
 	GOMAXPROCS int    `json:"gomaxprocs"`
+	Version    string `json:"go_version"`
+}
+
+type hostState struct {
+	Hostname string `json:"hostname"`
+	OS       string `json:"os"`
+	Platform string `json:"platform"`
+	Kernel   string `json:"kernel"`
+	Uptime   uint64 `json:"uptime"`
 }
 
 type memoryState struct {
@@ -152,6 +163,8 @@ func buildHealthData(options HealthOptions) healthData {
 	mem := cachedMemStats()
 	ram := cachedSystemRAM()
 	storage := cachedStorage()
+	hostInfo, _ := host.Info()
+
 	cache := cacheState{}
 	if options.Cache != nil {
 		stats := options.Cache.Stats()
@@ -174,8 +187,15 @@ func buildHealthData(options HealthOptions) healthData {
 			RAM:     ram,
 			Storage: storage,
 			CPU:     cpuState{Cores: runtime.NumCPU(), Name: os.Getenv("PROCESSOR_IDENTIFIER"), Arch: runtime.GOARCH, UsageNote: "cpu usage percentage is not collected in the minimal build"},
+			Host: hostState{
+				Hostname: hostInfo.Hostname,
+				OS:       hostInfo.OS,
+				Platform: hostInfo.Platform,
+				Kernel:   hostInfo.KernelVersion,
+				Uptime:   hostInfo.Uptime,
+			},
 		},
-		Runtime:      runtimeState{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH, Goroutines: runtime.NumGoroutine(), GOMAXPROCS: runtime.GOMAXPROCS(0)},
+		Runtime:      runtimeState{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH, Goroutines: runtime.NumGoroutine(), GOMAXPROCS: runtime.GOMAXPROCS(0), Version: runtime.Version()},
 		Jobs:         jobs,
 		Network:      cachedNetworkState(),
 		Cache:        cache,
