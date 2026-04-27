@@ -4,11 +4,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"fetchmoona/internal/api/middleware"
 	"fetchmoona/internal/extract"
 	logging "fetchmoona/internal/logging"
 	"fetchmoona/internal/netutil"
 	"fetchmoona/internal/platform/ytdlp"
+	"fetchmoona/internal/requestctx"
 	runtime "fetchmoona/internal/runtime"
 	"fetchmoona/internal/storage"
 	"log/slog"
@@ -58,6 +58,7 @@ type Merger struct {
 	maxDuration    time.Duration
 	workspaceRoot  string
 	workspaceTTL   time.Duration
+	stop           chan struct{}
 }
 
 type SourceExtractor interface {
@@ -88,7 +89,7 @@ func NewMerger(dl *Downloader, ytdlpBinary string, sourceExtractor SourceExtract
 	}
 	workspaceRoot := runtime.Subdir("workspaces")
 	_ = os.MkdirAll(workspaceRoot, 0o755)
-	return &Merger{
+	m := &Merger{
 		ffmpegPath:     ffmpegPath,
 		ffprobePath:    ffprobePath,
 		downloader:     dl,
@@ -100,6 +101,51 @@ func NewMerger(dl *Downloader, ytdlpBinary string, sourceExtractor SourceExtract
 		maxDuration:    maxDuration,
 		workspaceRoot:  workspaceRoot,
 		workspaceTTL:   30 * time.Minute,
+		stop:           make(chan struct{}),
+	}
+	go m.cleanupWorkspaces()
+	return m
+}
+
+func (s *Merger) cleanupWorkspaces() {
+	ticker := time.NewTicker(15 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			s.evictStaleWorkspaces()
+		case <-s.stop:
+			return
+		}
+	}
+}
+
+func (s *Merger) evictStaleWorkspaces() {
+	if s.workspaceRoot == "" || s.workspaceTTL <= 0 {
+		return
+	}
+	entries, err := os.ReadDir(s.workspaceRoot)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		if now.Sub(info.ModTime()) > s.workspaceTTL {
+			_ = os.RemoveAll(filepath.Join(s.workspaceRoot, entry.Name()))
+		}
+	}
+}
+
+func (s *Merger) Stop() {
+	if s != nil && s.stop != nil {
+		close(s.stop)
 	}
 }
 
@@ -408,7 +454,7 @@ func (s *Merger) log(ctx context.Context, level slog.Level, message string, attr
 	if s == nil || s.logger == nil {
 		return
 	}
-	attrs = append([]slog.Attr{slog.String("request_id", middleware.FromContext(ctx))}, attrs...)
+	attrs = append([]slog.Attr{slog.String("request_id", requestctx.RequestID(ctx))}, attrs...)
 	s.logger.LogAttrs(ctx, level, message, attrs...)
 }
 

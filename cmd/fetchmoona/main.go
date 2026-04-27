@@ -33,6 +33,7 @@ import (
 	"fetchmoona/internal/platform/ytdlp"
 	runtime "fetchmoona/internal/runtime"
 	"fetchmoona/internal/storage"
+	"fetchmoona/internal/usage"
 )
 
 const Version = "2.2.0"
@@ -40,6 +41,7 @@ const Version = "2.2.0"
 type app struct {
 	server     *http.Server
 	jobManager *storage.JobManager
+	usageSvc   usage.UsageService
 }
 
 func (a *app) Shutdown(ctx context.Context) error {
@@ -51,6 +53,9 @@ func (a *app) Shutdown(ctx context.Context) error {
 		if err := a.jobManager.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("job manager close: %w", err))
 		}
+	}
+	if a.usageSvc != nil {
+		a.usageSvc.Close()
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("shutdown errors: %v", errs)
@@ -71,6 +76,7 @@ type deps struct {
 	httpClient    *outbound.Client
 	cache         *extract.FileCache
 	depStatus     map[string]string
+	usageSvc      usage.UsageService
 }
 
 func buildDependencies(cfg config.Config) (*deps, error) {
@@ -86,7 +92,14 @@ func buildDependencies(cfg config.Config) (*deps, error) {
 		return nil, err
 	}
 
-	httpClient := outbound.NewHTTPClient(guard, outbound.HTTPClientOptions{Timeout: cfg.Extraction.Timeout})
+	httpClient := outbound.NewHTTPClient(guard, outbound.HTTPClientOptions{
+		Timeout:               cfg.Extraction.Timeout,
+		MaxIdleConns:          cfg.Outbound.MaxIdleConns,
+		MaxIdleConnsPerHost:   cfg.Outbound.MaxIdleConnsPerHost,
+		MaxConnsPerHost:       cfg.Outbound.MaxConnsPerHost,
+		IdleConnTimeout:       cfg.Outbound.IdleConnTimeout,
+		ResponseHeaderTimeout: cfg.Outbound.ResponseHeaderTimeout,
+	})
 
 	cache, err := extract.NewFileCache(cfg.Cache.Dir, cfg.Cache.TTL)
 	if err != nil {
@@ -103,6 +116,11 @@ func buildDependencies(cfg config.Config) (*deps, error) {
 		return nil, err
 	}
 
+	usageSvc, err := usage.NewService(context.Background(), cfg.Usage.PostgresDSN)
+	if err != nil {
+		return nil, err
+	}
+
 	// Platform extractors
 	twitterClient := twitterplatform.NewClient(httpClient, "")
 	registry := extract.NewRegistry(
@@ -110,14 +128,14 @@ func buildDependencies(cfg config.Config) (*deps, error) {
 		extract.Entry{Platform: "tiktok", Extractor: tiktokplatform.NewExtractor(nil)},
 		extract.Entry{Platform: "instagram", Extractor: instagramplatform.NewExtractor(httpClient)},
 		extract.Entry{Platform: "threads", Extractor: threadsplatform.NewExtractor(httpClient)},
-		extract.Entry{Platform: "facebook", Extractor: facebookplatform.NewExtractor(nil)},
+		extract.Entry{Platform: "facebook", Extractor: facebookplatform.NewExtractor(httpClient.HTTPClient())},
 		extract.Entry{Platform: "pixiv", Extractor: pixivplatform.NewExtractor(httpClient)},
 	)
 	ytdlpExtractor := ytdlp.NewExtractor(cfg.YTDLP.BinaryPath, nil)
-	extractSvc := extract.NewService(registry, ytdlpExtractor, guard, cache, logger)
+	extractSvc := extract.NewServiceWithOptions(registry, ytdlpExtractor, guard, cache, []extract.ServiceOption{extract.WithTimeout(cfg.Extraction.Timeout)}, logger)
 
 	// Media services
-	downloader := media.NewDownloader(httpClient, cfg.Security.MaxDownloadBytes, cfg.YTDLP.BinaryPath, logger)
+	downloader := media.NewDownloader(httpClient, cfg.Security.MaxDownloadBytes, cfg.YTDLP.BinaryPath, cfg.Media.DownloadConcurrency, cfg.Media.DownloadConcurrencySocial, logger)
 	converter := media.NewConverter(logger)
 	merger := media.NewMerger(downloader, cfg.YTDLP.BinaryPath, extractSvc, cfg.Security.MaxOutputBytes, cfg.Security.MaxDuration, logger)
 	merger.SetWorkspaceTTL(cfg.Media.WorkspaceTTL)
@@ -141,6 +159,7 @@ func buildDependencies(cfg config.Config) (*deps, error) {
 		httpClient:    httpClient,
 		cache:         cache,
 		depStatus:     depStatus,
+		usageSvc:      usageSvc,
 	}, nil
 }
 
@@ -172,6 +191,7 @@ func main() {
 	application := &app{
 		server:     server,
 		jobManager: d.jobManager,
+		usageSvc:   d.usageSvc,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -228,24 +248,63 @@ func newServer(cfg config.Config, d *deps) (*http.Server, error) {
 			Guard:          d.guard,
 			MaxOutputBytes: cfg.Security.MaxOutputBytes,
 		},
-		Jobs:           d.jobManager,
-		ArtifactStore:  d.artifactStore,
-		OutboundClient: d.httpClient,
-		ReadyFn:        func() bool { return true },
-		MediaLimiter:   apimiddleware.NewRateLimiter(cfg.RateLimit.MediaRPS, cfg.RateLimit.MediaBurst),
-		JobLimiter:     apimiddleware.NewRateLimiter(cfg.RateLimit.JobRPS, cfg.RateLimit.JobBurst),
+		Jobs:                       d.jobManager,
+		ArtifactStore:              d.artifactStore,
+		OutboundClient:             d.httpClient,
+		ReadyFn:                    func() bool { return true },
+		Usage:                      d.usageSvc,
+		WebSharedSecret:            cfg.Auth.WebSharedSecret,
+		WebSignatureMaxAge:         cfg.Auth.WebSignatureMaxAge,
+		ProxyResponseHeaderTimeout: cfg.Outbound.ResponseHeaderTimeout,
 	})
 
-	handler, mode, err := setupAuthRoutes(cfg, baseHandler)
+	handler, _, err := setupAuthRoutes(cfg, baseHandler)
 	if err != nil {
 		return nil, err
 	}
-	handler = apimiddleware.Chain(handler, apimiddleware.RequestID(), apimiddleware.CORS(), apimiddleware.Logging(d.logger), apimiddleware.Recover(d.logger))
+	handler = apimiddleware.Chain(
+		handler,
+		apimiddleware.RequestID(),
+		apimiddleware.CORS(),
+		apimiddleware.RouteSecurity(apimiddleware.RouteSecurityOptions{
+			APIKeyRequirement: d.usageSvc,
+			APIKeyValidator:   d.usageSvc,
+			WebTrust: apimiddleware.WebTrustConfig{
+				SharedSecret: cfg.Auth.WebSharedSecret,
+				MaxAge:       cfg.Auth.WebSignatureMaxAge,
+			},
+		}),
+		apimiddleware.DBRateLimit(apimiddleware.NewDBRateLimiter(apimiddleware.DBRateLimitConfig{
+			Provider: apimiddleware.NewDBRateLimitProviderFunc(func(ctx context.Context) ([]apimiddleware.DBRateLimitRule, error) {
+				rules, err := d.usageSvc.RateLimitRules(ctx)
+				if err != nil {
+					return nil, err
+				}
+				out := make([]apimiddleware.DBRateLimitRule, 0, len(rules))
+				for _, rule := range rules {
+					out = append(out, apimiddleware.DBRateLimitRule{
+						ID:            rule.ID,
+						RoutePattern:  rule.RoutePattern,
+						RoleName:      rule.RoleName,
+						MaxRequests:   rule.MaxRequests,
+						WindowSeconds: rule.WindowSeconds,
+						Active:        rule.Active,
+					})
+				}
+				return out, nil
+			}),
+			RoleResolver: apimiddleware.NewDBRateLimitRoleResolverFunc(func(ctx context.Context, actorType, userID, apiKeyID string) (string, error) {
+				return d.usageSvc.ResolveRateLimitRole(ctx, actorType, userID, apiKeyID)
+			}),
+		})),
+		apimiddleware.Logging(d.logger),
+		apimiddleware.Recover(d.logger),
+	)
 
-	if mode.Enabled() {
-		d.logger.Info("auth_enabled", "api_v1", "/api/v1/*")
+	if d.usageSvc.APIKeyRequired(context.Background()) {
+		d.logger.Info("api_key_protection_enabled", "api_v1", "/api/v1/*")
 	} else {
-		d.logger.Warn("auth_disabled", "using_public_api", "/api/v1/*")
+		d.logger.Warn("api_key_protection_disabled", "api_v1", "/api/v1/*", "setting", "system.settings.fetchmoona.api_key_required")
 	}
 
 	return &http.Server{

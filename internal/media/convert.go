@@ -3,9 +3,9 @@ package media
 import (
 	"context"
 	"encoding/json"
-	"fetchmoona/internal/api/middleware"
 	"fetchmoona/internal/extract"
 	logging "fetchmoona/internal/logging"
+	"fetchmoona/internal/requestctx"
 	runtime "fetchmoona/internal/runtime"
 	"fmt"
 	"log/slog"
@@ -219,7 +219,7 @@ func (s *Converter) log(ctx context.Context, level slog.Level, message string, a
 	if s == nil || s.logger == nil {
 		return
 	}
-	attrs = append([]slog.Attr{slog.String("request_id", middleware.FromContext(ctx))}, attrs...)
+	attrs = append([]slog.Attr{slog.String("request_id", requestctx.RequestID(ctx))}, attrs...)
 	s.logger.LogAttrs(ctx, level, message, attrs...)
 }
 

@@ -224,6 +224,50 @@ func looksLikeVideoURL(rawURL string) bool {
 	return strings.Contains(lower, ".mp4") || strings.Contains(lower, ".m3u8") || strings.Contains(lower, "video")
 }
 
+func isValidFBImageURL(rawURL string) bool {
+	lower := strings.ToLower(strings.TrimSpace(rawURL))
+	if len(lower) < 30 || strings.ContainsAny(lower, "<>") {
+		return false
+	}
+	return strings.Contains(lower, "scontent") || strings.Contains(lower, "fbcdn")
+}
+
+func isSkipFBImage(rawURL string) bool {
+	lower := strings.ToLower(strings.TrimSpace(rawURL))
+	for _, sid := range []string{"bd9a62", "23dd7b", "50ce42", "9a7156", "1d2534", "e99d92", "a6c039", "72b077", "ba09c1", "f4d7c3", "0f7a8c", "3c5e9a", "d41d8c"} {
+		if strings.Contains(lower, "_nc_sid="+sid) {
+			return true
+		}
+	}
+	for _, value := range []string{"emoji", "sticker", "static", "rsrc", "profile", "avatar", "/cp0/"} {
+		if strings.Contains(lower, value) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractFBStoryThumbnails(htmlStr string) []string {
+	thumbs := []string{}
+	pattern := regexp.MustCompile(`"(?:previewImage|story_thumbnail|poster_image)":\{"uri":"(https:[^"]+)"`)
+	for _, match := range pattern.FindAllStringSubmatch(htmlStr, -1) {
+		if len(match) > 1 {
+			thumb := strings.TrimSpace(unescapeURL(match[1]))
+			if isValidFBImageURL(thumb) {
+				thumbs = append(thumbs, thumb)
+			}
+		}
+	}
+	return thumbs
+}
+
+func thumbnailAt(values []string, idx int) string {
+	if idx >= 0 && idx < len(values) {
+		return values[idx]
+	}
+	return ""
+}
+
 func protocolForFBURL(rawURL string) string {
 	if strings.Contains(strings.ToLower(strings.TrimSpace(rawURL)), ".m3u8") {
 		return "m3u8_native"

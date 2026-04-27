@@ -49,14 +49,29 @@ func validate(cfg Config) error {
 	if cfg.Logging.Format != "json" && cfg.Logging.Format != "text" && cfg.Logging.Format != "pretty" && cfg.Logging.Format != "auto" {
 		return fmt.Errorf("LOG_FORMAT must be one of json, text, pretty, auto")
 	}
-	if cfg.RateLimit.MediaRPS < 0 || cfg.RateLimit.MediaBurst < 0 {
-		return fmt.Errorf("invalid media rate limit config")
+	if cfg.Outbound.MaxIdleConns <= 0 {
+		return fmt.Errorf("Outbound.MaxIdleConns must be > 0")
 	}
-	if cfg.RateLimit.JobRPS < 0 || cfg.RateLimit.JobBurst < 0 {
-		return fmt.Errorf("invalid job rate limit config")
+	if cfg.Outbound.MaxIdleConnsPerHost <= 0 {
+		return fmt.Errorf("Outbound.MaxIdleConnsPerHost must be > 0")
+	}
+	if cfg.Outbound.MaxConnsPerHost <= 0 {
+		return fmt.Errorf("Outbound.MaxConnsPerHost must be > 0")
+	}
+	if cfg.Outbound.IdleConnTimeout <= 0 {
+		return fmt.Errorf("Outbound.IdleConnTimeout must be > 0")
+	}
+	if cfg.Outbound.ResponseHeaderTimeout <= 0 {
+		return fmt.Errorf("Outbound.ResponseHeaderTimeout must be > 0")
 	}
 	if cfg.Media.WorkspaceTTL <= 0 {
 		return fmt.Errorf("Media.WorkspaceTTL must be > 0")
+	}
+	if strings.TrimSpace(cfg.Auth.WebSharedSecret) == "" {
+		return fmt.Errorf("WEB_SHARED_SECRET must not be empty")
+	}
+	if cfg.Auth.WebSignatureMaxAge <= 0 {
+		return fmt.Errorf("WEB_SIGNATURE_MAX_AGE must be > 0")
 	}
 	return nil
 }

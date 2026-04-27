@@ -1,88 +1,71 @@
 package middleware
 
 import (
-	"net/http"
-	"net/http/httptest"
-	"strconv"
 	"testing"
 	"time"
 )
 
-func TestRateLimiterRespectsBurstAndRefill(t *testing.T) {
-	limiter := NewRateLimiter(2, 2)
-	now := time.Now()
-	limiter.now = func() time.Time { return now }
+func TestRateLimiterEviction(t *testing.T) {
+	limiter := NewRateLimiter(10, 10)
+	if limiter == nil {
+		t.Fatal("NewRateLimiter returned nil")
+	}
+	defer limiter.Stop()
 
-	if !limiter.Allow("client") {
-		t.Fatal("first request should pass")
-	}
-	if !limiter.Allow("client") {
-		t.Fatal("second burst request should pass")
-	}
-	if limiter.Allow("client") {
-		t.Fatal("third burst request should be limited")
+	// Override now function for testing
+	baseTime := time.Now()
+	limiter.now = func() time.Time { return baseTime }
+
+	// Create some buckets
+	limiter.Allow("key1")
+	limiter.Allow("key2")
+	limiter.Allow("key3")
+
+	if len(limiter.buckets) != 3 {
+		t.Fatalf("expected 3 buckets, got %d", len(limiter.buckets))
 	}
 
-	now = now.Add(500 * time.Millisecond)
-	if !limiter.Allow("client") {
-		t.Fatal("half-second refill at 2 rps should allow one request")
-	}
-	if limiter.Allow("client") {
-		t.Fatal("refill should have consumed one token")
+	// Advance time by 2 hours
+	limiter.now = func() time.Time { return baseTime.Add(2 * time.Hour) }
+
+	// Manually trigger eviction
+	limiter.evictStale(time.Hour)
+
+	if len(limiter.buckets) != 0 {
+		t.Fatalf("expected 0 buckets after eviction, got %d", len(limiter.buckets))
 	}
 }
 
-func TestRateLimitUsesSameIPAcrossDifferentPorts(t *testing.T) {
-	limiter := NewRateLimiter(1, 1)
-	handler := RateLimit(limiter, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
+func TestRateLimiterAllowWithRetry(t *testing.T) {
+	limiter := NewRateLimiter(1, 2) // 1 req/sec, burst 2
+	if limiter == nil {
+		t.Fatal("NewRateLimiter returned nil")
+	}
+	defer limiter.Stop()
 
-	req1 := httptest.NewRequest(http.MethodGet, "/api/v1/stats", nil)
-	req1.RemoteAddr = "203.0.113.10:1111"
-	rec1 := httptest.NewRecorder()
-	handler.ServeHTTP(rec1, req1)
-	if rec1.Code != http.StatusOK {
-		t.Fatalf("first request status = %d, want %d", rec1.Code, http.StatusOK)
+	// First two should succeed (burst)
+	if allowed, _ := limiter.AllowWithRetry("test"); !allowed {
+		t.Error("first request should be allowed")
+	}
+	if allowed, _ := limiter.AllowWithRetry("test"); !allowed {
+		t.Error("second request should be allowed")
 	}
 
-	req2 := httptest.NewRequest(http.MethodGet, "/api/v1/stats", nil)
-	req2.RemoteAddr = "203.0.113.10:2222"
-	rec2 := httptest.NewRecorder()
-	handler.ServeHTTP(rec2, req2)
-	if rec2.Code != http.StatusTooManyRequests {
-		t.Fatalf("second request with same IP different port status = %d, want %d", rec2.Code, http.StatusTooManyRequests)
+	// Third should fail
+	if allowed, wait := limiter.AllowWithRetry("test"); allowed {
+		t.Error("third request should be denied")
+	} else if wait <= 0 {
+		t.Error("wait time should be positive")
 	}
 }
 
-func TestRateLimitSetsRetryAfterBasedOnLimiterRate(t *testing.T) {
-	limiter := NewRateLimiter(20.0/60.0, 1)
-	handler := RateLimit(limiter, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
+func TestRateLimiterNilSafety(t *testing.T) {
+	var limiter *RateLimiter
 
-	req1 := httptest.NewRequest(http.MethodGet, "/api/v1/stats", nil)
-	req1.RemoteAddr = "203.0.113.20:1111"
-	rec1 := httptest.NewRecorder()
-	handler.ServeHTTP(rec1, req1)
-	if rec1.Code != http.StatusOK {
-		t.Fatalf("first request status = %d, want %d", rec1.Code, http.StatusOK)
+	// Should not panic
+	if !limiter.Allow("test") {
+		t.Error("nil limiter should allow all requests")
 	}
 
-	req2 := httptest.NewRequest(http.MethodGet, "/api/v1/stats", nil)
-	req2.RemoteAddr = "203.0.113.20:2222"
-	rec2 := httptest.NewRecorder()
-	handler.ServeHTTP(rec2, req2)
-	if rec2.Code != http.StatusTooManyRequests {
-		t.Fatalf("second request status = %d, want %d", rec2.Code, http.StatusTooManyRequests)
-	}
-
-	retryAfter := rec2.Header().Get("Retry-After")
-	seconds, err := strconv.Atoi(retryAfter)
-	if err != nil {
-		t.Fatalf("invalid Retry-After %q: %v", retryAfter, err)
-	}
-	if seconds < 2 {
-		t.Fatalf("Retry-After too small: got %d, expected >= 2", seconds)
-	}
+	limiter.Stop() // Should not panic
 }

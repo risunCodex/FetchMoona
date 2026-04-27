@@ -7,37 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
-### Changed
-- Split runtime paths so ephemeral artifacts/jobs/downloads/merges use the OS temp root while persistent stats use user local app data.
-- Documented `FETCHMOONA_TEMP_DIR` and `FETCHMOONA_STATS_DIR` as the only runtime path overrides.
-
-### Security
-- Updated utility route behavior around `/api/v1/proxy` and `/api/v1/stats/log`.
-- Added job cancellation, health diagnostics gating, media route rate limiting, and request cookie destination validation.
+No unreleased changes.
 
 ---
 
-## [2.2.0] - 2026-04-25
+## [2.2.0] - 2026-04-28
 
 ### Added
-- **Backend Media Proxy** (`/api/v1/proxy`)
-  - Supports **Range requests** for smooth media seeking in browsers
-  - SSRF protection via outbound guard
-  - CORS support for direct browser access
-- **Stream Profile Enum**: Consolidated media type detection into a unified `stream_profile` field (`audio_only`, `muxed_progressive`, etc.)
+- **Trusted web API surface** via `/api/v1/web/*` with HMAC validation headers from DownAria.
+- **API key enforcement from database settings** using `system.settings['fetchmoona.api_key_required']`.
+- **Database-backed usage service** for API keys, usage events, daily stats, account lookup, and tier-aware rate limiting.
+- **DB-backed route rate limiting** from `public.rate_limit_rules`, including seeded defaults for `public`, `user`, `premium`, and `premium_plus` tiers.
+- **Admin-unlimited rate-limit behavior** by resolving account role/tier from `accounts.users` and bypassing limiter for admins.
+- **Telegram bot integration groundwork** with shared account/session/referral/metrics database usage.
+- **Backend media proxy** (`/api/v1/proxy`) with Range request support for browser seeking, CORS support, and SSRF protection.
+- **Liveness/readiness probes** at `/healthz/live` and `/healthz/ready` alongside richer `/health` diagnostics.
+- **Async job cancellation** through `DELETE /api/v1/jobs/{id}`.
+- **Stream profile enum** for clearer source capability detection.
 
 ### Changed
-- **Simplified JSON Schema** (Breaking Change)
-  - Flattened extraction response by removing nested `source` and `metadata` objects
-  - Consolidated all metadata and source information directly under the `data` object
-- **Downloader Engine**: Replaced `axel` with **`grab/v3`** (Pure Go)
-  - Full support for **resumable downloads**
-  - Better network recovery and progress reporting
-  - Removed `axel` dependency from Docker image
+- Replaced env-hardcoded media/job HTTP limits with runtime DB rule loading and safe fail-open behavior when rule loading is unavailable.
+- Route protection now distinguishes public API traffic, trusted web traffic, API key callers, logged-in users, premium tiers, and admins.
+- Split runtime paths so ephemeral artifacts/jobs/downloads/merges use the OS temp root while persistent stats use user local app data.
+- Documented `FETCHMOONA_TEMP_DIR` and `FETCHMOONA_STATS_DIR` as the supported runtime path overrides.
+- Simplified extraction response handling around the flat JSON schema and stream profile metadata.
+- Replaced the old `axel` download dependency with pure-Go download orchestration where applicable.
+- Kept `/download` as the primary artifact doorway while `/jobs` remains the polling/artifact support surface.
 
 ### Improved
-- **YouTube Playback**: Explicitly marked format 18 (360p) and 22 (720p) as muxed progressive streams to allow direct playback without merging
-- **Logging**: Refined download stages (`Grab Download Start`, `Grab Download Complete`) for better visibility in server logs
+- Tier-aware limits now resolve from the API key owner or trusted web user instead of relying on a static caller role.
+- Rate-limit reloads preserve token bucket state for unchanged rules and prefer role-specific/more-specific route matches.
+- Direct media proxying and download flows better support browser playback and unstable signed source URLs.
+- Health diagnostics cache expensive system checks to keep probes bounded.
+- Request-scoped cookies are validated against destination hosts to avoid cross-host leakage.
+- Startup logging and dependency readiness reporting provide clearer production diagnostics.
+
+### Fixed
+- Fixed shallow cookie destination validation and strengthened request-cookie host handling.
+- Fixed missing graceful behavior when database-backed rate-limit loading fails; requests fail open rather than hard blocking traffic.
+- Fixed route matching so prefix rules do not accidentally match unrelated sibling routes.
+- Fixed auth/rate-limit identity selection so user/API-key/IP buckets are isolated correctly.
+
+### Security
+- Added HMAC web trust validation for frontend-to-backend calls.
+- Added dynamic API key requirement control from DB settings.
+- Hardened outbound proxy behavior with SSRF guard and redirect revalidation.
+- Removed reliance on static env rate-limit knobs for production policy changes.
 
 ---
 

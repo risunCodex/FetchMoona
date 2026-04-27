@@ -12,40 +12,13 @@ import (
 	"sync"
 	"time"
 
-	"fetchmoona/internal/api/middleware"
-	"fetchmoona/internal/extract"
-	"fetchmoona/internal/outbound"
-	"fetchmoona/internal/storage"
+	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/shirou/gopsutil/v4/host"
+	"github.com/shirou/gopsutil/v4/mem"
 	psnet "github.com/shirou/gopsutil/v4/net"
 )
 
-type CacheStatsProvider interface{ Stats() extract.CacheStats }
-
-type HealthOptions struct {
-	Dependencies map[string]string
-	Cache        CacheStatsProvider
-	TempDir      string
-	ActiveCount  func() int
-	ActiveJobs   func() []*storage.Job
-}
-
-type SecurityOptions struct {
-	Guard          URLGuard
-	MaxOutputBytes int64
-}
-
-type RouterOptions struct {
-	Health         HealthOptions
-	Security       SecurityOptions
-	Jobs           JobService
-	ArtifactStore  ArtifactStore
-	OutboundClient *outbound.Client
-	Stats          *statsStore
-	ReadyFn        func() bool
-	MediaLimiter   *middleware.RateLimiter
-	JobLimiter     *middleware.RateLimiter
-}
+var startedAt = time.Now()
 
 type healthData struct {
 	Status       string            `json:"status"`
@@ -484,14 +457,14 @@ func readSystemRAM() storageState {
 			}
 		}
 	}
-	
+
 	// Check for Railway specific limit env if cgroup failed or returned host total
 	if envLimit := os.Getenv("RAILWAY_MEMORY_LIMIT_MB"); envLimit != "" {
 		if limitMB, err := strconv.ParseUint(envLimit, 10, 64); err == nil {
 			localLimit = limitMB * 1024 * 1024
 		}
 	}
-	
+
 	state.AppLimit = humanBytes(localLimit)
 
 	state.GlobalTotal = state.Total
@@ -527,4 +500,69 @@ func formatBytes(value int64, unit string) string {
 
 func formatFloatBytes(value float64, unit string) string {
 	return fmt.Sprintf("%.1f %s", value, unit)
+}
+
+type cachedValue[T any] struct {
+	mu        sync.Mutex
+	expiresAt time.Time
+	value     T
+}
+
+func (c *cachedValue[T]) get(ttl time.Duration, load func() T) T {
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ttl > 0 && now.Before(c.expiresAt) {
+		return c.value
+	}
+	value := load()
+	c.value = value
+	if ttl > 0 {
+		c.expiresAt = now.Add(ttl)
+	}
+	return value
+}
+
+func diskUsage(path string) (uint64, uint64) {
+	if path == "" {
+		if runtime.GOOS == "windows" {
+			path = "C:\\"
+		} else {
+			path = "/"
+		}
+	}
+
+	// Use the directory of the path if it's a file
+	if info, err := os.Stat(path); err == nil && !info.IsDir() {
+		path = "."
+	}
+
+	usage, err := disk.Usage(path)
+	if err != nil {
+		usage, err = disk.Usage(".")
+		if err != nil {
+			return 0, 0
+		}
+	}
+	return usage.Total, usage.Free
+}
+
+func rootDiskUsage() (uint64, uint64) {
+	root := "/"
+	if runtime.GOOS == "windows" {
+		root = "C:\\"
+	}
+	usage, err := disk.Usage(root)
+	if err != nil {
+		return 0, 0
+	}
+	return usage.Total, usage.Free
+}
+
+func memoryStatus() (uint64, uint64) {
+	v, err := mem.VirtualMemory()
+	if err != nil {
+		return 0, 0
+	}
+	return v.Total, v.Available
 }

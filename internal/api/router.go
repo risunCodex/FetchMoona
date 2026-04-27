@@ -1,56 +1,34 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fetchmoona/internal/api/middleware"
 	"fetchmoona/internal/extract"
-	"fetchmoona/internal/media"
+	"fetchmoona/internal/netutil"
 	"fetchmoona/internal/storage"
+	"fetchmoona/internal/usage"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 )
 
-var startedAt = time.Now()
+type serverContextKey string
 
-type ExtractService interface {
-	Extract(ctx context.Context, rawURL string, opts extract.ExtractOptions) (*extract.Result, error)
-}
+const contextKeyResolvedPlatform serverContextKey = "resolved_platform"
+const contextKeyRequestBodyMetadata serverContextKey = "request_body_metadata"
+const maxUsageMetadataBodyBytes = 1 << 20
 
-type DownloadService interface {
-	Download(ctx context.Context, req media.DownloadRequest, update func(storage.JobUpdate)) (*media.DownloadResult, error)
-}
-
-type ConvertService interface {
-	Convert(ctx context.Context, req media.ConvertRequest) (*media.ConvertResult, error)
-}
-
-type MergeService interface {
-	Merge(ctx context.Context, req media.MergeRequest, update func(storage.JobUpdate)) (*media.MergeResult, error)
-}
-
-type JobService interface {
-	Create(jobType string, runner storage.JobRunner) (*storage.Job, error)
-	Get(id string) (*storage.Job, error)
-	Artifact(id string) (*storage.Job, *storage.Artifact, error)
-	Cancel(ctx context.Context, id string) error
-	ActiveCount() int
-	ActiveJobs() []*storage.Job
-}
-
-type ArtifactStore interface {
-	SaveFile(srcPath, filename, contentType string, size int64) (*storage.Artifact, error)
-}
-
-type URLGuard interface {
-	Validate(ctx context.Context, rawURL string) (*url.URL, error)
-	ValidateForPlatform(ctx context.Context, rawURL, platform string) (*url.URL, error)
+type requestBodyMetadata struct {
+	platform string
+	cookie   string
 }
 
 func NewRouter(logger *slog.Logger, service ExtractService, downloadSvc DownloadService, convertSvc ConvertService, mergeSvc MergeService, options RouterOptions) http.Handler {
@@ -92,8 +70,39 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 		}
 		writeSuccess(w, r, http.StatusOK, map[string]string{"status": "ok"})
 	})))
-	registerAPI := func(prefix string, includeProxy bool) {
-		mux.Handle("POST "+prefix+"/extract", mediaRateLimit(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	registerAPI := func(prefix string, includeProxy bool, actionLabel string) {
+		withAction := func(action string, handler http.HandlerFunc) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ctx := middleware.WithRouteAction(r.Context(), action)
+				handler(w, r.WithContext(ctx))
+			})
+		}
+		withUsage := func(_ string, platformFromRequest func(*http.Request) string, handler http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				r = withRequestBodyMetadata(r)
+				platformRequested := platformFromRequest(r)
+				cookieHeader := strings.TrimSpace(firstCookieHeader(r))
+				recorder := &usageRecorder{ResponseWriter: w, status: http.StatusOK}
+				handler.ServeHTTP(recorder, r)
+				r = r.WithContext(middleware.WithResponseMetrics(r.Context(), recorder.status, recorder.bytes))
+				success := recorder.status >= 200 && recorder.status < 400
+				failureCode := ""
+				if !success {
+					failureCode = "http_error"
+				}
+				emitUsageEvent(
+					r,
+					options,
+					success,
+					recorder.status,
+					failureCode,
+					platformRequested,
+					recorder.bytes,
+					cookieHeader,
+				)
+			})
+		}
+		mux.Handle("POST "+prefix+"/extract", mediaRateLimit(withUsage(actionLabel+"_extract", noPlatform, withAction(actionLabel+"_extract", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if err := requireService(service != nil, "extract_service_unavailable", "extract service is not configured"); err != nil {
 				writeError(w, r, err)
 				return
@@ -112,10 +121,11 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 				writeError(w, r, err)
 				return
 			}
+			r = r.WithContext(context.WithValue(r.Context(), contextKeyResolvedPlatform, strings.TrimSpace(result.Platform)))
 			statsStore.recordExtraction(1)
 			writeSuccess(w, r, http.StatusOK, buildExtractResponse(result))
-		})))
-		mux.Handle("POST "+prefix+"/download", mediaRateLimit(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		})))))
+		mux.Handle("POST "+prefix+"/download", mediaRateLimit(withUsage(actionLabel+"_download", platformFromBody, withAction(actionLabel+"_download", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if err := requireService(downloadSvc != nil || mergeSvc != nil || convertSvc != nil, "download_service_unavailable", "download service is not configured"); err != nil {
 				writeError(w, r, err)
 				return
@@ -143,7 +153,7 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 			// If it's a direct media URL and sync request, stream it directly to browser
 			if looksLikeDirectMediaURL(req.URL) {
 				filename := extract.SanitizeFilename(req.Filename, filepath.Base(strings.TrimSpace(req.URL)))
-				streamMedia(w, r, options, req.URL, filename, req.UserAgent, req.Auth.Cookie)
+				streamMedia(w, r, options, req.URL, filename, req.UserAgent, req.Auth.Cookie, req.Referer, req.Origin)
 				return
 			}
 
@@ -166,8 +176,8 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 			}
 			statsStore.recordDownload(1)
 			serveFileDownload(w, r, result.FilePath, result.Filename, result.ContentType, result.ContentBytes)
-		})))
-		mux.Handle("POST "+prefix+"/convert", mediaRateLimit(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		})))))
+		mux.Handle("POST "+prefix+"/convert", mediaRateLimit(withUsage(actionLabel+"_convert", platformFromBody, withAction(actionLabel+"_convert", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if err := requireService(convertSvc != nil, "convert_service_unavailable", "convert service is not configured"); err != nil {
 				writeError(w, r, err)
 				return
@@ -185,8 +195,8 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 			defer os.Remove(result.FilePath)
 			statsStore.recordDownload(1)
 			serveFileDownload(w, r, result.FilePath, result.Filename, result.ContentType, result.ContentBytes)
-		})))
-		mux.Handle("POST "+prefix+"/merge", mediaRateLimit(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		})))))
+		mux.Handle("POST "+prefix+"/merge", mediaRateLimit(withUsage(actionLabel+"_merge", platformFromBody, withAction(actionLabel+"_merge", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if err := requireService(mergeSvc != nil, "merge_service_unavailable", "merge service is not configured"); err != nil {
 				writeError(w, r, err)
 				return
@@ -204,8 +214,8 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 			defer os.Remove(result.FilePath)
 			statsStore.recordDownload(1)
 			serveFileDownload(w, r, result.FilePath, result.Filename, result.ContentType, result.ContentBytes)
-		})))
-		mux.Handle("POST "+prefix+"/jobs", jobRateLimit(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		})))))
+		mux.Handle("POST "+prefix+"/jobs", jobRateLimit(withUsage(actionLabel+"_jobs_create", platformFromBody, withAction(actionLabel+"_jobs_create", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if err := requireService(options.Jobs != nil && options.ArtifactStore != nil, "job_service_unavailable", "job service is not configured"); err != nil {
 				writeError(w, r, err)
 				return
@@ -221,8 +231,8 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 				return
 			}
 			writeSuccess(w, r, http.StatusAccepted, buildJobResponse(job, prefix))
-		})))
-		mux.Handle("GET "+prefix+"/jobs/{id}", jobRateLimit(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		})))))
+		mux.Handle("GET "+prefix+"/jobs/{id}", jobRateLimit(withUsage(actionLabel+"_jobs_get", noPlatform, withAction(actionLabel+"_jobs_get", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if err := requireService(options.Jobs != nil, "job_service_unavailable", "job service is not configured"); err != nil {
 				writeError(w, r, err)
 				return
@@ -233,8 +243,8 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 				return
 			}
 			writeSuccess(w, r, http.StatusOK, buildJobResponse(job, prefix))
-		})))
-		mux.Handle("DELETE "+prefix+"/jobs/{id}", jobRateLimit(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		})))))
+		mux.Handle("DELETE "+prefix+"/jobs/{id}", jobRateLimit(withUsage(actionLabel+"_jobs_delete", noPlatform, withAction(actionLabel+"_jobs_delete", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if err := requireService(options.Jobs != nil, "job_service_unavailable", "job service is not configured"); err != nil {
 				writeError(w, r, err)
 				return
@@ -245,8 +255,8 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 				return
 			}
 			writeSuccess(w, r, http.StatusOK, map[string]string{"id": id, "state": storage.StateCancelled})
-		})))
-		mux.Handle("GET "+prefix+"/jobs/{id}/artifact", jobRateLimit(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		})))))
+		mux.Handle("GET "+prefix+"/jobs/{id}/artifact", jobRateLimit(withUsage(actionLabel+"_jobs_artifact", noPlatform, withAction(actionLabel+"_jobs_artifact", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if err := requireService(options.Jobs != nil, "job_service_unavailable", "job service is not configured"); err != nil {
 				writeError(w, r, err)
 				return
@@ -258,14 +268,15 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 			}
 			statsStore.recordDownload(1)
 			serveFileDownload(w, r, artifact.Path, artifact.Filename, artifact.ContentType, artifact.ContentBytes)
-		})))
+		})))))
 		if includeProxy {
-			mux.Handle("GET "+prefix+"/proxy", mediaRateLimit(handleProxy(options)))
+			mux.Handle("GET "+prefix+"/proxy", mediaRateLimit(withUsage(actionLabel+"_proxy", noPlatform, withAction(actionLabel+"_proxy", handleProxy(options)))))
 		}
-		mux.Handle("GET "+prefix+"/stats", jobRateLimit(handleStats(statsStore)))
-		mux.Handle("POST "+prefix+"/stats/log", jobRateLimit(handleStatsLog(statsStore)))
+		mux.Handle("GET "+prefix+"/stats", jobRateLimit(withUsage(actionLabel+"_stats_get", noPlatform, withAction(actionLabel+"_stats_get", handleStats(statsStore)))))
+		mux.Handle("POST "+prefix+"/stats/log", jobRateLimit(withUsage(actionLabel+"_stats_log", noPlatform, withAction(actionLabel+"_stats_log", handleStatsLog(statsStore)))))
 	}
-	registerAPI("/api/v1", true)
+	registerAPI("/api/v1", true, middleware.ChannelAPI)
+	registerAPI("/api/v1/web", true, middleware.ChannelWeb)
 	return mux
 }
 
@@ -361,7 +372,8 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(value)
+	payload, _ := json.Marshal(value)
+	_, _ = w.Write(append(payload, '\n'))
 }
 
 func responseTimeMS(r *http.Request) int64 {
@@ -373,6 +385,176 @@ func responseTimeMS(r *http.Request) int64 {
 		return 0
 	}
 	return time.Since(startedAt).Milliseconds()
+}
+
+type usageRecorder struct {
+	http.ResponseWriter
+	status int
+	bytes  int64
+}
+
+func (r *usageRecorder) WriteHeader(status int) {
+	r.status = status
+	r.ResponseWriter.WriteHeader(status)
+}
+
+func (r *usageRecorder) Write(data []byte) (int, error) {
+	written, err := r.ResponseWriter.Write(data)
+	r.bytes += int64(written)
+	return written, err
+}
+
+func emitUsageEvent(r *http.Request, options RouterOptions, success bool, status int, failureCode string, platformRequested string, bytesOut int64, cookieHeader string) {
+	if options.Usage == nil || r == nil {
+		return
+	}
+	channel := middleware.ChannelFromContext(r.Context())
+	actorType := middleware.ActorTypeFromContext(r.Context())
+	if channel == "" {
+		if strings.HasPrefix(r.URL.Path, "/api/v1/web/") {
+			channel = middleware.ChannelWeb
+		} else {
+			channel = middleware.ChannelAPI
+		}
+	}
+	if actorType == "" {
+		actorType = middleware.ActorAnonymous
+	}
+	action := middleware.RouteActionFromContext(r.Context())
+	if action == "" {
+		action = "unknown"
+	}
+	duration := responseTimeMS(r)
+	if duration < 0 {
+		duration = 0
+	}
+	ipHash := hashValue(netutil.ClientIP(r))
+	uaHash := hashValue(r.UserAgent())
+
+	_ = options.Usage.RecordUsage(r.Context(), usage.Event{
+		RequestID:         middleware.FromContext(r.Context()),
+		Channel:           channel,
+		ActorType:         actorType,
+		UserID:            middleware.UserIDFromContext(r.Context()),
+		APIKeyID:          middleware.APIKeyIDFromContext(r.Context()),
+		Action:            action,
+		Route:             r.URL.Path,
+		PlatformRequested: strings.TrimSpace(platformRequested),
+		PlatformResolved:  strings.TrimSpace(resolvedPlatformFromContext(r.Context())),
+		CookieUsed:        strings.TrimSpace(cookieHeader) != "",
+		HTTPStatus:        status,
+		Success:           success,
+		FailureCode:       strings.TrimSpace(failureCode),
+		DurationMS:        duration,
+		BytesOut:          bytesOut,
+		IPHash:            ipHash,
+		UAHash:            uaHash,
+		CreatedAt:         time.Now().UTC(),
+	})
+}
+
+func hashValue(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(trimmed))
+	return hashPrefix(sum[:], 12)
+}
+
+func hashPrefix(value []byte, bytes int) string {
+	if len(value) == 0 {
+		return ""
+	}
+	if bytes <= 0 || bytes > len(value) {
+		bytes = len(value)
+	}
+	return fmt.Sprintf("%x", value[:bytes])
+}
+
+func platformFromBody(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	meta := requestBodyMetadataFromContext(r.Context())
+	if meta == nil {
+		r = withRequestBodyMetadata(r)
+		meta = requestBodyMetadataFromContext(r.Context())
+	}
+	if meta == nil {
+		return ""
+	}
+	return strings.TrimSpace(meta.platform)
+}
+
+func firstCookieHeader(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	meta := requestBodyMetadataFromContext(r.Context())
+	if meta == nil {
+		r = withRequestBodyMetadata(r)
+		meta = requestBodyMetadataFromContext(r.Context())
+	}
+	if meta == nil {
+		return ""
+	}
+	return strings.TrimSpace(meta.cookie)
+}
+
+func withRequestBodyMetadata(r *http.Request) *http.Request {
+	if r == nil {
+		return r
+	}
+	if requestBodyMetadataFromContext(r.Context()) != nil {
+		return r
+	}
+
+	metadata := &requestBodyMetadata{}
+	if r.Body != nil {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, maxUsageMetadataBodyBytes+1))
+		if err == nil {
+			parseUsageMetadata(raw, metadata)
+		}
+		_ = r.Body.Close()
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+	}
+
+	ctx := context.WithValue(r.Context(), contextKeyRequestBodyMetadata, metadata)
+	return r.WithContext(ctx)
+}
+
+func requestBodyMetadataFromContext(ctx context.Context) *requestBodyMetadata {
+	value, _ := ctx.Value(contextKeyRequestBodyMetadata).(*requestBodyMetadata)
+	return value
+}
+
+func parseUsageMetadata(raw []byte, metadata *requestBodyMetadata) {
+	if metadata == nil || len(raw) == 0 || len(raw) > maxUsageMetadataBodyBytes {
+		return
+	}
+
+	var payload struct {
+		Platform string `json:"platform"`
+		Auth     struct {
+			Cookie string `json:"cookie"`
+		} `json:"auth"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return
+	}
+
+	metadata.platform = strings.TrimSpace(payload.Platform)
+	metadata.cookie = strings.TrimSpace(payload.Auth.Cookie)
+}
+
+func noPlatform(_ *http.Request) string {
+	return ""
+}
+
+func resolvedPlatformFromContext(ctx context.Context) string {
+	value, _ := ctx.Value(contextKeyResolvedPlatform).(string)
+	return strings.TrimSpace(value)
 }
 
 func buildExtractResponse(result *extract.Result) extractResponseData {

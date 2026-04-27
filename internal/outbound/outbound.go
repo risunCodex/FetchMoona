@@ -34,17 +34,22 @@ type Guard struct {
 	blockedRanges []netip.Prefix
 }
 type HTTPClientOptions struct {
-	Timeout         time.Duration
-	Client          *http.Client
-	MaxIdleConns    int
-	MaxConnsPerHost int
-	IdleConnTimeout time.Duration
+	Timeout               time.Duration
+	Client                *http.Client
+	MaxIdleConns          int
+	MaxIdleConnsPerHost   int
+	MaxConnsPerHost       int
+	IdleConnTimeout       time.Duration
+	ResponseHeaderTimeout time.Duration
 }
 type Client struct {
 	httpClient      *http.Client
 	guard           *Guard
 	noTimeoutOnce   sync.Once
 	noTimeoutClient *http.Client
+	streamOnce      sync.Once
+	streamClient    *http.Client
+	streamTimeout   time.Duration
 }
 
 func (c *Client) HTTPClient() *http.Client {
@@ -64,6 +69,27 @@ func (c *Client) HTTPClientWithoutTimeout() *http.Client {
 		c.noTimeoutClient = &cloned
 	})
 	return c.noTimeoutClient
+}
+
+func (c *Client) StreamHTTPClient(responseHeaderTimeout time.Duration) *http.Client {
+	if c == nil || c.httpClient == nil {
+		return http.DefaultClient
+	}
+	c.streamOnce.Do(func() {
+		base := c.HTTPClientWithoutTimeout()
+		cloned := *base
+		if transport, ok := base.Transport.(*http.Transport); ok {
+			transportClone := transport.Clone()
+			if responseHeaderTimeout > 0 {
+				transportClone.ResponseHeaderTimeout = responseHeaderTimeout
+			}
+			cloned.Transport = transportClone
+		}
+		cloned.Timeout = 0
+		c.streamTimeout = responseHeaderTimeout
+		c.streamClient = &cloned
+	})
+	return c.streamClient
 }
 
 func NewGuard(resolver Resolver, opts Options) (*Guard, error) {
@@ -188,6 +214,10 @@ func NewHTTPClient(guard *Guard, opts HTTPClientOptions) *Client {
 		if maxIdleConns <= 0 {
 			maxIdleConns = 128
 		}
+		maxIdleConnsPerHost := opts.MaxIdleConnsPerHost
+		if maxIdleConnsPerHost <= 0 {
+			maxIdleConnsPerHost = 32
+		}
 		maxConnsPerHost := opts.MaxConnsPerHost
 		if maxConnsPerHost <= 0 {
 			maxConnsPerHost = 32
@@ -197,9 +227,10 @@ func NewHTTPClient(guard *Guard, opts HTTPClientOptions) *Client {
 			DialContext:           (&net.Dialer{Timeout: dialTimeout, KeepAlive: keepAliveTimeout}).DialContext,
 			ForceAttemptHTTP2:     true,
 			MaxIdleConns:          maxIdleConns,
-			MaxIdleConnsPerHost:   maxConnsPerHost,
+			MaxIdleConnsPerHost:   maxIdleConnsPerHost,
 			MaxConnsPerHost:       maxConnsPerHost,
 			IdleConnTimeout:       idleConnTimeout,
+			ResponseHeaderTimeout: opts.ResponseHeaderTimeout,
 			TLSHandshakeTimeout:   tlsHandshakeTimeout,
 			ExpectContinueTimeout: expectContinueTimeout,
 		}

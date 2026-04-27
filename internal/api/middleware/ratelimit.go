@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -15,6 +16,7 @@ type RateLimiter struct {
 	burst   float64
 	buckets map[string]*rateBucket
 	now     func() time.Time
+	stop    chan struct{}
 }
 
 type rateBucket struct {
@@ -26,11 +28,44 @@ func NewRateLimiter(rate float64, burst int) *RateLimiter {
 	if rate <= 0 || burst <= 0 {
 		return nil
 	}
-	return &RateLimiter{
+	l := &RateLimiter{
 		rate:    rate,
 		burst:   float64(burst),
 		buckets: make(map[string]*rateBucket),
 		now:     time.Now,
+		stop:    make(chan struct{}),
+	}
+	go l.cleanup()
+	return l
+}
+
+func (l *RateLimiter) cleanup() {
+	ticker := time.NewTicker(10 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			l.evictStale(time.Hour)
+		case <-l.stop:
+			return
+		}
+	}
+}
+
+func (l *RateLimiter) evictStale(maxAge time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	for key, bucket := range l.buckets {
+		if now.Sub(bucket.last) > maxAge {
+			delete(l.buckets, key)
+		}
+	}
+}
+
+func (l *RateLimiter) Stop() {
+	if l != nil && l.stop != nil {
+		close(l.stop)
 	}
 }
 
@@ -110,6 +145,12 @@ func RateLimit(limiter *RateLimiter, keyFn func(*http.Request) string) Middlewar
 }
 
 func clientKey(r *http.Request) string {
+	if userID := strings.TrimSpace(UserIDFromContext(r.Context())); userID != "" {
+		return "user:" + userID
+	}
+	if apiKeyID := strings.TrimSpace(APIKeyIDFromContext(r.Context())); apiKeyID != "" {
+		return "api_key:" + apiKeyID
+	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err == nil && host != "" {
 		return "ip:" + host

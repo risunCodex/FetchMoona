@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,10 +16,10 @@ import (
 
 	"github.com/melbahja/got"
 
-	"fetchmoona/internal/api/middleware"
 	"fetchmoona/internal/extract"
 	logging "fetchmoona/internal/logging"
 	"fetchmoona/internal/outbound"
+	"fetchmoona/internal/requestctx"
 	runtime "fetchmoona/internal/runtime"
 	"fetchmoona/internal/storage"
 )
@@ -48,15 +49,30 @@ type PreflightResult struct {
 }
 
 type Downloader struct {
-	client    *outbound.Client
-	ytdlpPath string
-	logger    *slog.Logger
-	maxBytes  int64
+	client            *outbound.Client
+	ytdlpPath         string
+	logger            *slog.Logger
+	maxBytes          int64
+	concurrency       uint
+	concurrencySocial uint
 }
 
-func NewDownloader(client *outbound.Client, maxBytes int64, ytdlpBinary string, loggers ...*slog.Logger) *Downloader {
+func NewDownloader(client *outbound.Client, maxBytes int64, ytdlpBinary string, concurrency, concurrencySocial uint, loggers ...*slog.Logger) *Downloader {
 	ytdlpPath := ResolveBinary(strings.TrimSpace(ytdlpBinary), "yt-dlp", "yt-dlp.exe")
-	return &Downloader{client: client, ytdlpPath: ytdlpPath, logger: logging.FallbackLogger(loggers...), maxBytes: maxBytes}
+	if concurrency == 0 {
+		concurrency = 8
+	}
+	if concurrencySocial == 0 {
+		concurrencySocial = 2
+	}
+	return &Downloader{
+		client:            client,
+		ytdlpPath:         ytdlpPath,
+		logger:            logging.FallbackLogger(loggers...),
+		maxBytes:          maxBytes,
+		concurrency:       concurrency,
+		concurrencySocial: concurrencySocial,
+	}
 }
 
 func (s *Downloader) Download(ctx context.Context, req DownloadRequest, update func(storage.JobUpdate)) (*DownloadResult, error) {
@@ -196,7 +212,7 @@ func (s *Downloader) downloadWithGot(ctx context.Context, req DownloadRequest, f
 		URL:         req.URL,
 		Dest:        targetPath,
 		Header:      gotHeaders,
-		Concurrency: 8, // Support multi-connection for speed
+		Concurrency: s.downloadConcurrency(req),
 		Interval:    500,
 	}
 
@@ -313,6 +329,18 @@ func buildHeaders(req DownloadRequest) map[string]string {
 	return headers
 }
 
+func (s *Downloader) downloadConcurrency(req DownloadRequest) uint {
+	platform := strings.ToLower(strings.TrimSpace(req.Platform))
+	host := ""
+	if parsed, err := url.Parse(strings.TrimSpace(req.URL)); err == nil {
+		host = strings.ToLower(parsed.Hostname())
+	}
+	if platform == "facebook" || platform == "instagram" || strings.Contains(host, "fbcdn") || strings.Contains(host, "cdninstagram") || strings.Contains(host, "scontent") {
+		return s.concurrencySocial
+	}
+	return s.concurrency
+}
+
 func sanitizeFilename(value string, rawURL string) string {
 	return extract.SanitizeFilename(value, filepath.Base(strings.TrimSpace(rawURL)))
 }
@@ -362,11 +390,53 @@ func detectContentType(path string, fallbackName string) string {
 	return http.DetectContentType(buf[:n])
 }
 
+func sanitizeHeaderValue(value string) string {
+	clean := strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == 0 {
+			return -1
+		}
+		return r
+	}, value)
+	return strings.TrimSpace(clean)
+}
+
+func sanitizeHeaderToken(value string) string {
+	clean := strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == 0 || r == ':' {
+			return -1
+		}
+		return r
+	}, value)
+	return strings.TrimSpace(clean)
+}
+
+func resolveDownloadedFile(dir string, expected string) (string, os.FileInfo, error) {
+	if info, err := os.Stat(expected); err == nil {
+		return expected, info, nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", nil, err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		return path, info, nil
+	}
+	return "", nil, fmt.Errorf("yt-dlp output missing")
+}
+
 func (s *Downloader) log(ctx context.Context, level slog.Level, message string, attrs ...slog.Attr) {
 	if s == nil || s.logger == nil {
 		return
 	}
-	attrs = append([]slog.Attr{slog.String("request_id", middleware.FromContext(ctx))}, attrs...)
+	attrs = append([]slog.Attr{slog.String("request_id", requestctx.RequestID(ctx))}, attrs...)
 	s.logger.LogAttrs(ctx, level, message, attrs...)
 }
 

@@ -2,8 +2,8 @@ package extract
 
 import (
 	"context"
-	"fetchmoona/internal/api/middleware"
 	logging "fetchmoona/internal/logging"
+	"fetchmoona/internal/requestctx"
 	"log/slog"
 	"net/url"
 	"strings"
@@ -32,17 +32,37 @@ func (r *Registry) Resolve(rawURL string) (Extractor, string, error) {
 	return nil, "", nil
 }
 
+type ServiceOption func(*service)
+
+func WithTimeout(timeout time.Duration) ServiceOption {
+	return func(s *service) {
+		if timeout > 0 {
+			s.timeout = timeout
+		}
+	}
+}
+
 func NewService(registry *Registry, universal UniversalExtractor, validator URLValidator, cache Cache, loggers ...*slog.Logger) Service {
-	return &service{registry: registry, universal: universal, validator: validator, cache: cache, logger: logging.FallbackLogger(loggers...)}
+	return NewServiceWithOptions(registry, universal, validator, cache, nil, loggers...)
+}
+
+func NewServiceWithOptions(registry *Registry, universal UniversalExtractor, validator URLValidator, cache Cache, opts []ServiceOption, loggers ...*slog.Logger) Service {
+	svc := &service{registry: registry, universal: universal, validator: validator, cache: cache, logger: logging.FallbackLogger(loggers...), timeout: 30 * time.Second}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(svc)
+		}
+	}
+	return svc
 }
 
 func (s *service) Extract(ctx context.Context, rawURL string, opts ExtractOptions) (*Result, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline && s.timeout > 0 {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		ctx, cancel = context.WithTimeout(ctx, s.timeout)
 		defer cancel()
 	}
 	rawURL = strings.TrimSpace(rawURL)
@@ -233,7 +253,7 @@ func (s *service) log(ctx context.Context, level slog.Level, message string, att
 	if s == nil || s.logger == nil {
 		return
 	}
-	attrs = append([]slog.Attr{slog.String("request_id", middleware.FromContext(ctx))}, attrs...)
+	attrs = append([]slog.Attr{slog.String("request_id", requestctx.RequestID(ctx))}, attrs...)
 	s.logger.LogAttrs(ctx, level, message, attrs...)
 }
 

@@ -31,6 +31,8 @@ type MediaRequest struct {
 	Async     bool   `json:"async,omitempty"`
 	VideoURL  string `json:"video_url,omitempty"`
 	AudioURL  string `json:"audio_url,omitempty"`
+	Referer   string `json:"referer,omitempty"`
+	Origin    string `json:"origin,omitempty"`
 	Auth      struct {
 		Cookie string `json:"cookie,omitempty"`
 	} `json:"auth,omitempty"`
@@ -71,6 +73,8 @@ func normalizeMediaFields(req *MediaRequest) {
 	req.Format = strings.TrimSpace(req.Format)
 	req.VideoURL = strings.TrimSpace(req.VideoURL)
 	req.AudioURL = strings.TrimSpace(req.AudioURL)
+	req.Referer = strings.TrimSpace(req.Referer)
+	req.Origin = strings.TrimSpace(req.Origin)
 	req.Auth.Cookie = strings.TrimSpace(req.Auth.Cookie)
 }
 
@@ -318,7 +322,7 @@ func createAsyncJob(options RouterOptions, extractSvc ExtractService, downloadSv
 			if err := validateMediaRequestURLs(ctx, options.Security.Guard, req.URL, req.VideoURL, req.AudioURL, req.Platform); err != nil {
 				return nil, storage.JobMetadata{}, jobError(err)
 			}
-			mediaReq := MediaRequest{URL: req.URL, Filename: req.Filename, Platform: req.Platform, Quality: req.Quality, UserAgent: req.UserAgent, Format: req.Format, VideoURL: req.VideoURL, AudioURL: req.AudioURL, AudioOnly: req.AudioOnly}
+			mediaReq := MediaRequest{URL: req.URL, Filename: req.Filename, Platform: req.Platform, Quality: req.Quality, UserAgent: req.UserAgent, Format: req.Format, VideoURL: req.VideoURL, AudioURL: req.AudioURL, Referer: req.Referer, Origin: req.Origin, AudioOnly: req.AudioOnly}
 			mediaReq.Auth.Cookie = req.Auth.Cookie
 			result, err := handleSmartDownload(ctx, mediaReq, extractSvc, downloadSvc, convertSvc, mergeSvc, update)
 			if err != nil {

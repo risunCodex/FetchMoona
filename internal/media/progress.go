@@ -41,7 +41,6 @@ func (s *Merger) downloadCandidate(ctx context.Context, pageURL, outputBase stri
 	return &downloadedArtifact{Path: result.FilePath, Method: result.Method}, nil
 }
 
-
 func (s *Merger) preflightCandidate(ctx context.Context, candidate *Candidate, req MergeRequest) error {
 	if candidate == nil || s.downloader == nil || !s.shouldUseDirectCandidate(candidate) {
 		return nil

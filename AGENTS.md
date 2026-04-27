@@ -1,6 +1,6 @@
 # Fetchmoona Agent Guide
 
-This file is for coding agents working in this repository. (v2.2.0)
+This file is for coding agents working in this repository. (v2.3.0)
 It captures the project's build/test commands, API intent, and coding style.
 
 ## Project Summary
@@ -20,10 +20,12 @@ It captures the project's build/test commands, API intent, and coding style.
 
 - `cmd/fetchmoona/` - process entrypoint and wiring.
 - `internal/api/` - HTTP handlers, envelopes, validation, health, async job routing.
+- `internal/api/middleware/` - HTTP-only middleware such as auth, observability, CORS, and rate limiting.
 - `internal/extract/` - shared extract pipeline, normalization, filename generation, cache.
 - `internal/media/` - download, select, merge, convert orchestration.
 - `internal/outbound/` - SSRF guard and outbound HTTP client behavior.
 - `internal/platform/` - native and generic extractor integrations.
+- `internal/requestctx/` - request-scoped context values shared across HTTP, extraction, media, and usage logging.
 - `internal/storage/` - jobs and artifact persistence.
 - `internal/runtime/` - temp root helpers, persistent stats path helpers, and process environment helpers.
 - `docs/` - API, models, examples, errors, config, authentication.
@@ -115,24 +117,28 @@ It captures the project's build/test commands, API intent, and coding style.
 
 ## Authentication
 
-**Authentication has been completely removed from Fetchmoona.**
-
-All API endpoints are now public and do not require any authentication:
-- `/api/v1/*` endpoints are publicly accessible
-- No authentication layer is configured
-- No session management is required
-- All requests are processed without authentication checks
+- Route security split:
+  - `/api/v1/*` can require API key (`X-API-Key`) when `system.settings['fetchmoona.api_key_required']` is `true`
+  - `/api/v1/web/*` requires HMAC web trust headers (`X-DA-Timestamp`, `X-DA-Nonce`, `X-DA-Signature`; optional `X-DA-User-Id`)
+- Health routes (`/health`, `/healthz/live`, `/healthz/ready`) stay unauthenticated.
+- For local dev/integration with DownAria, keep `WEB_SHARED_SECRET` consistent in both services.
 
 ### Configuration
-- Media rate limiting: `MEDIA_RATE_LIMIT`, `MEDIA_RATE_BURST`
+- Route security: `WEB_SHARED_SECRET`, `WEB_SIGNATURE_MAX_AGE`, and `system.settings` key `fetchmoona.api_key_required`
+- Shared database: `DATABASE_URL`
+  - `DATABASE_URL` is the Supabase/Postgres DSN used by both the Fetchmoona API and Telegram bot.
+  - When `DATABASE_URL` points at the DownAria app database, Fetchmoona expects `accounts.api_keys`, `accounts.users`, `accounts.bot_sessions`, `metrics.events`, and `metrics.daily_stats`.
+- Telegram bot:
+  - Bot runtime uses long polling only.
+  - Bot rate limiting uses optional Redis protocol envs `BOT_REDIS_URL` and `BOT_REDIS_PASSWORD`; do not pass Upstash REST URL/TOKEN values to the bot Redis client.
+- Route rate limiting: DB-backed via `public.rate_limit_rules` (managed from DownAria admin); no env-based media/job rate knobs
 - Runtime paths: `FETCHMOONA_TEMP_DIR`, `FETCHMOONA_STATS_DIR`
 - Limits: `MAX_DOWNLOAD_BYTES` (default 892MB), `MAX_OUTPUT_BYTES` (default 892MB)
 - Media tuning: `WORKSPACE_TTL`, `YTDLP_CONCURRENT_FRAGMENTS`
 
 ### Standalone Mode
-- All `/api/v1/*` endpoints are available without authentication
-- No auth configuration is required or processed
-- The service operates in public API mode by default
+- If `fetchmoona.api_key_required=false`, `/api/v1/*` accepts anonymous traffic (channel is still tagged as `api`).
+- `/api/v1/web/*` always remains web-trust protected when enabled in the server pipeline.
 
 ## Health And Diagnostics
 

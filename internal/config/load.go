@@ -54,23 +54,39 @@ func LoadFromEnv() (Config, error) {
 		return Config{}, err
 	}
 
-	mediaRateLimit, err := intEnvOrDefault("MEDIA_RATE_LIMIT", 20)
-	if err != nil {
-		return Config{}, err
-	}
-	mediaRateBurst, err := intEnvOrDefault("MEDIA_RATE_BURST", 20)
-	if err != nil {
-		return Config{}, err
-	}
-	jobRateLimit, err := intEnvOrDefault("JOB_RATE_LIMIT", 50)
-	if err != nil {
-		return Config{}, err
-	}
-	jobRateBurst, err := intEnvOrDefault("JOB_RATE_BURST", 50)
-	if err != nil {
-		return Config{}, err
-	}
 	workspaceTTL, err := durationEnvOrDefault("WORKSPACE_TTL", 30*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+	downloadConcurrency, err := intEnvOrDefault("DOWNLOAD_CONCURRENCY", 8)
+	if err != nil {
+		return Config{}, err
+	}
+	downloadConcurrencySocial, err := intEnvOrDefault("DOWNLOAD_CONCURRENCY_SOCIAL", 2)
+	if err != nil {
+		return Config{}, err
+	}
+	webSigMaxAge, err := durationEnvOrDefault("WEB_SIGNATURE_MAX_AGE", 60*time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+	outboundMaxIdleConns, err := intEnvOrDefault("OUTBOUND_MAX_IDLE_CONNS", 128)
+	if err != nil {
+		return Config{}, err
+	}
+	outboundMaxIdleConnsPerHost, err := intEnvOrDefault("OUTBOUND_MAX_IDLE_CONNS_PER_HOST", 32)
+	if err != nil {
+		return Config{}, err
+	}
+	outboundMaxConnsPerHost, err := intEnvOrDefault("OUTBOUND_MAX_CONNS_PER_HOST", 32)
+	if err != nil {
+		return Config{}, err
+	}
+	outboundIdleConnTimeout, err := durationEnvOrDefault("OUTBOUND_IDLE_CONN_TIMEOUT", 90*time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+	outboundResponseHeaderTimeout, err := durationEnvOrDefault("OUTBOUND_RESPONSE_HEADER_TIMEOUT", 20*time.Second)
 	if err != nil {
 		return Config{}, err
 	}
@@ -106,16 +122,24 @@ func LoadFromEnv() (Config, error) {
 			Format: strings.ToLower(strings.TrimSpace(stringEnvOrDefault("LOG_FORMAT", "json"))),
 		},
 		Outbound: OutboundConfig{
-			BlockedCIDRs: csvEnv("OUTBOUND_BLOCKED_CIDRS"),
-		},
-		RateLimit: RateLimitConfig{
-			MediaRPS:   float64(mediaRateLimit) / 60.0,
-			MediaBurst: mediaRateBurst,
-			JobRPS:     float64(jobRateLimit) / 60.0,
-			JobBurst:   jobRateBurst,
+			BlockedCIDRs:          csvEnv("OUTBOUND_BLOCKED_CIDRS"),
+			MaxIdleConns:          outboundMaxIdleConns,
+			MaxIdleConnsPerHost:   outboundMaxIdleConnsPerHost,
+			MaxConnsPerHost:       outboundMaxConnsPerHost,
+			IdleConnTimeout:       outboundIdleConnTimeout,
+			ResponseHeaderTimeout: outboundResponseHeaderTimeout,
 		},
 		Media: MediaConfig{
-			WorkspaceTTL: workspaceTTL,
+			WorkspaceTTL:              workspaceTTL,
+			DownloadConcurrency:       uint(downloadConcurrency),
+			DownloadConcurrencySocial: uint(downloadConcurrencySocial),
+		},
+		Auth: AuthConfig{
+			WebSharedSecret:    strings.TrimSpace(os.Getenv("WEB_SHARED_SECRET")),
+			WebSignatureMaxAge: webSigMaxAge,
+		},
+		Usage: UsageConfig{
+			PostgresDSN: strings.TrimSpace(os.Getenv("DATABASE_URL")),
 		},
 	}
 	if err := validate(cfg); err != nil {

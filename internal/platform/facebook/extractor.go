@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"fetchmoona/internal/extract"
 	"fetchmoona/internal/outbound"
@@ -84,11 +86,16 @@ type fbMetadata struct {
 }
 
 type rawFormat struct {
-	Quality string
-	URL     string
+	Index     int
+	Quality   string
+	Type      string
+	URL       string
+	Thumbnail string
+	Width     int
+	Height    int
 }
 
-const facebookUserAgent = "Mozilla/5.0 (iPad; CPU OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1"
+const facebookUserAgent = "Mozilla/5.0 (iPad; CPU OS 17_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Mobile/15E148 Safari/604.1"
 
 // NewExtractor creates a new Facebook extractor with the given HTTP client.
 func NewExtractor(client probe.Doer) *Extractor {
@@ -123,10 +130,8 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 		return nil, err
 	}
 	metadata := e.extractMetadata(html, finalURL)
-	formats := e.extractFormats(html)
-	if isFacebookStoryURL(finalURL) {
-		formats = preferStoryFormats(formats)
-	}
+	fbType := detectFBContentType(finalURL)
+	formats := e.extractFormatsForContent(html, finalURL, fbType)
 	if len(formats) == 0 {
 		return nil, extract.WrapCode(extract.KindExtractionFailed, extract.ErrCodeNoMedia, extract.ErrMsgNoMediaFound, false, nil)
 	}
@@ -152,36 +157,83 @@ func buildMediaItems(ctx context.Context, client probe.Doer, formats []rawFormat
 	if len(formats) == 0 {
 		return nil
 	}
-	allImages := true
+	sizes := probeFormatSizes(ctx, client, formats, finalURL)
+	itemsByIndex := map[int]*extract.MediaItem{}
+	order := []int{}
 	for _, format := range formats {
-		if looksLikeVideoURL(format.URL) {
-			allImages = false
-			break
-		}
-	}
-	if allImages {
-		items := make([]extract.MediaItem, 0, len(formats))
-		for i, format := range formats {
-			container, mimeType := extract.ContainerAndMIMEFromURL(format.URL)
-			urlValue := unescapeURL(format.URL)
-			size := probe.SizeWithDoer(ctx, client, urlValue, map[string]string{"Referer": finalURL, "User-Agent": facebookUserAgent})
-			thumbnail := strings.TrimSpace(metadata.Thumbnail)
-			if thumbnail == "" {
-				thumbnail = urlValue
+		formatType := strings.TrimSpace(format.Type)
+		if formatType == "" {
+			if looksLikeVideoURL(format.URL) {
+				formatType = "video"
+			} else {
+				formatType = "image"
 			}
-			items = append(items, extract.MediaItem{Index: i, Type: "image", ThumbnailURL: thumbnail, FileSizeBytes: size, Sources: []extract.MediaSource{{Quality: strings.TrimSpace(format.Quality), URL: urlValue, Referer: finalURL, Origin: extract.SourceOrigin(finalURL), MIMEType: mimeType, Protocol: protocolForFBURL(format.URL), Container: container, FileSizeBytes: size}}})
 		}
-		return items
-	}
-	media := extract.MediaItem{Index: 0, Type: "video", ThumbnailURL: metadata.Thumbnail, Sources: make([]extract.MediaSource, 0, len(formats))}
-	for _, format := range formats {
 		container, mimeType := extract.ContainerAndMIMEFromURL(format.URL)
 		urlValue := unescapeURL(format.URL)
-		size := probe.SizeWithDoer(ctx, client, urlValue, map[string]string{"Referer": finalURL, "User-Agent": facebookUserAgent})
-		media.FileSizeBytes += size
-		media.Sources = append(media.Sources, extract.MediaSource{Quality: strings.TrimSpace(format.Quality), URL: urlValue, Referer: finalURL, Origin: extract.SourceOrigin(finalURL), MIMEType: mimeType, Protocol: protocolForFBURL(format.URL), Container: container, FileSizeBytes: size, HasAudio: true, HasVideo: true, IsProgressive: container == "mp4"})
+		if urlValue == "" {
+			continue
+		}
+		idx := format.Index
+		if _, ok := itemsByIndex[idx]; !ok {
+			thumbnail := strings.TrimSpace(format.Thumbnail)
+			if thumbnail == "" {
+				thumbnail = strings.TrimSpace(metadata.Thumbnail)
+			}
+			if thumbnail == "" && formatType == "image" {
+				thumbnail = urlValue
+			}
+			itemsByIndex[idx] = &extract.MediaItem{Index: idx, Type: formatType, ThumbnailURL: thumbnail, Sources: []extract.MediaSource{}}
+			order = append(order, idx)
+		}
+		size := sizes[urlValue]
+		item := itemsByIndex[idx]
+		item.FileSizeBytes += size
+		item.Sources = append(item.Sources, extract.MediaSource{Quality: strings.TrimSpace(format.Quality), URL: urlValue, Referer: finalURL, Origin: extract.SourceOrigin(finalURL), MIMEType: mimeType, Protocol: protocolForFBURL(format.URL), Container: container, FileSizeBytes: size, Width: format.Width, Height: format.Height, HasAudio: formatType == "video", HasVideo: formatType == "video", IsProgressive: formatType == "video" && container == "mp4"})
 	}
-	return []extract.MediaItem{media}
+	items := make([]extract.MediaItem, 0, len(order))
+	for _, idx := range order {
+		if item := itemsByIndex[idx]; item != nil && len(item.Sources) > 0 {
+			items = append(items, *item)
+		}
+	}
+	return items
+}
+
+func probeFormatSizes(ctx context.Context, client probe.Doer, formats []rawFormat, finalURL string) map[string]int64 {
+	if client == nil || len(formats) == 0 {
+		return nil
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	sizes := make(map[string]int64, len(formats))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 4)
+	for _, format := range formats {
+		urlValue := unescapeURL(format.URL)
+		if urlValue == "" {
+			continue
+		}
+		wg.Add(1)
+		go func(raw string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-probeCtx.Done():
+				return
+			}
+			size := probe.SizeWithDoer(probeCtx, client, raw, map[string]string{"Referer": finalURL, "User-Agent": facebookUserAgent})
+			if size > 0 {
+				mu.Lock()
+				sizes[raw] = size
+				mu.Unlock()
+			}
+		}(urlValue)
+	}
+	wg.Wait()
+	return sizes
 }
 
 func (e *Extractor) fetch(rawURL string, opts extract.ExtractOptions, ctx context.Context) (string, string, error) {
@@ -190,8 +242,12 @@ func (e *Extractor) fetch(rawURL string, opts extract.ExtractOptions, ctx contex
 		return "", "", err
 	}
 	req.Header.Set("User-Agent", facebookUserAgent)
-	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8")
 	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	req.Header.Set("Referer", "https://web.facebook.com/")
+	req.Header.Set("Origin", "https://web.facebook.com")
+	req.Header.Set("DNT", "1")
+	req.Header.Set("Upgrade-Insecure-Requests", "1")
 	if opts.UseAuth && opts.CookieHeader != "" {
 		req.Header.Set("Cookie", opts.CookieHeader)
 	}
@@ -316,9 +372,39 @@ func (e *Extractor) extractMetadata(html, finalURL string) fbMetadata {
 	return m
 }
 
-func (e *Extractor) extractFormats(html string) []rawFormat {
+func (e *Extractor) extractFormatsForContent(html, finalURL string, contentType fbContentType) []rawFormat {
+	seen := map[string]bool{}
+	switch contentType {
+	case fbContentStory:
+		return e.extractStoryFormats(html, seen)
+	case fbContentVideo, fbContentReel:
+		target := findFBTargetBlock(html, extractFBVideoID(finalURL), contentType)
+		formats := e.extractVideoFormats(target, seen)
+		if len(formats) > 0 {
+			return formats
+		}
+		return e.extractImageFormats(html, seen, extractFBPostID(finalURL))
+	case fbContentPost, fbContentGroup, fbContentUnknown:
+		postID := extractFBPostID(finalURL)
+		if strings.Contains(html, "all_subattachments") || strings.Contains(html, "viewer_image") || strings.Contains(html, "photo_image") {
+			formats := e.extractImageFormats(html, seen, postID)
+			if len(formats) > 0 {
+				return formats
+			}
+		}
+		target := findFBTargetBlock(html, postID, contentType)
+		formats := e.extractVideoFormats(target, seen)
+		if len(formats) > 0 {
+			return formats
+		}
+		return e.extractImageFormats(html, seen, postID)
+	default:
+		return e.extractFormats(html)
+	}
+}
+
+func (e *Extractor) extractVideoFormats(fragment string, seenByURL map[string]bool) []rawFormat {
 	formats := []rawFormat{}
-	seenByURL := map[string]bool{}
 	seenByCanonical := map[string]bool{}
 	addFormat := func(quality, raw string) {
 		quality = strings.TrimSpace(quality)
@@ -335,7 +421,7 @@ func (e *Extractor) extractFormats(html string) []rawFormat {
 		}
 		seenByURL[raw] = true
 		seenByCanonical[canonicalKey] = true
-		formats = append(formats, rawFormat{Quality: quality, URL: raw})
+		formats = append(formats, rawFormat{Index: 0, Quality: quality, Type: "video", URL: raw})
 	}
 	for _, pair := range []struct{ quality, pattern string }{
 		{"HD", `"browser_native_hd_url":"(https:[^"]+)"`},
@@ -344,47 +430,156 @@ func (e *Extractor) extractFormats(html string) []rawFormat {
 		{"SD", `"playable_url":"(https:[^"]+)"`},
 		{"HD", `"hd_src":"(https:[^"]+)"`},
 		{"SD", `"sd_src":"(https:[^"]+)"`},
-		{"Original", `"viewer_image":\{"height":\d+,"width":\d+,"uri":"(https:[^"]+)"`},
-		{"Original", `"photo_image":\{"uri":"(https:[^"]+)"`},
-		{"Original", `"preferred_thumbnail":\{"uri":"(https:[^"]+)"`},
-		{"Original", `"(?:previewImage|story_thumbnail|poster_image)":\{"uri":"(https:[^"]+)"`},
 	} {
-		for _, match := range regexp.MustCompile(pair.pattern).FindAllStringSubmatch(html, -1) {
+		for _, match := range regexp.MustCompile(pair.pattern).FindAllStringSubmatch(fragment, -1) {
 			if len(match) > 1 {
 				addFormat(pair.quality, match[1])
 			}
 		}
 	}
 	qualityPattern := regexp.MustCompile(`"progressive_url":"(https:[^"]+\.mp4[^"]*)","failure_reason":null,"metadata":\{"quality":"(HD|SD)"\}`)
-	for _, match := range qualityPattern.FindAllStringSubmatch(html, -1) {
+	for _, match := range qualityPattern.FindAllStringSubmatch(fragment, -1) {
 		if len(match) > 2 {
 			addFormat(match[2], match[1])
 		}
 	}
 	genericPattern := regexp.MustCompile(`"progressive_url":"(https:[^"]+\.mp4[^"]*)"`)
-	for _, match := range genericPattern.FindAllStringSubmatch(html, -1) {
+	for _, match := range genericPattern.FindAllStringSubmatch(fragment, -1) {
 		if len(match) > 1 {
 			addFormat("HD", match[1])
 		}
 	}
 	dashPattern := regexp.MustCompile(`"height":(\d+)[^}]*?"base_url":"(https:[^"]+\.mp4[^"]*)"`)
-	for _, match := range dashPattern.FindAllStringSubmatch(html, -1) {
+	for _, match := range dashPattern.FindAllStringSubmatch(fragment, -1) {
 		if len(match) > 2 {
 			addFormat(match[1]+"p", match[2])
 		}
 	}
-	if len(formats) == 0 {
-		subPattern := regexp.MustCompile(`"all_subattachments":\{[^}]*"nodes":\[(.+?)\]\}`)
-		if subMatch := subPattern.FindStringSubmatch(html); len(subMatch) > 1 {
-			uriPattern := regexp.MustCompile(`"uri":"(https:[^"]+)"`)
-			for i, match := range uriPattern.FindAllStringSubmatch(subMatch[1], -1) {
-				if len(match) > 1 {
-					addFormat(fmt.Sprintf("Image %d", i+1), match[1])
-				}
+	return formats
+}
+
+func (e *Extractor) extractImageFormats(html string, seenByURL map[string]bool, targetPostID string) []rawFormat {
+	formats := []rawFormat{}
+	seenPaths := map[string]bool{}
+	addImage := func(raw string, width, height int) {
+		raw = unescapeURL(raw)
+		if raw == "" || !isValidFBImageURL(raw) || isSkipFBImage(raw) {
+			return
+		}
+		path := canonicalURLForDedup(raw)
+		if seenByURL[raw] || seenPaths[path] {
+			return
+		}
+		seenByURL[raw] = true
+		seenPaths[path] = true
+		formats = append(formats, rawFormat{Index: len(formats), Quality: "Original", Type: "image", URL: raw, Thumbnail: raw, Width: width, Height: height})
+	}
+	block := findFBTargetBlock(html, targetPostID, fbContentPost)
+	if subBlock := extractFBSubattachmentsBlock(block); subBlock != "" {
+		viewerPattern := regexp.MustCompile(`"viewer_image":\{"height":(\d+),"width":(\d+),"uri":"(https:[^"]+)"`)
+		for _, match := range viewerPattern.FindAllStringSubmatch(subBlock, -1) {
+			if len(match) > 3 {
+				height, _ := strconv.Atoi(match[1])
+				width, _ := strconv.Atoi(match[2])
+				addImage(match[3], width, height)
+			}
+		}
+		if len(formats) > 0 {
+			return formats
+		}
+		uriPattern := regexp.MustCompile(`"uri":"(https:[^"]+)"`)
+		for _, match := range uriPattern.FindAllStringSubmatch(subBlock, -1) {
+			if len(match) > 1 {
+				addImage(match[1], 0, 0)
+			}
+		}
+		if len(formats) > 0 {
+			return formats
+		}
+	}
+	viewerPattern := regexp.MustCompile(`"viewer_image":\{"height":(\d+),"width":(\d+),"uri":"(https:[^"]+)"`)
+	for _, match := range viewerPattern.FindAllStringSubmatch(block, -1) {
+		if len(match) > 3 {
+			height, _ := strconv.Atoi(match[1])
+			width, _ := strconv.Atoi(match[2])
+			if height >= 400 && width >= 400 {
+				addImage(match[3], width, height)
 			}
 		}
 	}
+	if len(formats) > 0 {
+		return formats
+	}
+	for _, pattern := range []*regexp.Regexp{
+		regexp.MustCompile(`"photo_image":\{"uri":"(https:[^"]+)"`),
+		regexp.MustCompile(`<link[^>]+rel="preload"[^>]+href="(https:\/\/scontent[^"]+)"`),
+		regexp.MustCompile(`"image":\{"uri":"(https:[^"]+t39\.30808[^"]+)"`),
+		regexp.MustCompile(`https:\/\/scontent[^"'\s<>\\]+t39\.30808-6[^"'\s<>\\]+`),
+	} {
+		for _, match := range pattern.FindAllStringSubmatch(block, -1) {
+			if len(match) > 1 {
+				addImage(match[1], 0, 0)
+			} else if len(match) > 0 {
+				addImage(match[0], 0, 0)
+			}
+		}
+		if len(formats) > 0 {
+			return formats
+		}
+	}
 	return formats
+}
+
+func (e *Extractor) extractStoryFormats(html string, seenByURL map[string]bool) []rawFormat {
+	formats := []rawFormat{}
+	thumbs := extractFBStoryThumbnails(html)
+	add := func(index int, quality, formatType, raw, thumbnail string) {
+		raw = unescapeURL(raw)
+		if raw == "" || seenByURL[raw] {
+			return
+		}
+		seenByURL[raw] = true
+		formats = append(formats, rawFormat{Index: index, Quality: quality, Type: formatType, URL: raw, Thumbnail: thumbnail})
+	}
+	qualityPattern := regexp.MustCompile(`"progressive_url":"(https:[^"]+\.mp4[^"]*)","failure_reason":null,"metadata":\{"quality":"(HD|SD)"\}`)
+	pairs := qualityPattern.FindAllStringSubmatch(html, -1)
+	if len(pairs) > 0 {
+		for i, match := range pairs {
+			if len(match) > 2 {
+				add(i/2, match[2], "video", match[1], thumbnailAt(thumbs, i/2))
+			}
+		}
+		return formats
+	}
+	fallbackPattern := regexp.MustCompile(`"progressive_url":"(https:[^"]+\.mp4[^"]*)"`)
+	for i, match := range fallbackPattern.FindAllStringSubmatch(html, -1) {
+		if len(match) > 1 {
+			quality := "SD"
+			if strings.Contains(strings.ToLower(match[1]), "hd") || strings.Contains(match[1], "720") || strings.Contains(match[1], "1080") {
+				quality = "HD"
+			}
+			add(i, quality, "video", match[1], thumbnailAt(thumbs, i))
+		}
+	}
+	if len(formats) > 0 {
+		return formats
+	}
+	imagePattern := regexp.MustCompile(`https:\/\/scontent[^"'\s<>\\]+t51\.82787[^"'\s<>\\]+\.jpg[^"'\s<>\\]*`)
+	for i, match := range imagePattern.FindAllStringSubmatch(html, -1) {
+		if len(match) > 0 {
+			add(i, "Original", "image", match[0], match[0])
+		}
+	}
+	return formats
+}
+
+func (e *Extractor) extractFormats(html string) []rawFormat {
+	seen := map[string]bool{}
+	formats := e.extractVideoFormats(html, seen)
+	if len(formats) > 0 {
+		return formats
+	}
+	return e.extractImageFormats(html, seen, "")
 }
 
 func preferStoryFormats(formats []rawFormat) []rawFormat {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net/url"
+	"time"
 )
 
 type Kind string
@@ -147,6 +148,7 @@ type service struct {
 	validator URLValidator
 	cache     Cache
 	logger    *slog.Logger
+	timeout   time.Duration
 }
 
 // ResultBuilder provides a fluent interface for building extract.Result consistently

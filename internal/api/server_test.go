@@ -257,3 +257,29 @@ func TestAllRoutesAreRateLimitedByCategory(t *testing.T) {
 	checkLimited(http.MethodGet, "/api/v1/stats", "", http.StatusOK)
 	checkLimited(http.MethodPost, "/api/v1/stats/log", `{"kind":"test"}`, http.StatusBadRequest)
 }
+
+func TestUsageMetadataPreservesBodyForMainDecoder(t *testing.T) {
+	body := `{"url":"https://example.com/file.mp4","platform":"youtube","auth":{"cookie":"session=abc"}}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/download", strings.NewReader(body))
+
+	if got := platformFromBody(req); got != "youtube" {
+		t.Fatalf("platform = %q, want %q", got, "youtube")
+	}
+	if got := firstCookieHeader(req); got != "session=abc" {
+		t.Fatalf("cookie = %q, want %q", got, "session=abc")
+	}
+
+	decoded, err := decodeMediaRequest(req)
+	if err != nil {
+		t.Fatalf("decodeMediaRequest() error = %v", err)
+	}
+	if decoded.URL != "https://example.com/file.mp4" {
+		t.Fatalf("decoded URL = %q", decoded.URL)
+	}
+	if decoded.Platform != "youtube" {
+		t.Fatalf("decoded platform = %q", decoded.Platform)
+	}
+	if decoded.Auth.Cookie != "session=abc" {
+		t.Fatalf("decoded cookie = %q", decoded.Auth.Cookie)
+	}
+}
