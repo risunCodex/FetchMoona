@@ -109,7 +109,16 @@ func NewService(ctx context.Context, dsn string) (UsageService, error) {
 		return &nullService{}, nil
 	}
 
-	pool, err := pgxpool.New(ctx, dsn)
+	config, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("parse usage dsn: %w", err)
+	}
+
+	// Disable prepared statement caching for compatibility with Supabase's transaction-mode pooler.
+	// Prepared statements (SQLSTATE 42P05) are not supported in transaction mode.
+	config.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+
+	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
 		return nil, fmt.Errorf("create usage pool: %w", err)
 	}
@@ -523,7 +532,7 @@ func (s *Service) ensureSchema(ctx context.Context) error {
 	err := s.pool.QueryRow(ctx, `
 		SELECT EXISTS (
 			SELECT FROM information_schema.tables 
-			WHERE table_schema = 'accounts' 
+			WHERE table_schema = 'public' 
 			AND table_name = 'api_keys'
 		)
 	`).Scan(&exists)
