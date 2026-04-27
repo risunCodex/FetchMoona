@@ -26,7 +26,7 @@ func HistoryHandler(userSvc *services.UserService) bot.HandlerFunc {
 
 		rows, err := userSvc.Query(ctx, `
 			SELECT platform, metadata->>'url' as url, status, created_at 
-			FROM metrics.events 
+			FROM public.events 
 			WHERE user_id = $1 AND event_type = 'download'
 			ORDER BY created_at DESC 
 			LIMIT 10

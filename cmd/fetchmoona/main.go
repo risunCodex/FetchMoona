@@ -304,7 +304,7 @@ func newServer(cfg config.Config, d *deps) (*http.Server, error) {
 	if d.usageSvc.APIKeyRequired(context.Background()) {
 		d.logger.Info("api_key_protection_enabled", "api_v1", "/api/v1/*")
 	} else {
-		d.logger.Warn("api_key_protection_disabled", "api_v1", "/api/v1/*", "setting", "system.settings.fetchmoona.api_key_required")
+		d.logger.Warn("api_key_protection_disabled", "api_v1", "/api/v1/*", "setting", "public.settings.fetchmoona.api_key_required")
 	}
 
 	return &http.Server{

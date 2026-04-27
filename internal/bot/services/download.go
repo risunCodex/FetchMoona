@@ -111,7 +111,7 @@ func (s *DownloadService) RecordDownload(ctx context.Context, userSvc *UserServi
 	}
 
 	_, err := userSvc.Exec(ctx, `
-		INSERT INTO metrics.events (user_id, platform, event_type, status, metadata, created_at)
+		INSERT INTO public.events (user_id, platform, event_type, status, metadata, created_at)
 		VALUES ($1, $2, 'download', $3, jsonb_build_object('url', $4), NOW())
 	`, userID, platform, status, url)
 	return err

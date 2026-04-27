@@ -150,7 +150,7 @@ func (s *Service) ValidateAPIKey(ctx context.Context, rawKey string) (apiKeyID, 
 	row := s.pool.QueryRow(
 		ctx,
 		`SELECT id::text, COALESCE(user_id::text, '')
-		 FROM accounts.api_keys
+		 FROM public.api_keys
 		 WHERE key_hash = $1
 		   AND is_active = true
 		   AND revoked_at IS NULL
@@ -163,7 +163,7 @@ func (s *Service) ValidateAPIKey(ctx context.Context, rawKey string) (apiKeyID, 
 		return "", "", ErrInvalidAPIKey
 	}
 
-	_, _ = s.pool.Exec(ctx, `UPDATE accounts.api_keys SET last_used_at = now() WHERE id::text = $1`, apiKeyID)
+	_, _ = s.pool.Exec(ctx, `UPDATE public.api_keys SET last_used_at = now() WHERE id::text = $1`, apiKeyID)
 	return apiKeyID, ownerUserID, nil
 }
 
@@ -305,7 +305,7 @@ func (s *Service) loadUserRateLimitRole(ctx context.Context, userID string) (str
 	err := s.pool.QueryRow(
 		ctx,
 		`SELECT COALESCE(role::text, ''), COALESCE(tier::text, '')
-		 FROM accounts.users
+		 FROM public.users
 		 WHERE id::text = $1
 		 LIMIT 1`,
 		userID,
@@ -326,8 +326,8 @@ func (s *Service) loadAPIKeyRateLimitRole(ctx context.Context, apiKeyID string) 
 	err := s.pool.QueryRow(
 		ctx,
 		`SELECT COALESCE(u.role::text, ''), COALESCE(u.tier::text, '')
-		 FROM accounts.api_keys k
-		 JOIN accounts.users u ON u.id = k.user_id
+		 FROM public.api_keys k
+		 JOIN public.users u ON u.id = k.user_id
 		 WHERE k.id::text = $1
 		   AND k.is_active = true
 		   AND k.revoked_at IS NULL
@@ -413,7 +413,7 @@ func cloneRateLimitRules(input []RateLimitRule) []RateLimitRule {
 
 func (s *Service) loadAPIKeyRequired(ctx context.Context) (bool, error) {
 	var raw string
-	err := s.pool.QueryRow(ctx, `SELECT value #>> '{}' FROM system.settings WHERE key = $1`, apiKeyRequiredSettingKey).Scan(&raw)
+	err := s.pool.QueryRow(ctx, `SELECT value #>> '{}' FROM public.settings WHERE key = $1`, apiKeyRequiredSettingKey).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -459,7 +459,7 @@ func (s *Service) RecordUsage(ctx context.Context, event Event) error {
 	})
 
 	_, err := s.pool.Exec(ctx, `
-INSERT INTO metrics.events (
+INSERT INTO public.events (
 	event_type, platform, user_id, api_key_id, status, duration_ms, file_size, ip_hash, ua_hash, metadata, created_at
 ) VALUES (
 	NULLIF($1,''), NULLIF($2,''), NULLIF($3,'')::uuid, NULLIF($4,'')::uuid, NULLIF($5,''), $6, $7, NULLIF($8,''), NULLIF($9,''), $10, $11
@@ -481,22 +481,22 @@ INSERT INTO metrics.events (
 	}
 
 	_, err = s.pool.Exec(ctx, `
-INSERT INTO metrics.daily_stats (
+INSERT INTO public.daily_stats (
 	date, platform, access_type, extractions, downloads, errors,
 	bytes_total, avg_duration_ms, updated_at
 ) VALUES (
 	$1, NULLIF($2,''), NULLIF($3,''), $4, $5, $6, $7, $8, now()
 )
 ON CONFLICT (date, platform, access_type) DO UPDATE
-SET extractions = metrics.daily_stats.extractions + EXCLUDED.extractions,
-	downloads = metrics.daily_stats.downloads + EXCLUDED.downloads,
-	errors = metrics.daily_stats.errors + EXCLUDED.errors,
-	bytes_total = metrics.daily_stats.bytes_total + EXCLUDED.bytes_total,
+SET extractions = public.daily_stats.extractions + EXCLUDED.extractions,
+	downloads = public.daily_stats.downloads + EXCLUDED.downloads,
+	errors = public.daily_stats.errors + EXCLUDED.errors,
+	bytes_total = public.daily_stats.bytes_total + EXCLUDED.bytes_total,
 	avg_duration_ms = CASE
-		WHEN metrics.daily_stats.avg_duration_ms <= 0 THEN EXCLUDED.avg_duration_ms
-		WHEN EXCLUDED.avg_duration_ms <= 0 THEN metrics.daily_stats.avg_duration_ms
-		ELSE ((metrics.daily_stats.avg_duration_ms * GREATEST(metrics.daily_stats.extractions + metrics.daily_stats.downloads + metrics.daily_stats.errors, 1)) + EXCLUDED.avg_duration_ms) /
-			GREATEST(metrics.daily_stats.extractions + metrics.daily_stats.downloads + metrics.daily_stats.errors + EXCLUDED.extractions + EXCLUDED.downloads + EXCLUDED.errors, 1)
+		WHEN public.daily_stats.avg_duration_ms <= 0 THEN EXCLUDED.avg_duration_ms
+		WHEN EXCLUDED.avg_duration_ms <= 0 THEN public.daily_stats.avg_duration_ms
+		ELSE ((public.daily_stats.avg_duration_ms * GREATEST(public.daily_stats.extractions + public.daily_stats.downloads + public.daily_stats.errors, 1)) + EXCLUDED.avg_duration_ms) /
+			GREATEST(public.daily_stats.extractions + public.daily_stats.downloads + public.daily_stats.errors + EXCLUDED.extractions + EXCLUDED.downloads + EXCLUDED.errors, 1)
 	END,
 	updated_at = now()`,
 		day,
@@ -533,7 +533,7 @@ func (s *Service) ensureSchema(ctx context.Context) error {
 	}
 
 	if !exists {
-		return fmt.Errorf("required table accounts.api_keys not found - please run migrations")
+		return fmt.Errorf("required table public.api_keys not found - please run migrations")
 	}
 
 	return nil

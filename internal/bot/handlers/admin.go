@@ -84,7 +84,7 @@ func VIPHandler(cfg *config.Config, userSvc *services.UserService) bot.HandlerFu
 		expiresAt := time.Now().Add(time.Duration(days) * 24 * time.Hour)
 
 		_, err := userSvc.Exec(ctx, `
-			UPDATE accounts.users 
+			UPDATE public.users 
 			SET tier = 'premium', tier_expires_at = $1 
 			WHERE telegram_id = $2
 		`, expiresAt, targetID)
@@ -124,7 +124,7 @@ func BanHandler(cfg *config.Config, userSvc *services.UserService) bot.HandlerFu
 		targetID, _ := strconv.ParseInt(parts[1], 10, 64)
 
 		_, err := userSvc.Exec(ctx, `
-			UPDATE accounts.users 
+			UPDATE public.users 
 			SET bot_blocked = true 
 			WHERE telegram_id = $1
 		`, targetID)
@@ -166,7 +166,7 @@ func BroadcastHandler(cfg *config.Config, userSvc *services.UserService) bot.Han
 			Text:   i18n.T(lang, "broadcast_start"),
 		})
 
-		rows, err := userSvc.Query(ctx, `SELECT telegram_id FROM accounts.users WHERE bot_blocked = false AND telegram_id IS NOT NULL`)
+		rows, err := userSvc.Query(ctx, `SELECT telegram_id FROM public.users WHERE bot_blocked = false AND telegram_id IS NOT NULL`)
 		if err != nil {
 			b.EditMessageText(ctx, &bot.EditMessageTextParams{
 				ChatID:    update.Message.Chat.ID,

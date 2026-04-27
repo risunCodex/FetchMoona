@@ -37,8 +37,8 @@ func (s *StatsService) GetGlobal(ctx context.Context) (*GlobalStats, error) {
 			COALESCE(AVG(CASE WHEN e.status = 'success' THEN 1.0 ELSE 0.0 END) * 100, 0) as success_rate,
 			COUNT(e.id) FILTER (WHERE e.event_type = 'download' AND e.created_at > NOW() - INTERVAL '1 day') as today_downloads,
 			COUNT(DISTINCT u.id) FILTER (WHERE u.created_at > NOW() - INTERVAL '1 day') as today_users
-		FROM accounts.users u
-		LEFT JOIN metrics.events e ON u.id = e.user_id
+		FROM public.users u
+		LEFT JOIN public.events e ON u.id = e.user_id
 	`).Scan(&stats.TotalUsers, &stats.VIPUsers, &stats.TotalDownloads, &stats.SuccessRate, &stats.TodayDownloads, &stats.TodayUsers)
 
 	return &stats, err

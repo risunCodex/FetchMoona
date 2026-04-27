@@ -31,7 +31,7 @@ func NewReferralService(cfg *config.Config) *ReferralService {
 func (s *ReferralService) GetOrCreateCode(ctx context.Context, userID string) (string, error) {
 	var code string
 	err := s.db.QueryRow(ctx, `
-		SELECT code FROM accounts.referral_codes WHERE created_by = $1 AND is_active = true LIMIT 1
+		SELECT code FROM public.referral_codes WHERE created_by = $1 AND is_active = true LIMIT 1
 	`, userID).Scan(&code)
 
 	if err == nil {
@@ -41,7 +41,7 @@ func (s *ReferralService) GetOrCreateCode(ctx context.Context, userID string) (s
 	// Generate new code
 	code = generateCode()
 	_, err = s.db.Exec(ctx, `
-		INSERT INTO accounts.referral_codes (code, created_by, reward_tier, max_uses, used_count, active, expires_at)
+		INSERT INTO public.referral_codes (code, created_by, reward_tier, max_uses, used_count, active, expires_at)
 		VALUES ($1, $2, 'premium', 999, 0, true, $3)
 	`, code, userID, time.Now().Add(365*24*time.Hour))
 
@@ -51,7 +51,7 @@ func (s *ReferralService) GetOrCreateCode(ctx context.Context, userID string) (s
 func (s *ReferralService) GetStats(ctx context.Context, userID string) (*ReferralStats, error) {
 	var stats ReferralStats
 	err := s.db.QueryRow(ctx, `
-		SELECT code, used_count, max_uses FROM accounts.referral_codes WHERE created_by = $1 AND is_active = true LIMIT 1
+		SELECT code, used_count, max_uses FROM public.referral_codes WHERE created_by = $1 AND is_active = true LIMIT 1
 	`, userID).Scan(&stats.Code, &stats.CurrentUses, &stats.MaxUses)
 	return &stats, err
 }
@@ -64,7 +64,7 @@ func (s *ReferralService) Redeem(ctx context.Context, userID string, code string
 
 	err := s.db.QueryRow(ctx, `
 		SELECT id, max_uses, used_count, reward_tier 
-		FROM accounts.referral_codes 
+		FROM public.referral_codes 
 		WHERE code = $1 AND is_active = true AND (expires_at IS NULL OR expires_at > NOW())
 	`, code).Scan(&codeID, &maxUses, &usedCount, &rewardTier)
 
@@ -79,7 +79,7 @@ func (s *ReferralService) Redeem(ctx context.Context, userID string, code string
 	// Check if user already redeemed
 	var exists bool
 	s.db.QueryRow(ctx, `
-		SELECT EXISTS(SELECT 1 FROM accounts.referral_redemptions WHERE code_id = $1 AND user_id = $2)
+		SELECT EXISTS(SELECT 1 FROM public.referral_redemptions WHERE code_id = $1 AND user_id = $2)
 	`, codeID, userID).Scan(&exists)
 
 	if exists {
@@ -89,12 +89,12 @@ func (s *ReferralService) Redeem(ctx context.Context, userID string, code string
 	// Redeem: update user tier and increment usage
 	_, err = s.db.Exec(ctx, `
 		WITH redemption AS (
-			INSERT INTO accounts.referral_redemptions (code_id, user_id) VALUES ($1, $2)
+			INSERT INTO public.referral_redemptions (code_id, user_id) VALUES ($1, $2)
 		),
 		update_code AS (
-			UPDATE accounts.referral_codes SET used_count = used_count + 1 WHERE id = $1
+			UPDATE public.referral_codes SET used_count = used_count + 1 WHERE id = $1
 		)
-		UPDATE accounts.users 
+		UPDATE public.users 
 		SET tier = $3, tier_expires_at = NOW() + INTERVAL '30 days'
 		WHERE id = $2
 	`, codeID, userID, rewardTier)
