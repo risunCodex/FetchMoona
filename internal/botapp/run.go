@@ -7,6 +7,7 @@ import (
 	"log"
 	"log/slog"
 	"strings"
+	"time"
 
 	botconfig "fetchmoona/internal/bot/config"
 	"fetchmoona/internal/bot/handlers"
@@ -52,16 +53,26 @@ func Run(ctx context.Context, cfg *botconfig.Config) error {
 	}
 
 	// Long polling only: explicitly clear any webhook left from older deployments
-	// before starting getUpdates.
-	if _, err := b.DeleteWebhook(ctx, &bot.DeleteWebhookParams{DropPendingUpdates: false}); err != nil {
-		if isPermanentTelegramStartupError(err) {
-			return fmt.Errorf("%w: %v", ErrPermanentStartFailure, err)
+	// before starting getUpdates. Retry up to 3 times with DropPendingUpdates=true.
+	var deleteErr error
+	for i := 0; i < 3; i++ {
+		_, deleteErr = b.DeleteWebhook(ctx, &bot.DeleteWebhookParams{DropPendingUpdates: true})
+		if deleteErr == nil {
+			slog.Info("bot_webhook_deleted_successfully")
+			break
 		}
-		if isIgnorableDeleteWebhookError(err) {
-			slog.Warn("bot_delete_webhook_failed_continuing", "error", err)
+		if isPermanentTelegramStartupError(deleteErr) {
+			return fmt.Errorf("%w: %v", ErrPermanentStartFailure, deleteErr)
+		}
+		if !isIgnorableDeleteWebhookError(deleteErr) {
+			slog.Warn("bot_delete_webhook_retry", "attempt", i+1, "error", deleteErr)
+			time.Sleep(time.Duration(i+1) * time.Second)
 		} else {
-			return err
+			break
 		}
+	}
+	if deleteErr != nil && !isIgnorableDeleteWebhookError(deleteErr) {
+		slog.Warn("bot_delete_webhook_failed_continuing", "error", deleteErr)
 	}
 
 	b.RegisterHandlerMatchFunc(commandMatch(cfg, "start"), middleware.Logging(authMw.Wrap(handlers.StartHandler(userSvc, refSvc))))
