@@ -11,9 +11,9 @@ import (
 )
 
 var (
-	ErrCodeInvalid      = errors.New("referral_code_invalid")
-	ErrCodeExhausted    = errors.New("referral_code_exhausted")
-	ErrAlreadyRedeemed  = errors.New("referral_already_redeemed")
+	ErrCodeInvalid     = errors.New("referral_code_invalid")
+	ErrCodeExhausted   = errors.New("referral_code_exhausted")
+	ErrAlreadyRedeemed = errors.New("referral_already_redeemed")
 )
 
 type ReferralService struct {

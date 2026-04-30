@@ -3,7 +3,7 @@ package i18n
 import (
 	"fmt"
 
-	"github.com/go-telegram/bot/models"
+	tele "gopkg.in/telebot.v4"
 )
 
 type Lang string
@@ -19,7 +19,7 @@ var translations = map[Lang]map[string]string{
 }
 
 // DetectLang detects language from Telegram user language_code
-func DetectLang(from *models.User) Lang {
+func DetectLang(from *tele.User) Lang {
 	if from != nil && from.LanguageCode == "id" {
 		return ID
 	}

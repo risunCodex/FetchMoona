@@ -133,12 +133,13 @@ It captures the project's build/test commands, API intent, and coding style.
   - If `DATABASE_URL` is set but the core backend schema is absent, backend media routes fail open to anonymous/media-only behavior while bot-specific DB flows can still run.
   - Bot flows use `public.users`, `public.bot_sessions`, `public.referral_codes`, `public.referral_redemptions`, and `public.events`.
 - Telegram bot:
-  - Bot runtime uses long polling only.
-  - `cmd/fetchmoona` auto-starts the bot when `TELEGRAM_BOT_TOKEN` is present, unless `FETCHMOONA_RUN_BOT=false`.
-  - Bot auto-start also requires `DATABASE_URL`.
-  - `FETCHMOONA_RUN_BOT=true` forces combined single-binary startup.
-  - `cmd/bot` is not the preferred production path; keep it as a debug/ops helper unless the bot is intentionally deployed separately.
-  - Bot rate limiting uses optional Redis protocol envs `BOT_REDIS_URL` and `BOT_REDIS_PASSWORD`; do not pass Upstash REST URL/TOKEN values to the bot Redis client.
+	- Bot runtime uses webhook mode in production when `TELEGRAM_WEBHOOK_URL` is configured, and long polling elsewhere.
+	- `cmd/fetchmoona` auto-starts the bot when `TELEGRAM_BOT_TOKEN` is present, unless `FETCHMOONA_RUN_BOT=false`.
+	- Bot auto-start also requires `DATABASE_URL`.
+	- `FETCHMOONA_RUN_BOT=true` forces combined single-binary startup.
+	- `cmd/bot` is not the preferred production path; keep it as a debug/ops helper unless the bot is intentionally deployed separately. It supports polling mode only.
+	- `TELEGRAM_WEBHOOK_SECRET` is optional and should be verified from `X-Telegram-Bot-Api-Secret-Token` when set.
+	- Bot rate limiting uses optional Redis protocol envs `BOT_REDIS_URL` and `BOT_REDIS_PASSWORD`; do not pass Upstash REST URL/TOKEN values to the bot Redis client.
 - Runtime paths: `FETCHMOONA_TEMP_DIR`, `FETCHMOONA_STATS_DIR`
 - Limits: `MAX_DOWNLOAD_BYTES` (default 892MB), `MAX_OUTPUT_BYTES` (default 892MB)
 - Media tuning: `WORKSPACE_TTL`, `YTDLP_CONCURRENT_FRAGMENTS`

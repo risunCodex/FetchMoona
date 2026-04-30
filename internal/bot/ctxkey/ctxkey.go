@@ -1,22 +1,20 @@
 package ctxkey
 
 import (
-	"context"
-
 	"fetchmoona/internal/bot/models"
-)
 
-type contextKey int
+	tele "gopkg.in/telebot.v4"
+)
 
 const (
-	userKey contextKey = iota
+	userKey = "bot_user"
 )
 
-func WithUser(ctx context.Context, u *models.User) context.Context {
-	return context.WithValue(ctx, userKey, u)
+func WithUser(c tele.Context, u *models.User) {
+	c.Set(userKey, u)
 }
 
-func UserFromCtx(ctx context.Context) (*models.User, bool) {
-	u, ok := ctx.Value(userKey).(*models.User)
+func UserFromCtx(c tele.Context) (*models.User, bool) {
+	u, ok := c.Get(userKey).(*models.User)
 	return u, ok
 }

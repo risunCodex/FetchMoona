@@ -2,89 +2,64 @@ package handlers
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"time"
 
 	"fetchmoona/internal/bot/i18n"
 	"fetchmoona/internal/bot/services"
 
-	"github.com/go-telegram/bot"
-	"github.com/go-telegram/bot/models"
+	tele "gopkg.in/telebot.v4"
 )
 
 type CallbackData struct {
-	Action  string `json:"a"`
-	Token   string `json:"t"`
-	URL     string `json:"u"`
-	Quality string `json:"q"`
+	Token   string
+	URL     string
+	Quality string
 }
 
-func CallbackHandler(userSvc *services.UserService, dlSvc *services.DownloadService, rateSvc *services.RateLimitService) bot.HandlerFunc {
-	return func(ctx context.Context, b *bot.Bot, update *models.Update) {
-		if update.CallbackQuery == nil {
-			return
+func CallbackHandler(userSvc *services.UserService, dlSvc *services.DownloadService, rateSvc *services.RateLimitService) tele.HandlerFunc {
+	return func(c tele.Context) error {
+		if c.Callback() == nil {
+			return nil
 		}
 
-		lang := i18n.DetectLang(&update.CallbackQuery.From)
+		lang := i18n.DetectLang(c.Sender())
 
-		var data CallbackData
-		if err := json.Unmarshal([]byte(update.CallbackQuery.Data), &data); err != nil {
-			b.AnswerCallbackQuery(ctx, &bot.AnswerCallbackQueryParams{
-				CallbackQueryID: update.CallbackQuery.ID,
-				Text:            i18n.T(lang, "error_generic"),
-			})
-			return
+		if c.Callback().Unique != "download_quality" {
+			return nil
 		}
+		data := CallbackData{Token: c.Data()}
 
-		user, _ := userSvc.GetOrCreate(ctx, update.CallbackQuery.From.ID, update.CallbackQuery.From.Username)
+		user, _ := userSvc.GetOrCreate(context.Background(), c.Sender().ID, c.Sender().Username)
 		if data.Token != "" {
-			choice, err := userSvc.GetDownloadChoice(ctx, user.TelegramID, data.Token)
+			choice, err := userSvc.GetDownloadChoice(context.Background(), user.TelegramID, data.Token)
 			if err != nil {
-				b.AnswerCallbackQuery(ctx, &bot.AnswerCallbackQueryParams{
-					CallbackQueryID: update.CallbackQuery.ID,
-					Text:            i18n.T(lang, "error_generic"),
-					ShowAlert:       true,
-				})
-				return
+				return c.Respond(&tele.CallbackResponse{Text: i18n.T(lang, "error_generic"), ShowAlert: true})
 			}
 			data.URL = choice.URL
 			data.Quality = choice.Quality
 		}
 
-		// Check rate limit
-		allowed, _, err := rateSvc.Check(ctx, user.TelegramID, user.Tier)
+		allowed, _, err := rateSvc.Check(context.Background(), user.TelegramID, user.Tier)
 		if err == nil && !allowed {
-			b.AnswerCallbackQuery(ctx, &bot.AnswerCallbackQueryParams{
-				CallbackQueryID: update.CallbackQuery.ID,
-				Text:            i18n.T(lang, "limit_reached"),
-				ShowAlert:       true,
-			})
-			return
+			return c.Respond(&tele.CallbackResponse{Text: i18n.T(lang, "limit_reached"), ShowAlert: true})
 		}
 
-		b.AnswerCallbackQuery(ctx, &bot.AnswerCallbackQueryParams{
-			CallbackQueryID: update.CallbackQuery.ID,
-			Text:            i18n.T(lang, "processing"),
-		})
+		if err := c.Respond(&tele.CallbackResponse{Text: i18n.T(lang, "processing")}); err != nil {
+			return err
+		}
 
-		b.EditMessageText(ctx, &bot.EditMessageTextParams{
-			ChatID:    update.CallbackQuery.Message.Message.Chat.ID,
-			MessageID: update.CallbackQuery.Message.Message.ID,
-			Text:      i18n.T(lang, "downloading", data.Quality),
-		})
+		if err := c.Edit(i18n.T(lang, "downloading", data.Quality)); err != nil {
+			return err
+		}
 
-		downloadCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		downloadCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 
 		media, err := dlSvc.Extract(downloadCtx, data.URL)
 		if err != nil {
-			b.EditMessageText(ctx, &bot.EditMessageTextParams{
-				ChatID:    update.CallbackQuery.Message.Message.Chat.ID,
-				MessageID: update.CallbackQuery.Message.Message.ID,
-				Text:      i18n.T(lang, "download_failed", err.Error()),
-			})
-			return
+			_ = c.Edit(i18n.T(lang, "download_failed", err.Error()))
+			return nil
 		}
 
 		var downloadURL string
@@ -104,47 +79,39 @@ func CallbackHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 
 		reader, _, err := dlSvc.Download(downloadCtx, downloadURL)
 		if err != nil {
-			b.EditMessageText(ctx, &bot.EditMessageTextParams{
-				ChatID:    update.CallbackQuery.Message.Message.Chat.ID,
-				MessageID: update.CallbackQuery.Message.Message.ID,
-				Text:      i18n.T(lang, "download_failed", err.Error()),
-			})
-			dlSvc.RecordDownload(ctx, userSvc, user.ID, media.Platform, data.URL, false)
-			return
+			_ = c.Edit(i18n.T(lang, "download_failed", err.Error()))
+			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, data.URL, false)
+			return nil
 		}
 		defer reader.Close()
 
 		caption := i18n.T(lang, "download_success", media.Title, data.Quality)
 
 		var sendErr error
+		fileName := media.Title + ".mp4"
 		if fileSize > 50*1024*1024 {
-			_, sendErr = b.SendDocument(ctx, &bot.SendDocumentParams{
-				ChatID:   update.CallbackQuery.Message.Message.Chat.ID,
-				Document: &models.InputFileUpload{Filename: media.Title + ".mp4", Data: reader},
+			_, sendErr = c.Bot().Send(c.Chat(), &tele.Document{
+				File:     tele.FromReader(reader),
+				FileName: fileName,
 				Caption:  caption,
 			})
 		} else {
-			_, sendErr = b.SendVideo(ctx, &bot.SendVideoParams{
-				ChatID:  update.CallbackQuery.Message.Message.Chat.ID,
-				Video:   &models.InputFileUpload{Filename: media.Title + ".mp4", Data: reader},
-				Caption: caption,
+			_, sendErr = c.Bot().Send(c.Chat(), &tele.Video{
+				File:     tele.FromReader(reader),
+				FileName: fileName,
+				Caption:  caption,
 			})
 		}
 
 		success := sendErr == nil
-		dlSvc.RecordDownload(ctx, userSvc, user.ID, media.Platform, data.URL, success)
+		_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, data.URL, success)
 
-		b.DeleteMessage(ctx, &bot.DeleteMessageParams{
-			ChatID:    update.CallbackQuery.Message.Message.Chat.ID,
-			MessageID: update.CallbackQuery.Message.Message.ID,
-		})
+		_ = c.Delete()
 
 		if !success {
-			b.SendMessage(ctx, &bot.SendMessageParams{
-				ChatID: update.CallbackQuery.Message.Message.Chat.ID,
-				Text:   i18n.T(lang, "send_file_failed"),
-			})
+			return c.Send(i18n.T(lang, "send_file_failed"))
 		}
+		return nil
 	}
 }
 

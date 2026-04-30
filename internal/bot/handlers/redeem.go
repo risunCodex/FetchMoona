@@ -9,30 +9,25 @@ import (
 	"fetchmoona/internal/bot/i18n"
 	"fetchmoona/internal/bot/services"
 
-	"github.com/go-telegram/bot"
-	"github.com/go-telegram/bot/models"
+	tele "gopkg.in/telebot.v4"
 )
 
-func RedeemHandler(userSvc *services.UserService, refSvc *services.ReferralService) bot.HandlerFunc {
-	return func(ctx context.Context, b *bot.Bot, update *models.Update) {
-		lang := i18n.DetectLang(update.Message.From)
-		user, ok := ctxkey.UserFromCtx(ctx)
+func RedeemHandler(userSvc *services.UserService, refSvc *services.ReferralService) tele.HandlerFunc {
+	return func(c tele.Context) error {
+		lang := i18n.DetectLang(c.Sender())
+		user, ok := ctxkey.UserFromCtx(c)
 		if !ok {
-			return
+			return nil
 		}
 
-		parts := strings.Fields(update.Message.Text)
+		parts := strings.Fields(c.Text())
 		if len(parts) < 2 {
-			b.SendMessage(ctx, &bot.SendMessageParams{
-				ChatID: update.Message.Chat.ID,
-				Text:   i18n.T(lang, "redeem_format"),
-			})
-			return
+			return c.Send(i18n.T(lang, "redeem_format"))
 		}
 
 		code := parts[1]
 
-		err := refSvc.Redeem(ctx, user.ID, code)
+		err := refSvc.Redeem(context.Background(), user.ID, code)
 		if err != nil {
 			var text string
 			switch {
@@ -45,16 +40,9 @@ func RedeemHandler(userSvc *services.UserService, refSvc *services.ReferralServi
 			default:
 				text = i18n.T(lang, "error_generic")
 			}
-			b.SendMessage(ctx, &bot.SendMessageParams{
-				ChatID: update.Message.Chat.ID,
-				Text:   text,
-			})
-			return
+			return c.Send(text)
 		}
 
-		b.SendMessage(ctx, &bot.SendMessageParams{
-			ChatID: update.Message.Chat.ID,
-			Text:   i18n.T(lang, "redeem_success"),
-		})
+		return c.Send(i18n.T(lang, "redeem_success"))
 	}
 }

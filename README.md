@@ -46,7 +46,10 @@ go run ./cmd/fetchmoona
 - You can override this behavior with:
   - `FETCHMOONA_RUN_BOT=true` to force bot startup
   - `FETCHMOONA_RUN_BOT=false` to disable bot startup even when bot credentials are present
-- `go run ./cmd/bot` is kept as a standalone helper entrypoint for debugging, troubleshooting, or intentionally separate bot deployments.
+- Delivery mode is resolved automatically:
+  - webhook mode in production-like environments when `TELEGRAM_WEBHOOK_URL` is set
+  - long polling in local/dev when webhook config is absent
+- `go run ./cmd/bot` is kept as a standalone helper entrypoint for debugging, troubleshooting, or intentionally separate bot deployments. It supports polling mode only.
 - For normal Docker and production deployments, prefer `cmd/fetchmoona` and let it own backend + bot lifecycle together.
 - Fetchmoona server still runs without core DB tables for media routes.
 - Telegram bot auto-start still requires both `TELEGRAM_BOT_TOKEN` and `DATABASE_URL`.
@@ -80,7 +83,9 @@ go run ./cmd/fetchmoona
 - when `DATABASE_URL` is configured and the core backend tables are present, Fetchmoona also validates API keys from `public.api_keys`, loads DB-backed route limits from `public.rate_limit_rules`, and records usage analytics into `public.events` plus `public.daily_stats`
 - when the Telegram bot is enabled, it uses the same `DATABASE_URL` for bot state and event history tables
 - Telegram bot-only flows use `public.users`, `public.bot_sessions`, `public.referral_codes`, `public.referral_redemptions`, and `public.events`
-- the Telegram bot runs with long polling and uses `BOT_REDIS_URL`/`BOT_REDIS_PASSWORD` only for optional Redis-backed bot rate limits
+- the Telegram bot uses webhook mode in production when `TELEGRAM_WEBHOOK_URL` is configured, and falls back to long polling elsewhere
+- webhook requests can be protected with `TELEGRAM_WEBHOOK_SECRET` via `X-Telegram-Bot-Api-Secret-Token`
+- `BOT_REDIS_URL`/`BOT_REDIS_PASSWORD` remain optional Redis-backed bot rate limit settings
 
 ## Database Ownership
 

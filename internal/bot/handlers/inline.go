@@ -6,64 +6,34 @@ import (
 	"fetchmoona/internal/bot/i18n"
 	"fetchmoona/internal/bot/services"
 
-	"github.com/go-telegram/bot"
-	"github.com/go-telegram/bot/models"
+	tele "gopkg.in/telebot.v4"
 )
 
-func InlineHandler(dlSvc *services.DownloadService) bot.HandlerFunc {
-	return func(ctx context.Context, b *bot.Bot, update *models.Update) {
-		if update.InlineQuery == nil {
-			return
+func InlineHandler(dlSvc *services.DownloadService) tele.HandlerFunc {
+	return func(c tele.Context) error {
+		queryObj := c.Query()
+		if queryObj == nil {
+			return nil
 		}
 
-		lang := i18n.DetectLang(update.InlineQuery.From)
-		query := update.InlineQuery.Query
+		lang := i18n.DetectLang(c.Sender())
+		query := c.Data()
 
 		if query == "" {
-			b.AnswerInlineQuery(ctx, &bot.AnswerInlineQueryParams{
-				InlineQueryID: update.InlineQuery.ID,
-				Results: []models.InlineQueryResult{
-					&models.InlineQueryResultArticle{
-						ID:    "help",
-						Title: i18n.T(lang, "inline_help_title"),
-						InputMessageContent: models.InputTextMessageContent{
-							MessageText: i18n.T(lang, "inline_help_text"),
-						},
-					},
-				},
-			})
-			return
+			results := tele.Results{&tele.ArticleResult{Title: i18n.T(lang, "inline_help_title"), Text: i18n.T(lang, "inline_help_text")}}
+			results[0].SetResultID("help")
+			return c.Answer(&tele.QueryResponse{Results: results, CacheTime: 60, IsPersonal: true})
 		}
 
-		media, err := dlSvc.Extract(ctx, query)
+		media, err := dlSvc.Extract(context.Background(), query)
 		if err != nil {
-			b.AnswerInlineQuery(ctx, &bot.AnswerInlineQueryParams{
-				InlineQueryID: update.InlineQuery.ID,
-				Results: []models.InlineQueryResult{
-					&models.InlineQueryResultArticle{
-						ID:    "error",
-						Title: i18n.T(lang, "inline_error"),
-						InputMessageContent: models.InputTextMessageContent{
-							MessageText: i18n.T(lang, "inline_error_detail", err.Error()),
-						},
-					},
-				},
-			})
-			return
+			results := tele.Results{&tele.ArticleResult{Title: i18n.T(lang, "inline_error"), Text: i18n.T(lang, "inline_error_detail", err.Error())}}
+			results[0].SetResultID("error")
+			return c.Answer(&tele.QueryResponse{Results: results, CacheTime: 10, IsPersonal: true})
 		}
 
-		b.AnswerInlineQuery(ctx, &bot.AnswerInlineQueryParams{
-			InlineQueryID: update.InlineQuery.ID,
-			Results: []models.InlineQueryResult{
-				&models.InlineQueryResultArticle{
-					ID:          "download",
-					Title:       i18n.T(lang, "btn_download_quality", media.Title),
-					Description: i18n.T(lang, "btn_platform", media.Platform),
-					InputMessageContent: models.InputTextMessageContent{
-						MessageText: query,
-					},
-				},
-			},
-		})
+		results := tele.Results{&tele.ArticleResult{Title: i18n.T(lang, "btn_download_quality", media.Title), Description: i18n.T(lang, "btn_platform", media.Platform), Text: query}}
+		results[0].SetResultID("download")
+		return c.Answer(&tele.QueryResponse{Results: results, CacheTime: 30, IsPersonal: true})
 	}
 }

@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -17,6 +18,7 @@ type Config struct {
 	AdminUsernames []string
 
 	BotUsername string
+	Env         string
 
 	DatabaseURL   string
 	RedisURL      string
@@ -24,21 +26,33 @@ type Config struct {
 
 	FetchmoonaURL string
 	FetchmoonaKey string
+	WebhookURL    string
+	WebhookSecret string
 
 	MaxFileSize     int64
 	DownloadTimeout time.Duration
 	SessionTTL      time.Duration
 }
 
+type DeliveryMode string
+
+const (
+	DeliveryModePolling DeliveryMode = "polling"
+	DeliveryModeWebhook DeliveryMode = "webhook"
+)
+
 func Load() (*Config, error) {
 	cfg := &Config{
 		TelegramToken:   os.Getenv("TELEGRAM_BOT_TOKEN"),
 		BotUsername:     normalizeUsername(os.Getenv("TELEGRAM_BOT_USERNAME")),
+		Env:             strings.TrimSpace(os.Getenv("ENV")),
 		DatabaseURL:     os.Getenv("DATABASE_URL"),
 		RedisURL:        os.Getenv("BOT_REDIS_URL"),
 		RedisPassword:   os.Getenv("BOT_REDIS_PASSWORD"),
 		FetchmoonaURL:   getEnvOrDefault("FETCHMOONA_API_URL", "http://localhost:8080/api/v1"),
 		FetchmoonaKey:   os.Getenv("FETCHMOONA_API_KEY"),
+		WebhookURL:      strings.TrimSpace(os.Getenv("TELEGRAM_WEBHOOK_URL")),
+		WebhookSecret:   strings.TrimSpace(os.Getenv("TELEGRAM_WEBHOOK_SECRET")),
 		MaxFileSize:     getEnvInt64("BOT_MAX_FILE_SIZE_MB", 500) * 1024 * 1024,
 		DownloadTimeout: getEnvDuration("BOT_DOWNLOAD_TIMEOUT", 300*time.Second),
 		SessionTTL:      getEnvDuration("BOT_SESSION_TTL", 30*time.Minute),
@@ -99,7 +113,43 @@ func (c *Config) ValidateBotRuntime() error {
 	if strings.TrimSpace(c.DatabaseURL) == "" {
 		return fmt.Errorf("DATABASE_URL is required for telegram bot runtime")
 	}
+	if c.DeliveryMode() == DeliveryModeWebhook {
+		if c.WebhookURL == "" {
+			return fmt.Errorf("TELEGRAM_WEBHOOK_URL is required for webhook bot runtime")
+		}
+		if _, err := url.ParseRequestURI(c.WebhookURL); err != nil {
+			return fmt.Errorf("TELEGRAM_WEBHOOK_URL is invalid: %w", err)
+		}
+	}
 	return nil
+}
+
+func (c *Config) DeliveryMode() DeliveryMode {
+	if c.WebhookURL != "" && isProductionLike(c.Env) {
+		return DeliveryModeWebhook
+	}
+	return DeliveryModePolling
+}
+
+func (c *Config) WebhookPath() string {
+	if c.WebhookURL == "" {
+		return "/webhook/telegram"
+	}
+	parsed, err := url.Parse(c.WebhookURL)
+	if err != nil || parsed.Path == "" {
+		return "/webhook/telegram"
+	}
+	return parsed.Path
+}
+
+func isProductionLike(env string) bool {
+	if strings.EqualFold(strings.TrimSpace(env), "production") {
+		return true
+	}
+	return strings.TrimSpace(os.Getenv("RAILWAY_ENVIRONMENT")) != "" ||
+		strings.TrimSpace(os.Getenv("RAILWAY_SERVICE_NAME")) != "" ||
+		strings.EqualFold(strings.TrimSpace(os.Getenv("RENDER")), "true") ||
+		strings.TrimSpace(os.Getenv("RENDER_SERVICE_NAME")) != ""
 }
 
 func getEnvOrDefault(key, def string) string {

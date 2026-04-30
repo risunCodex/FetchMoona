@@ -1,17 +1,15 @@
 package handlers
 
 import (
-	"context"
 	"fmt"
 
 	"fetchmoona/internal/bot/i18n"
 
-	"github.com/go-telegram/bot"
-	"github.com/go-telegram/bot/models"
+	tele "gopkg.in/telebot.v4"
 )
 
-func HelpHandler(ctx context.Context, b *bot.Bot, update *models.Update) {
-	lang := i18n.DetectLang(update.Message.From)
+func HelpHandler(c tele.Context) error {
+	lang := i18n.DetectLang(c.Sender())
 
 	msg := fmt.Sprintf(`%s
 
@@ -54,8 +52,5 @@ https://tiktok.com/@user/video/...`,
 		i18n.T(lang, "help_example"),
 	)
 
-	b.SendMessage(ctx, &bot.SendMessageParams{
-		ChatID: update.Message.Chat.ID,
-		Text:   msg,
-	})
+	return c.Send(msg)
 }

@@ -1,22 +1,16 @@
 package handlers
 
 import (
-	"context"
-
 	"fetchmoona/internal/bot/i18n"
 
-	"github.com/go-telegram/bot"
-	"github.com/go-telegram/bot/models"
+	tele "gopkg.in/telebot.v4"
 )
 
-func DefaultHandler(ctx context.Context, b *bot.Bot, update *models.Update) {
-	if update.Message == nil {
-		return
+func DefaultHandler(c tele.Context) error {
+	if c.Message() == nil {
+		return nil
 	}
 
-	lang := i18n.DetectLang(update.Message.From)
-	b.SendMessage(ctx, &bot.SendMessageParams{
-		ChatID: update.Message.Chat.ID,
-		Text:   i18n.T(lang, "default_wip"),
-	})
+	lang := i18n.DetectLang(c.Sender())
+	return c.Send(i18n.T(lang, "default_wip"))
 }

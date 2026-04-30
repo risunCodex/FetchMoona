@@ -7,8 +7,7 @@ import (
 	"fetchmoona/internal/bot/i18n"
 	"fetchmoona/internal/bot/services"
 
-	"github.com/go-telegram/bot"
-	"github.com/go-telegram/bot/models"
+	tele "gopkg.in/telebot.v4"
 )
 
 type Auth struct {
@@ -25,47 +24,37 @@ func (a *Auth) WithRateLimit(rateSvc *services.RateLimitService) *Auth {
 	return a
 }
 
-func (a *Auth) Wrap(handler bot.HandlerFunc) bot.HandlerFunc {
-	return func(ctx context.Context, b *bot.Bot, update *models.Update) {
+func (a *Auth) Wrap(handler tele.HandlerFunc) tele.HandlerFunc {
+	return func(c tele.Context) error {
 		var telegramID int64
 		var username string
 		var chatID int64
 		var lang i18n.Lang
 
-		if update.Message != nil {
-			telegramID = update.Message.From.ID
-			username = update.Message.From.Username
-			chatID = update.Message.Chat.ID
-			lang = i18n.DetectLang(update.Message.From)
-		} else if update.CallbackQuery != nil {
-			telegramID = update.CallbackQuery.From.ID
-			username = update.CallbackQuery.From.Username
-			chatID = update.CallbackQuery.Message.Message.Chat.ID
-			lang = i18n.DetectLang(&update.CallbackQuery.From)
+		if sender := c.Sender(); sender != nil {
+			telegramID = sender.ID
+			username = sender.Username
+			lang = i18n.DetectLang(sender)
+		}
+		if chat := c.Chat(); chat != nil {
+			chatID = chat.ID
 		} else {
-			handler(ctx, b, update)
-			return
+			return handler(c)
 		}
 
-		user, err := a.userSvc.GetOrCreate(ctx, telegramID, username)
+		user, err := a.userSvc.GetOrCreate(context.Background(), telegramID, username)
 		if err != nil {
-			b.SendMessage(ctx, &bot.SendMessageParams{
-				ChatID: chatID,
-				Text:   i18n.T(lang, "error_generic"),
-			})
-			return
+			_, err = c.Bot().Send(&tele.Chat{ID: chatID}, i18n.T(lang, "error_generic"))
+			return err
 		}
 
 		if user.BotBlocked {
-			b.SendMessage(ctx, &bot.SendMessageParams{
-				ChatID: chatID,
-				Text:   i18n.T(lang, "error_banned"),
-			})
-			return
+			_, err = c.Bot().Send(&tele.Chat{ID: chatID}, i18n.T(lang, "error_banned"))
+			return err
 		}
 
-		ctx = ctxkey.WithUser(ctx, user)
+		ctxkey.WithUser(c, user)
 
-		handler(ctx, b, update)
+		return handler(c)
 	}
 }

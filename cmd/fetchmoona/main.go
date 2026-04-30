@@ -49,6 +49,7 @@ type app struct {
 	artifactStore *storage.ArtifactStore
 	usageSvc      usage.UsageService
 	hybridStats   *api.HybridStatsStore
+	botRuntime    *botapp.Runtime
 }
 
 func (a *app) Shutdown(ctx context.Context) error {
@@ -75,6 +76,9 @@ func (a *app) Shutdown(ctx context.Context) error {
 	}
 	if a.hybridStats != nil {
 		a.hybridStats.Close()
+	}
+	if a.botRuntime != nil {
+		a.botRuntime.Close()
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("shutdown errors: %v", errs)
@@ -269,25 +273,54 @@ func main() {
 			}
 			d.logger.Warn("bot_disabled", "reason", "DATABASE_URL missing for bot runtime")
 		} else {
-			go func() {
-				for ctx.Err() == nil {
-					d.logger.Info("bot_starting", "mode", "long_polling")
-					if err := botapp.Run(ctx, botCfg); err != nil && ctx.Err() == nil {
-						if botapp.IsPermanentStartError(err) {
-							d.logger.Error("bot_disabled", "error", err, "reason", "permanent startup failure")
-							return
-						}
-						d.logger.Error("bot_stopped", "error", err, "retry_in", "15s")
+			botRuntime, err := botapp.NewRuntime(ctx, botCfg)
+			if err != nil {
+				if botRequired || botapp.IsPermanentStartError(err) {
+					log.Fatal(err)
+				}
+				d.logger.Warn("bot_disabled", "reason", err)
+			} else {
+				application.botRuntime = botRuntime
+				if botRuntime.DeliveryMode() == botconfig.DeliveryModeWebhook {
+					mux := http.NewServeMux()
+					mux.Handle(botRuntime.WebhookPath(), http.HandlerFunc(botRuntime.HandleWebhook))
+					mux.Handle("/", server.Handler)
+					server.Handler = mux
+					go func() {
 						select {
 						case <-ctx.Done():
 							return
-						case <-time.After(15 * time.Second):
+						case <-time.After(500 * time.Millisecond):
 						}
-						continue
-					}
-					return
+						if err := botRuntime.ConfigureWebhook(); err != nil && ctx.Err() == nil {
+							if botapp.IsPermanentStartError(err) {
+								d.logger.Error("bot_disabled", "error", err, "reason", "permanent webhook setup failure")
+								return
+							}
+							d.logger.Error("bot_webhook_setup_failed", "error", err)
+						}
+					}()
+				} else {
+					go func() {
+						for ctx.Err() == nil {
+							if err := botRuntime.StartPolling(ctx); err != nil && ctx.Err() == nil {
+								if botapp.IsPermanentStartError(err) {
+									d.logger.Error("bot_disabled", "error", err, "reason", "permanent startup failure")
+									return
+								}
+								d.logger.Error("bot_stopped", "error", err, "retry_in", "15s")
+								select {
+								case <-ctx.Done():
+									return
+								case <-time.After(15 * time.Second):
+								}
+								continue
+							}
+							return
+						}
+					}()
 				}
-			}()
+			}
 		}
 	}
 

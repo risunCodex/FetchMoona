@@ -3,32 +3,29 @@ package handlers
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"fetchmoona/internal/bot/ctxkey"
 	"fetchmoona/internal/bot/i18n"
 	"fetchmoona/internal/bot/services"
 
-	"github.com/go-telegram/bot"
-	"github.com/go-telegram/bot/models"
+	tele "gopkg.in/telebot.v4"
 )
 
-func StartHandler(userSvc *services.UserService, refSvc *services.ReferralService) bot.HandlerFunc {
-	return func(ctx context.Context, b *bot.Bot, update *models.Update) {
-		lang := i18n.DetectLang(update.Message.From)
-		user, ok := ctxkey.UserFromCtx(ctx)
+func StartHandler(userSvc *services.UserService, refSvc *services.ReferralService) tele.HandlerFunc {
+	return func(c tele.Context) error {
+		lang := i18n.DetectLang(c.Sender())
+		user, ok := ctxkey.UserFromCtx(c)
 		if !ok {
-			return
+			return nil
 		}
 
-		if len(update.Message.Text) > 7 {
-			code := update.Message.Text[7:]
+		if message := c.Message(); message != nil {
+			code := strings.TrimSpace(message.Payload)
 			if code != "" {
-				err := refSvc.Redeem(ctx, user.ID, code)
+				err := refSvc.Redeem(context.Background(), user.ID, code)
 				if err == nil {
-					b.SendMessage(ctx, &bot.SendMessageParams{
-						ChatID: update.Message.Chat.ID,
-						Text:   i18n.T(lang, "redeem_success"),
-					})
+					_ = c.Send(i18n.T(lang, "redeem_success"))
 				}
 			}
 		}
@@ -49,9 +46,6 @@ func StartHandler(userSvc *services.UserService, refSvc *services.ReferralServic
 			i18n.T(lang, "use_help"),
 		)
 
-		b.SendMessage(ctx, &bot.SendMessageParams{
-			ChatID: update.Message.Chat.ID,
-			Text:   msg,
-		})
+		return c.Send(msg)
 	}
 }

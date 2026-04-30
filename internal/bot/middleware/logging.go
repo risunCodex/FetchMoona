@@ -1,38 +1,37 @@
 package middleware
 
 import (
-	"context"
 	"log"
 	"time"
 
-	"github.com/go-telegram/bot"
-	"github.com/go-telegram/bot/models"
+	tele "gopkg.in/telebot.v4"
 )
 
-func Logging(handler bot.HandlerFunc) bot.HandlerFunc {
-	return func(ctx context.Context, b *bot.Bot, update *models.Update) {
+func Logging(handler tele.HandlerFunc) tele.HandlerFunc {
+	return func(c tele.Context) error {
 		start := time.Now()
 
 		var userID int64
 		var username string
 		var msgType string
 
-		if update.Message != nil {
-			userID = update.Message.From.ID
-			username = update.Message.From.Username
+		if c.Message() != nil {
+			userID = c.Sender().ID
+			username = c.Sender().Username
 			msgType = "message"
-		} else if update.CallbackQuery != nil {
-			userID = update.CallbackQuery.From.ID
-			username = update.CallbackQuery.From.Username
+		} else if c.Callback() != nil {
+			userID = c.Sender().ID
+			username = c.Sender().Username
 			msgType = "callback"
-		} else if update.InlineQuery != nil {
-			userID = update.InlineQuery.From.ID
-			username = update.InlineQuery.From.Username
+		} else if c.Query() != nil {
+			userID = c.Sender().ID
+			username = c.Sender().Username
 			msgType = "inline"
 		}
 
-		handler(ctx, b, update)
+		err := handler(c)
 
 		log.Printf("[%s] user=%d username=%s duration=%v", msgType, userID, username, time.Since(start))
+		return err
 	}
 }

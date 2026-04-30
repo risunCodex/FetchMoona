@@ -36,11 +36,13 @@ postgresql://postgres.<project-ref>:<db-password>@aws-0-<region>.pooler.supabase
 | `BOT_REDIS_PASSWORD` | Optional Redis password when not embedded in `BOT_REDIS_URL` | - |
 | `FETCHMOONA_API_URL` | Bot API base URL | `http://localhost:8080/api/v1` |
 | `FETCHMOONA_API_KEY` | Bot API key when a custom API gateway in front of Fetchmoona requires one | - |
+| `TELEGRAM_WEBHOOK_URL` | Public webhook URL for production bot delivery | - |
+| `TELEGRAM_WEBHOOK_SECRET` | Optional secret validated from `X-Telegram-Bot-Api-Secret-Token` | - |
 | `BOT_MAX_FILE_SIZE_MB` | Bot file size cap | `500` |
 | `BOT_DOWNLOAD_TIMEOUT` | Bot download timeout | `300s` |
 | `BOT_SESSION_TTL` | Bot session TTL | `30m` |
 
-The Telegram bot uses long polling only. `BOT_REDIS_URL` must be a Redis protocol endpoint (`redis://`, `rediss://`, or `host:port`), not an Upstash REST URL.
+The Telegram bot uses webhook mode in production-like environments when `TELEGRAM_WEBHOOK_URL` is set, and long polling otherwise. `BOT_REDIS_URL` must be a Redis protocol endpoint (`redis://`, `rediss://`, or `host:port`), not an Upstash REST URL.
 
 ### HTTP Server Tuning
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"regexp"
 	"time"
 
@@ -12,90 +11,68 @@ import (
 	"fetchmoona/internal/bot/i18n"
 	"fetchmoona/internal/bot/services"
 
-	"github.com/go-telegram/bot"
-	"github.com/go-telegram/bot/models"
+	tele "gopkg.in/telebot.v4"
 )
 
 var urlRegex = regexp.MustCompile(`https?://[^\s]+`)
 
-func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadService, rateSvc *services.RateLimitService) bot.HandlerFunc {
-	return func(ctx context.Context, b *bot.Bot, update *models.Update) {
-		if update.Message == nil || update.Message.Text == "" {
-			return
+func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadService, rateSvc *services.RateLimitService) tele.HandlerFunc {
+	return func(c tele.Context) error {
+		if c.Message() == nil || c.Text() == "" {
+			return nil
 		}
 
-		url := urlRegex.FindString(update.Message.Text)
+		url := urlRegex.FindString(c.Text())
 		if url == "" {
-			return
+			return DefaultHandler(c)
 		}
 
-		lang := i18n.DetectLang(update.Message.From)
-		user, ok := ctxkey.UserFromCtx(ctx)
+		lang := i18n.DetectLang(c.Sender())
+		user, ok := ctxkey.UserFromCtx(c)
 		if !ok {
-			return
+			return nil
 		}
 
-		allowed, _, err := rateSvc.Check(ctx, user.TelegramID, user.Tier)
+		allowed, _, err := rateSvc.Check(context.Background(), user.TelegramID, user.Tier)
 		if err == nil && !allowed {
-			b.SendMessage(ctx, &bot.SendMessageParams{
-				ChatID: update.Message.Chat.ID,
-				Text:   i18n.T(lang, "limit_reached"),
-			})
-			return
+			return c.Send(i18n.T(lang, "limit_reached"))
 		}
 
-		msg, _ := b.SendMessage(ctx, &bot.SendMessageParams{
-			ChatID: update.Message.Chat.ID,
-			Text:   i18n.T(lang, "extracting"),
-		})
+		msg, err := c.Bot().Send(c.Chat(), i18n.T(lang, "extracting"))
+		if err != nil {
+			return err
+		}
 
-		extractCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		extractCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 
 		media, err := dlSvc.Extract(extractCtx, url)
 		if err != nil {
-			b.EditMessageText(ctx, &bot.EditMessageTextParams{
-				ChatID:    update.Message.Chat.ID,
-				MessageID: msg.ID,
-				Text:      i18n.T(lang, "download_failed", err.Error()),
-			})
-			dlSvc.RecordDownload(ctx, userSvc, user.ID, "unknown", url, false)
-			return
+			_, _ = c.Bot().Edit(msg, i18n.T(lang, "download_failed", err.Error()))
+			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, "unknown", url, false)
+			return nil
 		}
 
 		if len(media.Formats) == 0 {
-			b.EditMessageText(ctx, &bot.EditMessageTextParams{
-				ChatID:    update.Message.Chat.ID,
-				MessageID: msg.ID,
-				Text:      i18n.T(lang, "no_formats"),
-			})
-			dlSvc.RecordDownload(ctx, userSvc, user.ID, media.Platform, url, false)
-			return
+			_, _ = c.Bot().Edit(msg, i18n.T(lang, "no_formats"))
+			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, url, false)
+			return nil
 		}
 
-		var buttons [][]models.InlineKeyboardButton
+		markup := &tele.ReplyMarkup{}
+		var rows []tele.Row
 		for _, format := range media.Formats {
 			token := newCallbackToken()
-			if err := userSvc.SaveDownloadChoice(ctx, user.TelegramID, token, url, format.Quality, 30*time.Minute); err != nil {
+			if err := userSvc.SaveDownloadChoice(context.Background(), user.TelegramID, token, url, format.Quality, 30*time.Minute); err != nil {
 				continue
 			}
-			data, _ := json.Marshal(map[string]string{
-				"a": "dl",
-				"t": token,
-			})
-			buttons = append(buttons, []models.InlineKeyboardButton{
-				{Text: i18n.T(lang, "btn_download_quality", format.Quality), CallbackData: string(data)},
-			})
+			button := markup.Data(i18n.T(lang, "btn_download_quality", format.Quality), "download_quality", token)
+			rows = append(rows, markup.Row(button))
 		}
+		markup.Inline(rows...)
 
-		b.EditMessageText(ctx, &bot.EditMessageTextParams{
-			ChatID:    update.Message.Chat.ID,
-			MessageID: msg.ID,
-			Text:      i18n.T(lang, "select_quality", media.Title, media.Platform),
-			ReplyMarkup: &models.InlineKeyboardMarkup{
-				InlineKeyboard: buttons,
-			},
-		})
+		_, err = c.Bot().Edit(msg, i18n.T(lang, "select_quality", media.Title, media.Platform), markup)
+		return err
 	}
 }
 

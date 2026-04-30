@@ -4,37 +4,32 @@ import (
 	"context"
 	"fmt"
 
+	"fetchmoona/internal/bot/config"
 	"fetchmoona/internal/bot/ctxkey"
 	"fetchmoona/internal/bot/i18n"
 	"fetchmoona/internal/bot/services"
 
-	"github.com/go-telegram/bot"
-	"github.com/go-telegram/bot/models"
+	tele "gopkg.in/telebot.v4"
 )
 
-func ReferHandler(userSvc *services.UserService, refSvc *services.ReferralService) bot.HandlerFunc {
-	return func(ctx context.Context, b *bot.Bot, update *models.Update) {
-		lang := i18n.DetectLang(update.Message.From)
-		user, ok := ctxkey.UserFromCtx(ctx)
+func ReferHandler(cfg *config.Config, userSvc *services.UserService, refSvc *services.ReferralService) tele.HandlerFunc {
+	return func(c tele.Context) error {
+		lang := i18n.DetectLang(c.Sender())
+		user, ok := ctxkey.UserFromCtx(c)
 		if !ok {
-			return
+			return nil
 		}
 
-		code, err := refSvc.GetOrCreateCode(ctx, user.ID)
+		code, err := refSvc.GetOrCreateCode(context.Background(), user.ID)
 		if err != nil {
-			b.SendMessage(ctx, &bot.SendMessageParams{
-				ChatID: update.Message.Chat.ID,
-				Text:   i18n.T(lang, "referral_failed"),
-			})
-			return
+			return c.Send(i18n.T(lang, "referral_failed"))
 		}
 
-		stats, _ := refSvc.GetStats(ctx, user.ID)
+		stats, _ := refSvc.GetStats(context.Background(), user.ID)
 
-		me, _ := b.GetMe(ctx)
-		botUsername := "downaria_bot"
-		if me != nil {
-			botUsername = me.Username
+		botUsername := cfg.BotUsername
+		if botUsername == "" {
+			botUsername = "downaria_bot"
 		}
 
 		referralLink := fmt.Sprintf("https://t.me/%s?start=%s", botUsername, code)
@@ -53,9 +48,6 @@ func ReferHandler(userSvc *services.UserService, refSvc *services.ReferralServic
 			i18n.T(lang, "referral_share"),
 		)
 
-		b.SendMessage(ctx, &bot.SendMessageParams{
-			ChatID: update.Message.Chat.ID,
-			Text:   msg,
-		})
+		return c.Send(msg)
 	}
 }
