@@ -65,17 +65,18 @@ func (f *flexibleText) UnmarshalJSON(data []byte) error {
 }
 
 type Media struct {
-	Title        string       `json:"title"`
-	Platform     string       `json:"platform"`
-	Filename     string       `json:"filename"`
-	ThumbnailURL string       `json:"thumbnail_url"`
-	Author       flexibleText `json:"author"`
-	Username     flexibleText `json:"username"`
-	Uploader     flexibleText `json:"uploader"`
-	Channel      flexibleText `json:"channel"`
-	Duration     int          `json:"duration"`
-	Formats      []Format     `json:"formats"`
-	Items        []Item       `json:"media"`
+	Title          string       `json:"title"`
+	Platform       string       `json:"platform"`
+	ExtractProfile string       `json:"extract_profile"`
+	Filename       string       `json:"filename"`
+	ThumbnailURL   string       `json:"thumbnail_url"`
+	Author         flexibleText `json:"author"`
+	Username       flexibleText `json:"username"`
+	Uploader       flexibleText `json:"uploader"`
+	Channel        flexibleText `json:"channel"`
+	Duration       int          `json:"duration"`
+	Formats        []Format     `json:"formats"`
+	Items          []Item       `json:"media"`
 }
 
 type Item struct {
@@ -118,6 +119,11 @@ type SendPolicyDecision struct {
 	AllowUpload bool
 	SizeBytes   int64
 	LimitBytes  int64
+}
+
+var genericTelegramPlatformWhitelist = map[string]struct{}{
+	"pinterest":  {},
+	"soundcloud": {},
 }
 
 func NewDownloadService(cfg *config.Config) *DownloadService {
@@ -239,6 +245,22 @@ func (s *DownloadService) MaxUploadLimit() int64 {
 		return 0
 	}
 	return s.cfg.MaxFileSize
+}
+
+func (s *DownloadService) SupportsTelegramDirect(media *Media) bool {
+	if media == nil {
+		return false
+	}
+	profile := strings.ToLower(strings.TrimSpace(media.ExtractProfile))
+	platform := strings.ToLower(strings.TrimSpace(media.Platform))
+	if profile == "native" {
+		return true
+	}
+	if profile != "generic" {
+		return false
+	}
+	_, ok := genericTelegramPlatformWhitelist[platform]
+	return ok
 }
 
 func (s *DownloadService) CleanupPreparedDownload(prepared *PreparedDownload) {

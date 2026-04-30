@@ -59,6 +59,15 @@ func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, "unknown", url, false)
 			return nil
 		}
+		webFallbackURL := dlSvc.BuildDownAriaFallbackURL(url)
+		if !dlSvc.SupportsTelegramDirect(media) {
+			markup := buildOversizeMarkup(lang, webFallbackURL, url)
+			_ = c.Delete()
+			_ = sendOversizeFallbackCard(c, media, markup)
+			_ = c.Bot().Delete(msg)
+			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, url, false)
+			return nil
+		}
 
 		if len(media.Formats) == 0 && !dlSvc.SupportsAlbum(media) {
 			_, _ = c.Bot().Edit(msg, i18n.T(lang, "no_formats"))
@@ -72,7 +81,6 @@ func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 		if strings.TrimSpace(primary.URL) == "" {
 			primary, _ = choosePrimaryFormat(media)
 		}
-		webFallbackURL := dlSvc.BuildDownAriaFallbackURL(url)
 		prepareCtx, prepareCancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer prepareCancel()
 

@@ -79,6 +79,13 @@ func CallbackHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 			_, _ = c.Bot().Edit(progressMsg, i18n.T(lang, "download_failed", err.Error()))
 			return nil
 		}
+		if !dlSvc.SupportsTelegramDirect(media) {
+			fallbackURL := dlSvc.BuildDownAriaFallbackURL(data.URL)
+			_ = sendOversizeFallbackCard(c, media, buildOversizeMarkup(lang, fallbackURL, data.URL))
+			_ = c.Delete()
+			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, data.URL, false)
+			return nil
+		}
 		prepareCtx, prepareCancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer prepareCancel()
 

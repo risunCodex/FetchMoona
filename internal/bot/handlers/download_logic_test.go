@@ -29,3 +29,25 @@ func TestAlbumExceedsKnownUploadLimitUsesMetadataSize(t *testing.T) {
 		t.Fatal("expected total known album size to short-circuit upload")
 	}
 }
+
+func TestSupportsTelegramDirect(t *testing.T) {
+	dlSvc := services.NewDownloadService(&botconfig.Config{MaxFileSize: 40 * 1024 * 1024})
+
+	tests := []struct {
+		name  string
+		media *services.Media
+		want  bool
+	}{
+		{name: "native platform allowed", media: &services.Media{Platform: "youtube", ExtractProfile: "native"}, want: true},
+		{name: "generic pinterest allowed", media: &services.Media{Platform: "pinterest", ExtractProfile: "generic"}, want: true},
+		{name: "generic soundcloud allowed", media: &services.Media{Platform: "soundcloud", ExtractProfile: "generic"}, want: true},
+		{name: "generic youtube blocked", media: &services.Media{Platform: "youtube", ExtractProfile: "generic"}, want: false},
+		{name: "unknown profile blocked", media: &services.Media{Platform: "pinterest", ExtractProfile: ""}, want: false},
+	}
+
+	for _, tc := range tests {
+		if got := dlSvc.SupportsTelegramDirect(tc.media); got != tc.want {
+			t.Fatalf("%s: SupportsTelegramDirect() = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
