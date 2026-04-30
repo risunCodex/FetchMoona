@@ -28,13 +28,21 @@ type SecurityOptions struct {
 	MaxOutputBytes int64
 }
 
+// StatsStore is the minimal interface consumed by the router and handlers.
+type StatsStore interface {
+	recordVisit(visitorKey string)
+	recordExtraction(amount int64)
+	recordDownload(amount int64)
+	snapshot() statsResponse
+}
+
 type RouterOptions struct {
 	Health                     HealthOptions
 	Security                   SecurityOptions
 	Jobs                       JobService
 	ArtifactStore              ArtifactStore
 	OutboundClient             *outbound.Client
-	Stats                      *statsStore
+	Stats                      StatsStore
 	Usage                      usage.UsageService
 	ReadyFn                    func() bool
 	MediaLimiter               *middleware.RateLimiter

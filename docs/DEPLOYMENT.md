@@ -5,7 +5,7 @@
 - Go 1.21+ (for building from source)
 - yt-dlp binary
 - ffmpeg and ffprobe (for video merging)
-- PostgreSQL 14+ (optional, for API keys and usage tracking)
+- PostgreSQL 14+ (optional, for DB-backed API keys, route limits, usage tracking, and Telegram bot state)
 
 ## Quick Start
 
@@ -86,7 +86,7 @@ CMD ["./fetchmoona"]
 docker build -t fetchmoona:latest .
 docker run -d \
   -p 8080:8080 \
-  -e WEB_SHARED_SECRET=your-secret \
+  -e WEB_SHARED_SECRET=0123456789abcdef0123456789abcdef \
   -e LOG_LEVEL=info \
   --name fetchmoona \
   fetchmoona:latest
@@ -115,7 +115,7 @@ LOG_LEVEL=info
 LOG_FORMAT=json
 YTDLP_BINARY=yt-dlp
 WEB_SHARED_SECRET=<generate-random-secret>
-DATABASE_URL=${{Postgres.DATABASE_URL}}
+DATABASE_URL=${{Postgres.DATABASE_URL}}  # optional for backend DB features; required when Telegram bot is enabled
 ```
 
 ### Deploy
@@ -129,7 +129,6 @@ railway up
 ### Security
 
 - [ ] Change `WEB_SHARED_SECRET` to strong random value
-- [ ] Enable `system.settings['fetchmoona.api_key_required']=true`
 - [ ] Configure `OUTBOUND_BLOCKED_CIDRS` to block private IPs
 - [ ] Use HTTPS reverse proxy (nginx, Caddy, Cloudflare)
 - [ ] Set `LOG_FORMAT=json` for structured logging
@@ -152,8 +151,9 @@ railway up
 
 ### Database
 
-- [ ] Run migrations for `accounts` and `metrics` schemas
-- [ ] Create indexes on `api_keys.key_hash` and `events.created_at`
+- [ ] Run backend core migrations before enabling DB-backed API keys or route limits
+- [ ] Run bot tables if Telegram bot is enabled
+- [ ] Create indexes on `events.created_at`
 - [ ] Set up automated backups
 - [ ] Configure connection pooling
 
@@ -279,7 +279,7 @@ Replace local artifact/job storage with S3-compatible backend:
 
 ### Rate Limit Issues
 
-- Check rate limiter memory growth (fixed in v2.2.1+)
+- Check whether `DATABASE_URL` points at a schema containing `public.api_keys` and `public.rate_limit_rules`
 - Adjust DB rules in `public.rate_limit_rules` (via DownAria admin)
 - Monitor 429 responses
 
@@ -310,9 +310,9 @@ sudo systemctl restart fetchmoona
 
 ```sql
 -- Clean old events (keep 30 days)
-DELETE FROM metrics.events WHERE created_at < now() - interval '30 days';
+DELETE FROM public.events WHERE created_at < now() - interval '30 days';
 
 -- Vacuum
-VACUUM ANALYZE metrics.events;
-VACUUM ANALYZE metrics.daily_stats;
+VACUUM ANALYZE public.events;
+VACUUM ANALYZE public.daily_stats;
 ```

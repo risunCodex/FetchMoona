@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 
 	"fetchmoona/internal/bot/config"
+	"fetchmoona/internal/usage"
 )
 
 type DownloadService struct {
@@ -105,14 +107,15 @@ func (s *DownloadService) Download(ctx context.Context, url string) (io.ReadClos
 }
 
 func (s *DownloadService) RecordDownload(ctx context.Context, userSvc *UserService, userID string, platform, url string, success bool) error {
-	status := "success"
-	if !success {
-		status = "error"
-	}
-
-	_, err := userSvc.Exec(ctx, `
-		INSERT INTO public.events (user_id, platform, event_type, status, metadata, created_at)
-		VALUES ($1, $2, 'download', $3, jsonb_build_object('url', $4), NOW())
-	`, userID, platform, status, url)
-	return err
+	return usage.WriteEvent(ctx, userSvc.DB(), usage.Event{
+		Channel:          "bot",
+		ActorType:        "user",
+		UserID:           userID,
+		Action:           "download",
+		PlatformResolved: platform,
+		Success:          success,
+		Metadata: map[string]any{
+			"url": strings.TrimSpace(url),
+		},
+	})
 }

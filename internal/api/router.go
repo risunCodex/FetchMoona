@@ -24,11 +24,16 @@ type serverContextKey string
 
 const contextKeyResolvedPlatform serverContextKey = "resolved_platform"
 const contextKeyRequestBodyMetadata serverContextKey = "request_body_metadata"
+const contextKeyUsageCapture serverContextKey = "usage_capture"
 const maxUsageMetadataBodyBytes = 1 << 20
 
 type requestBodyMetadata struct {
 	platform string
 	cookie   string
+}
+
+type usageCapture struct {
+	resolvedPlatform string
 }
 
 func NewRouter(logger *slog.Logger, service ExtractService, downloadSvc DownloadService, convertSvc ConvertService, mergeSvc MergeService, options RouterOptions) http.Handler {
@@ -77,8 +82,12 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 				handler(w, r.WithContext(ctx))
 			})
 		}
-		withUsage := func(_ string, platformFromRequest func(*http.Request) string, handler http.Handler) http.Handler {
+		withUsage := func(action string, platformFromRequest func(*http.Request) string, handler http.Handler) http.Handler {
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				capture := &usageCapture{}
+				ctx := middleware.WithRouteAction(r.Context(), action)
+				ctx = context.WithValue(ctx, contextKeyUsageCapture, capture)
+				r = r.WithContext(ctx)
 				r = withRequestBodyMetadata(r)
 				platformRequested := platformFromRequest(r)
 				cookieHeader := strings.TrimSpace(firstCookieHeader(r))
@@ -120,6 +129,9 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 			if err != nil {
 				writeError(w, r, err)
 				return
+			}
+			if capture := usageCaptureFromContext(r.Context()); capture != nil {
+				capture.resolvedPlatform = strings.TrimSpace(result.Platform)
 			}
 			r = r.WithContext(context.WithValue(r.Context(), contextKeyResolvedPlatform, strings.TrimSpace(result.Platform)))
 			statsStore.recordExtraction(1)
@@ -211,7 +223,7 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 				writeError(w, r, err)
 				return
 			}
-			defer os.Remove(result.FilePath)
+			defer os.RemoveAll(filepath.Dir(result.FilePath))
 			statsStore.recordDownload(1)
 			serveFileDownload(w, r, result.FilePath, result.Filename, result.ContentType, result.ContentBytes)
 		})))))
@@ -553,8 +565,18 @@ func noPlatform(_ *http.Request) string {
 }
 
 func resolvedPlatformFromContext(ctx context.Context) string {
+	if capture := usageCaptureFromContext(ctx); capture != nil {
+		if resolved := strings.TrimSpace(capture.resolvedPlatform); resolved != "" {
+			return resolved
+		}
+	}
 	value, _ := ctx.Value(contextKeyResolvedPlatform).(string)
 	return strings.TrimSpace(value)
+}
+
+func usageCaptureFromContext(ctx context.Context) *usageCapture {
+	value, _ := ctx.Value(contextKeyUsageCapture).(*usageCapture)
+	return value
 }
 
 func buildExtractResponse(result *extract.Result) extractResponseData {

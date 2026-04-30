@@ -10,14 +10,14 @@
 | `LOG_LEVEL` | Logging level | `info`, `debug`, `warn`, `error` |
 | `LOG_FORMAT` | Log output format | `pretty`, `json` |
 | `YTDLP_BINARY` | Path to yt-dlp binary | `yt-dlp` or `/usr/local/bin/yt-dlp` |
-| `WEB_SHARED_SECRET` | HMAC secret for web trust | `change-this-shared-secret` |
+| `WEB_SHARED_SECRET` | HMAC secret for web trust | `change-this-shared-secret-32chars` |
 
 ### Authentication
 
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `WEB_SIGNATURE_MAX_AGE` | Max age for HMAC signatures | `60s` |
-| `DATABASE_URL` | Supabase/PostgreSQL DSN for API keys, usage tracking, and Telegram bot state | - |
+| `DATABASE_URL` | Supabase/PostgreSQL DSN for optional DB-backed API keys, route limits, usage analytics, and Telegram bot state | - |
 
 **Example Supabase Transaction Pooler DSN:**
 ```
@@ -35,7 +35,7 @@ postgresql://postgres.<project-ref>:<db-password>@aws-0-<region>.pooler.supabase
 | `BOT_REDIS_URL` | Optional Redis protocol URL or `host:port` for bot rate limits | in-memory |
 | `BOT_REDIS_PASSWORD` | Optional Redis password when not embedded in `BOT_REDIS_URL` | - |
 | `FETCHMOONA_API_URL` | Bot API base URL | `http://localhost:8080/api/v1` |
-| `FETCHMOONA_API_KEY` | Bot API key when API key enforcement is enabled | - |
+| `FETCHMOONA_API_KEY` | Bot API key when a custom API gateway in front of Fetchmoona requires one | - |
 | `BOT_MAX_FILE_SIZE_MB` | Bot file size cap | `500` |
 | `BOT_DOWNLOAD_TIMEOUT` | Bot download timeout | `300s` |
 | `BOT_SESSION_TTL` | Bot session TTL | `30m` |
@@ -96,8 +96,11 @@ Rule fields:
 
 Notes:
 - Identity keying is `api_key_id` (API key caller), `user_id` (trusted web user), otherwise client IP.
-- Rules are managed from DownAria admin panel (`/admin/rate-limits`).
+- `/api/v1/*` only requires `X-API-Key` when `public.settings['fetchmoona.api_key_required']` resolves to `true`.
+- API keys are validated against active rows in `public.api_keys` and inherit rate-limit role from the owning `public.users` row.
+- Rules are managed from DownAria console (`/console/rate-limits`).
 - If no rule matches, requests are allowed.
+- If `DATABASE_URL` is set but the core backend schema is missing, backend auth/usage/rate-limit features fail open to media-only behavior.
 - Fresh schema migrations seed baseline active rules only when `public.rate_limit_rules` is still empty.
 - Current default role labels:
   - `public` (guest / anonymous)
@@ -130,11 +133,13 @@ OUTBOUND_BLOCKED_CIDRS=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
 PORT=8080
 LOG_LEVEL=info
 YTDLP_BINARY=yt-dlp
-WEB_SHARED_SECRET=your-secret-here
+WEB_SHARED_SECRET=0123456789abcdef0123456789abcdef
 DATABASE_URL=postgresql://...
 ```
 
-- Public API protected by API keys
+- Public API routes stay anonymous unless DB setting `fetchmoona.api_key_required` enables API-key enforcement
+- Public `/api/v1/proxy` remains available
+- DB-backed route limits, API-key validation, usage events, and daily stats activate only when `DATABASE_URL` is configured and the core backend tables are present
 - Web routes protected by HMAC from DownAria
 
 ### Development Mode
@@ -145,7 +150,7 @@ PORT=8080
 LOG_LEVEL=debug
 LOG_FORMAT=pretty
 YTDLP_BINARY=yt-dlp
-WEB_SHARED_SECRET=dev-secret
+WEB_SHARED_SECRET=0123456789abcdef0123456789abcdef
 ```
 
 - No API key required
@@ -154,37 +159,18 @@ WEB_SHARED_SECRET=dev-secret
 
 ## Database Schema
 
-When `DATABASE_URL` is configured, Fetchmoona expects:
-
-API key enforcement is controlled by the `system.settings` row:
-
-```sql
-INSERT INTO system.settings (key, value, category, is_sensitive)
-VALUES ('fetchmoona.api_key_required', 'true'::jsonb, 'security', false)
-ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now();
-```
+When `DATABASE_URL` is configured for backend DB features, Fetchmoona expects:
 
 ### Tables
 
-**`accounts.api_keys`**
+**`public.events`**
 ```sql
-CREATE TABLE accounts.api_keys (
-  id UUID PRIMARY KEY,
-  user_id UUID,
-  key_hash TEXT NOT NULL,
-  is_active BOOLEAN DEFAULT true,
-  last_used_at TIMESTAMPTZ,
-  created_at TIMESTAMPTZ DEFAULT now()
-);
-```
-
-**`metrics.events`**
-```sql
-CREATE TABLE metrics.events (
+CREATE TABLE public.events (
   id BIGSERIAL PRIMARY KEY,
   event_type TEXT,
   platform TEXT,
-  user_id TEXT,
+  user_id UUID,
+  api_key_id UUID,
   status TEXT,
   duration_ms BIGINT,
   file_size BIGINT,
@@ -195,21 +181,28 @@ CREATE TABLE metrics.events (
 );
 ```
 
-**`metrics.daily_stats`**
+**Additional backend tables**
 ```sql
-CREATE TABLE metrics.daily_stats (
-  date DATE NOT NULL,
-  platform TEXT NOT NULL,
-  access_type TEXT NOT NULL,
-  extractions BIGINT DEFAULT 0,
-  downloads BIGINT DEFAULT 0,
-  errors BIGINT DEFAULT 0,
-  bytes_total BIGINT DEFAULT 0,
-  avg_duration_ms BIGINT DEFAULT 0,
-  updated_at TIMESTAMPTZ DEFAULT now(),
-  PRIMARY KEY (date, platform, access_type)
-);
+CREATE TABLE public.api_keys (...);
+CREATE TABLE public.settings (...);
+CREATE TABLE public.rate_limit_rules (...);
+CREATE TABLE public.daily_stats (...);
+CREATE TABLE public.system_stats (...);
+CREATE TABLE public.users (...);
 ```
+
+**Bot-only tables**
+```sql
+CREATE TABLE public.bot_sessions (...);
+CREATE TABLE public.referral_codes (...);
+CREATE TABLE public.referral_redemptions (...);
+```
+
+Notes:
+- Server runtime does not require core DB tables for basic media routes, but `DATABASE_URL` enables DB-backed limits and usage analytics.
+- Server runtime does not require core DB tables for basic media routes, but `DATABASE_URL` plus the core backend schema enables DB-backed API-key enforcement, limits, usage events, and daily stats.
+- `public.system_config` is optional and only used when `ENABLE_DB_CONFIG=true`.
+- Bot-only tables: `public.users`, `public.bot_sessions`, `public.referral_codes`, `public.referral_redemptions`, `public.events`.
 
 ## Performance Tuning
 

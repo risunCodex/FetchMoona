@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -59,6 +60,7 @@ type Merger struct {
 	workspaceRoot  string
 	workspaceTTL   time.Duration
 	stop           chan struct{}
+	stopped        sync.Once
 }
 
 type SourceExtractor interface {
@@ -144,9 +146,12 @@ func (s *Merger) evictStaleWorkspaces() {
 }
 
 func (s *Merger) Stop() {
-	if s != nil && s.stop != nil {
-		close(s.stop)
+	if s == nil {
+		return
 	}
+	s.stopped.Do(func() {
+		close(s.stop)
+	})
 }
 
 func (s *Merger) SetWorkspaceTTL(value time.Duration) {

@@ -3,6 +3,7 @@ package middleware
 import (
 	"context"
 
+	"fetchmoona/internal/bot/ctxkey"
 	"fetchmoona/internal/bot/i18n"
 	"fetchmoona/internal/bot/services"
 
@@ -55,7 +56,6 @@ func (a *Auth) Wrap(handler bot.HandlerFunc) bot.HandlerFunc {
 			return
 		}
 
-		// Check if user is banned
 		if user.BotBlocked {
 			b.SendMessage(ctx, &bot.SendMessageParams{
 				ChatID: chatID,
@@ -64,8 +64,7 @@ func (a *Auth) Wrap(handler bot.HandlerFunc) bot.HandlerFunc {
 			return
 		}
 
-		// Store user in context for handlers
-		ctx = context.WithValue(ctx, "user", user)
+		ctx = ctxkey.WithUser(ctx, user)
 
 		handler(ctx, b, update)
 	}

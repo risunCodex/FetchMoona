@@ -13,10 +13,43 @@ import (
 
 	"fetchmoona/internal/api/middleware"
 	"fetchmoona/internal/extract"
+	"fetchmoona/internal/requestctx"
 	"fetchmoona/internal/storage"
+	"fetchmoona/internal/usage"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type stubExtractService struct{ result *extract.Result }
+
+type recordingUsageService struct {
+	events   []usage.Event
+	required bool
+}
+
+func (s *recordingUsageService) Close() {}
+
+func (s *recordingUsageService) Enabled() bool { return true }
+
+func (s *recordingUsageService) Pool() *pgxpool.Pool { return nil }
+
+func (s *recordingUsageService) ValidateAPIKey(ctx context.Context, rawKey string) (string, string, error) {
+	return "", "", nil
+}
+
+func (s *recordingUsageService) APIKeyRequired(ctx context.Context) bool { return s.required }
+
+func (s *recordingUsageService) RecordUsage(ctx context.Context, event usage.Event) error {
+	s.events = append(s.events, event)
+	return nil
+}
+
+func (s *recordingUsageService) RateLimitRules(ctx context.Context) ([]usage.RateLimitRule, error) {
+	return nil, nil
+}
+
+func (s *recordingUsageService) ResolveRateLimitRole(ctx context.Context, actorType, userID, apiKeyID string) (string, error) {
+	return "public", nil
+}
 
 func (s stubExtractService) Extract(ctx context.Context, rawURL string, opts extract.ExtractOptions) (*extract.Result, error) {
 	return s.result, nil
@@ -40,6 +73,80 @@ func TestExtractRouteSuccessEnvelope(t *testing.T) {
 				t.Fatalf("bad envelope: %#v", payload)
 			}
 		})
+	}
+}
+
+func TestExtractRouteRecordsUsageEvent(t *testing.T) {
+	usageSvc := &recordingUsageService{}
+	svc := stubExtractService{result: &extract.Result{SourceURL: "https://example.com/post", Platform: "twitter", ContentType: "video", Media: []extract.MediaItem{{Type: "video", Sources: []extract.MediaSource{{URL: "https://cdn.example.com/a.mp4", FileSizeBytes: 1, HasVideo: true, HasAudio: true, IsProgressive: true}}}}}}
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/extract", strings.NewReader(`{"url":"https://example.com/post","auth":{"cookie":"session=1"}}`))
+	r = r.WithContext(requestctx.WithStartedAt(r.Context(), time.Now().Add(-25*time.Millisecond)))
+	w := httptest.NewRecorder()
+
+	NewMux(nil, svc, nil, nil, nil, RouterOptions{Usage: usageSvc}).ServeHTTP(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d", w.Code)
+	}
+	if len(usageSvc.events) != 1 {
+		t.Fatalf("usage events = %d, want 1", len(usageSvc.events))
+	}
+	event := usageSvc.events[0]
+	if event.Action != "api_extract" {
+		t.Fatalf("action = %q, want %q", event.Action, "api_extract")
+	}
+	if event.Channel != middleware.ChannelAPI {
+		t.Fatalf("channel = %q, want %q", event.Channel, middleware.ChannelAPI)
+	}
+	if event.ActorType != middleware.ActorAnonymous {
+		t.Fatalf("actor_type = %q, want %q", event.ActorType, middleware.ActorAnonymous)
+	}
+	if event.PlatformRequested != "" {
+		t.Fatalf("platform_requested = %q, want empty", event.PlatformRequested)
+	}
+	if event.PlatformResolved != "twitter" {
+		t.Fatalf("platform_resolved = %q, want %q", event.PlatformResolved, "twitter")
+	}
+	if !event.CookieUsed {
+		t.Fatal("expected CookieUsed=true")
+	}
+	if event.HTTPStatus != http.StatusOK {
+		t.Fatalf("status = %d, want %d", event.HTTPStatus, http.StatusOK)
+	}
+	if !event.Success {
+		t.Fatal("expected Success=true")
+	}
+}
+
+func TestExtractRouteRequiresAPIKeyWhenSecurityMiddlewareEnablesIt(t *testing.T) {
+	usageSvc := &recordingUsageService{required: true}
+	svc := stubExtractService{result: &extract.Result{SourceURL: "https://example.com/post", Platform: "twitter", ContentType: "video", Media: []extract.MediaItem{{Type: "video", Sources: []extract.MediaSource{{URL: "https://cdn.example.com/a.mp4", FileSizeBytes: 1, HasVideo: true, HasAudio: true, IsProgressive: true}}}}}}
+	handler := middleware.RouteSecurity(middleware.RouteSecurityOptions{
+		APIKeyRequirement: usageSvc,
+		APIKeyValidator:   usageSvc,
+	})(NewMux(nil, svc, nil, nil, nil, RouterOptions{Usage: usageSvc}))
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/extract", strings.NewReader(`{"url":"https://example.com/post"}`))
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, r)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want %d", w.Code, http.StatusUnauthorized)
+	}
+	var payload struct {
+		Success bool `json:"success"`
+		Error   struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Success || payload.Error.Code != "auth_missing_api_key" {
+		t.Fatalf("bad error payload: %#v", payload)
+	}
+	if len(usageSvc.events) != 0 {
+		t.Fatalf("usage events = %d, want 0", len(usageSvc.events))
 	}
 }
 

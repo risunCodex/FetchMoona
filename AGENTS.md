@@ -18,7 +18,9 @@ It captures the project's build/test commands, API intent, and coding style.
 
 ## Repo Layout
 
-- `cmd/fetchmoona/` - process entrypoint and wiring.
+- `cmd/fetchmoona/` - primary production entrypoint and wiring.
+- `cmd/fetchmoona/` can run backend-only or backend + Telegram bot in one process.
+- `cmd/bot/` - standalone helper entrypoint for debugging or intentionally separate bot deployments.
 - `internal/api/` - HTTP handlers, envelopes, validation, health, async job routing.
 - `internal/api/middleware/` - HTTP-only middleware such as auth, observability, CORS, and rate limiting.
 - `internal/extract/` - shared extract pipeline, normalization, filename generation, cache.
@@ -118,26 +120,32 @@ It captures the project's build/test commands, API intent, and coding style.
 ## Authentication
 
 - Route security split:
-  - `/api/v1/*` can require API key (`X-API-Key`) when `system.settings['fetchmoona.api_key_required']` is `true`
+  - `/api/v1/*` is anonymous in media-only mode
   - `/api/v1/web/*` requires HMAC web trust headers (`X-DA-Timestamp`, `X-DA-Nonce`, `X-DA-Signature`; optional `X-DA-User-Id`)
 - Health routes (`/health`, `/healthz/live`, `/healthz/ready`) stay unauthenticated.
 - For local dev/integration with DownAria, keep `WEB_SHARED_SECRET` consistent in both services.
 
 ### Configuration
-- Route security: `WEB_SHARED_SECRET`, `WEB_SIGNATURE_MAX_AGE`, and `system.settings` key `fetchmoona.api_key_required`
+- Route security: `WEB_SHARED_SECRET` and `WEB_SIGNATURE_MAX_AGE`
 - Shared database: `DATABASE_URL`
-  - `DATABASE_URL` is the Supabase/Postgres DSN used by both the Fetchmoona API and Telegram bot.
-  - When `DATABASE_URL` points at the DownAria app database, Fetchmoona expects `accounts.api_keys`, `accounts.users`, `accounts.bot_sessions`, `metrics.events`, and `metrics.daily_stats`.
+  - Media server runtime does not require core DB tables for extract/download/merge/convert.
+  - When `DATABASE_URL` and the core backend tables are present, runtime also enables DB-backed API-key validation from `public.api_keys`, dynamic API-key requirement from `public.settings['fetchmoona.api_key_required']`, DB route limits from `public.rate_limit_rules`, usage events in `public.events`, daily rollups in `public.daily_stats`, and user/tier lookup from `public.users`.
+  - If `DATABASE_URL` is set but the core backend schema is absent, backend media routes fail open to anonymous/media-only behavior while bot-specific DB flows can still run.
+  - Bot flows use `public.users`, `public.bot_sessions`, `public.referral_codes`, `public.referral_redemptions`, and `public.events`.
 - Telegram bot:
   - Bot runtime uses long polling only.
+  - `cmd/fetchmoona` auto-starts the bot when `TELEGRAM_BOT_TOKEN` is present, unless `FETCHMOONA_RUN_BOT=false`.
+  - Bot auto-start also requires `DATABASE_URL`.
+  - `FETCHMOONA_RUN_BOT=true` forces combined single-binary startup.
+  - `cmd/bot` is not the preferred production path; keep it as a debug/ops helper unless the bot is intentionally deployed separately.
   - Bot rate limiting uses optional Redis protocol envs `BOT_REDIS_URL` and `BOT_REDIS_PASSWORD`; do not pass Upstash REST URL/TOKEN values to the bot Redis client.
-- Route rate limiting: DB-backed via `public.rate_limit_rules` (managed from DownAria admin); no env-based media/job rate knobs
 - Runtime paths: `FETCHMOONA_TEMP_DIR`, `FETCHMOONA_STATS_DIR`
 - Limits: `MAX_DOWNLOAD_BYTES` (default 892MB), `MAX_OUTPUT_BYTES` (default 892MB)
 - Media tuning: `WORKSPACE_TTL`, `YTDLP_CONCURRENT_FRAGMENTS`
 
 ### Standalone Mode
-- If `fetchmoona.api_key_required=false`, `/api/v1/*` accepts anonymous traffic (channel is still tagged as `api`).
+- `/api/v1/*` accepts anonymous traffic in media-only mode.
+- `/api/v1/*` switches to `X-API-Key` enforcement only when `public.settings['fetchmoona.api_key_required']` resolves true through the DB-backed usage service.
 - `/api/v1/web/*` always remains web-trust protected when enabled in the server pipeline.
 
 ## Health And Diagnostics

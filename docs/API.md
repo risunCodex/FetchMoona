@@ -16,13 +16,15 @@ http://localhost:8080
 
 ### Web Mode (HMAC)
 Protected routes under `/api/v1/web/*` require HMAC signature headers from DownAria frontend:
-- `X-Signature`: HMAC-SHA256 signature
-- `X-Timestamp`: Unix timestamp (must be within `WEB_SIGNATURE_MAX_AGE`)
+- `X-DA-Timestamp`: Unix timestamp (must be within `WEB_SIGNATURE_MAX_AGE`)
+- `X-DA-Nonce`: unique nonce per request
+- `X-DA-Signature`: HMAC-SHA256 signature
+- `X-DA-User-Id`: optional trusted user id
 
-### API Key Mode
-When `system.settings['fetchmoona.api_key_required']` is `true`, routes under `/api/v1/*` require:
-- Header: `X-API-Key: <api-key>`
-- API keys validated against PostgreSQL `accounts.api_keys` table
+### Public API Mode
+Routes under `/api/v1/*` are anonymous by default.
+When `DATABASE_URL` is configured and `public.settings['fetchmoona.api_key_required']` is true, `/api/v1/*` requires `X-API-Key` validated against `public.api_keys`.
+Trusted frontend routes under `/api/v1/web/*` still use HMAC validation.
 
 ## Endpoints
 
@@ -35,8 +37,11 @@ GET /health
 **Response:**
 ```json
 {
-  "status": "ok",
-  "version": "2.2.0"
+  "success": true,
+  "response_time_ms": 1,
+  "data": {
+    "status": "ok"
+  }
 }
 ```
 
@@ -51,26 +56,40 @@ Content-Type: application/json
 ```json
 {
   "url": "https://youtube.com/watch?v=...",
-  "cookie": "optional-cookie-header"
+  "auth": {
+    "cookie": "optional-cookie-header"
+  }
 }
 ```
 
 **Response (200 OK):**
 ```json
 {
-  "platform": "youtube",
-  "title": "Video Title",
-  "thumbnail": "https://...",
-  "duration": 180,
-  "formats": [
-    {
-      "id": "22",
-      "quality": "720p",
-      "ext": "mp4",
-      "filesize": 12345678,
-      "url": "https://..."
-    }
-  ]
+  "success": true,
+  "response_time_ms": 12,
+  "data": {
+    "url": "https://youtube.com/watch?v=...",
+    "platform": "youtube",
+    "content_type": "video",
+    "title": "Video Title",
+    "thumbnail_url": "https://...",
+    "media": [
+      {
+        "index": 0,
+        "type": "video",
+        "sources": [
+          {
+            "quality": "720p",
+            "url": "https://...",
+            "mime_type": "video/mp4",
+            "file_size_bytes": 12345678,
+            "is_progressive": true,
+            "needs_merge": false
+          }
+        ]
+      }
+    ]
+  }
 }
 ```
 
@@ -85,9 +104,9 @@ Content-Type: application/json
 ```json
 {
   "url": "https://youtube.com/watch?v=...",
-  "quality": "720p",
-  "format": "mp4",
-  "cookie": "optional-cookie-header"
+  "auth": {
+    "cookie": "optional-cookie-header"
+  }
 }
 ```
 
@@ -97,8 +116,17 @@ Binary file stream with `Content-Disposition: attachment; filename="..."`
 **Response (202 Accepted - Async Job):**
 ```json
 {
-  "job_id": "abc123",
-  "status": "processing"
+  "success": true,
+  "response_time_ms": 3,
+  "data": {
+    "mode": "async",
+    "job": {
+      "id": "abc123",
+      "state": "queued",
+      "status_url": "/api/v1/jobs/abc123",
+      "artifact_url": "/api/v1/jobs/abc123/artifact"
+    }
+  }
 }
 ```
 
@@ -111,17 +139,21 @@ GET /api/v1/jobs/{job_id}
 **Response:**
 ```json
 {
-  "id": "abc123",
-  "state": "completed",
-  "progress": 100,
-  "artifact_url": "/api/v1/artifacts/abc123"
+  "success": true,
+  "response_time_ms": 2,
+  "data": {
+    "id": "abc123",
+    "state": "completed",
+    "artifact_url": "/api/v1/jobs/abc123/artifact",
+    "status_url": "/api/v1/jobs/abc123"
+  }
 }
 ```
 
 ### Download Artifact
 
 ```http
-GET /api/v1/artifacts/{artifact_id}
+GET /api/v1/jobs/{job_id}/artifact
 ```
 
 **Response:**
@@ -138,15 +170,14 @@ Streams media from external URL with SSRF protection.
 ## Rate Limits
 
 - Rate limits are loaded from PostgreSQL table `public.rate_limit_rules`.
-- Match key uses route pattern + optional role (`public`, `user`, `api_key`).
+- Match key uses route pattern + resolved role (`public`, `user`, `premium`, `premium_plus`, `admin`).
+- API-key callers resolve role from the owning `public.users` row and admins bypass DB rate limits.
 - Rules are managed from DownAria admin rate-limit page.
 - When no rule matches a route/role, request is allowed.
 
 **Rate limit response (429):**
-```json
-{
-  "error": "rate limit exceeded"
-}
+```text
+rate limit exceeded
 ```
 
 Headers:
@@ -158,9 +189,15 @@ All errors follow this format:
 
 ```json
 {
-  "error": "human_readable_message",
-  "code": "error_code",
-  "retryable": false
+  "success": false,
+  "response_time_ms": 4,
+  "error": {
+    "kind": "invalid_input",
+    "code": "error_code",
+    "message": "human_readable_message",
+    "retryable": false,
+    "request_id": "req_123"
+  }
 }
 ```
 

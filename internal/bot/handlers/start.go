@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"fetchmoona/internal/bot/ctxkey"
 	"fetchmoona/internal/bot/i18n"
 	"fetchmoona/internal/bot/services"
 
@@ -14,9 +15,11 @@ import (
 func StartHandler(userSvc *services.UserService, refSvc *services.ReferralService) bot.HandlerFunc {
 	return func(ctx context.Context, b *bot.Bot, update *models.Update) {
 		lang := i18n.DetectLang(update.Message.From)
-		user, _ := userSvc.GetOrCreate(ctx, update.Message.From.ID, update.Message.From.Username)
+		user, ok := ctxkey.UserFromCtx(ctx)
+		if !ok {
+			return
+		}
 
-		// Check for referral code in /start command
 		if len(update.Message.Text) > 7 {
 			code := update.Message.Text[7:]
 			if code != "" {

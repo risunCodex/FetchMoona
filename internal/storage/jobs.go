@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,17 +32,21 @@ type JobError struct {
 }
 
 type Job struct {
-	ID              string    `json:"id"`
-	Type            string    `json:"type"`
-	State           string    `json:"state"`
-	CreatedAt       time.Time `json:"created_at"`
-	StartedAt       time.Time `json:"started_at,omitempty"`
-	UpdatedAt       time.Time `json:"updated_at"`
-	Message         string    `json:"message,omitempty"`
-	Progress        int       `json:"progress,omitempty"` // 0-100
-	SelectedFormats []string  `json:"selected_formats,omitempty"`
-	Artifact        *Artifact `json:"artifact,omitempty"`
-	Error           *JobError `json:"error,omitempty"`
+	ID              string     `json:"id"`
+	Type            string     `json:"type"`
+	State           string     `json:"state"`
+	CreatedAt       time.Time  `json:"created_at"`
+	StartedAt       time.Time  `json:"started_at,omitempty"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+	Message         string     `json:"message,omitempty"`
+	Progress        int        `json:"progress,omitempty"` // 0-100
+	SelectedFormats []string   `json:"selected_formats,omitempty"`
+	Artifact        *Artifact  `json:"artifact,omitempty"`
+	Error           *JobError  `json:"error,omitempty"`
+	// Orphan detection fields
+	ActiveSince   *time.Time `json:"active_since,omitempty"`
+	InstanceID    string     `json:"instance_id,omitempty"`
+	LastHeartbeat *time.Time `json:"last_heartbeat,omitempty"`
 }
 
 type JobMetadata struct {
@@ -52,6 +57,7 @@ type JobManager struct {
 	dir        string
 	artifacts  *ArtifactStore
 	jobTimeout time.Duration
+	instanceID string
 	mu         sync.Mutex
 	fileMu     sync.Mutex
 	active     map[string]time.Time
@@ -82,10 +88,15 @@ func NewJobManager(dir string, artifactStore *ArtifactStore, jobTimeout time.Dur
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("create job dir: %w", err)
 	}
+	instanceID, _ := os.Hostname()
+	if instanceID == "" {
+		instanceID = fmt.Sprintf("instance-%d", time.Now().UnixNano())
+	}
 	m := &JobManager{
 		dir:        dir,
 		artifacts:  artifactStore,
 		jobTimeout: jobTimeout,
+		instanceID: instanceID,
 		active:     map[string]time.Time{},
 		cancels:    map[string]context.CancelFunc{},
 		semaphore:  make(chan struct{}, maxConcurrent),
@@ -103,6 +114,7 @@ func NewJobManager(dir string, artifactStore *ArtifactStore, jobTimeout time.Dur
 			}
 		}
 	}()
+	go m.orphanDetector()
 	return m, nil
 }
 
@@ -151,7 +163,9 @@ func (m *JobManager) run(job *Job, runner JobRunner) {
 			job.State = StateFailed
 			job.Error = &JobError{Code: "job_panic", Message: fmt.Sprintf("job panicked: %v", recovered)}
 			job.UpdatedAt = time.Now().UTC()
-			_ = m.save(job)
+			if err := m.save(job); err != nil {
+				slog.Error("job_save_failed", "job_id", job.ID, "state", job.State, "error", err)
+			}
 		}
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), m.jobTimeout)
@@ -182,11 +196,40 @@ func (m *JobManager) run(job *Job, runner JobRunner) {
 			job.Progress = u.Progress
 		}
 		job.UpdatedAt = time.Now().UTC()
-		_ = m.save(job)
+		if err := m.save(job); err != nil {
+			slog.Error("job_save_failed", "job_id", job.ID, "state", job.State, "error", err)
+		}
 	}
 	job.StartedAt = time.Now().UTC()
+	now := time.Now().UTC()
+	job.ActiveSince = &now
+	job.InstanceID = m.instanceID
+	job.LastHeartbeat = &now
 	update(JobUpdate{State: stageForType(job.Type)})
+
+	// Heartbeat: update last_heartbeat every 30 s while the job runs.
+	hbDone := make(chan struct{})
+	go func() {
+		t := time.NewTicker(30 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-t.C:
+				ts := time.Now().UTC()
+				job.LastHeartbeat = &ts
+				if err := m.save(job); err != nil {
+					slog.Warn("heartbeat_save_failed", "job_id", job.ID, "error", err)
+				}
+			case <-hbDone:
+				return
+			case <-m.done:
+				return
+			}
+		}
+	}()
+
 	artifact, meta, jobErr := runner(ctx, update)
+	close(hbDone)
 	m.mu.Lock()
 	delete(m.active, job.ID)
 	delete(m.cancels, job.ID)
@@ -196,19 +239,25 @@ func (m *JobManager) run(job *Job, runner JobRunner) {
 	if ctx.Err() == context.Canceled {
 		job.State = StateCancelled
 		job.Error = &JobError{Code: "job_cancelled", Message: "job was cancelled"}
-		_ = m.save(job)
+		if err := m.save(job); err != nil {
+			slog.Error("job_save_failed", "job_id", job.ID, "state", job.State, "error", err)
+		}
 		return
 	}
 	if jobErr != nil {
 		job.State = StateFailed
 		job.Error = jobErr
-		_ = m.save(job)
+		if err := m.save(job); err != nil {
+			slog.Error("job_save_failed", "job_id", job.ID, "state", job.State, "error", err)
+		}
 		return
 	}
 	job.State = StateCompleted
 	job.Artifact = artifact
 	job.Error = nil
-	_ = m.save(job)
+	if err := m.save(job); err != nil {
+		slog.Error("job_save_failed", "job_id", job.ID, "state", job.State, "error", err)
+	}
 }
 
 func (m *JobManager) Cancel(ctx context.Context, id string) error {
@@ -258,7 +307,9 @@ func (m *JobManager) Get(id string) (*Job, error) {
 			job.State = StateExpired
 			job.Artifact = nil
 			job.UpdatedAt = time.Now().UTC()
-			_ = m.save(job)
+			if err := m.save(job); err != nil {
+				slog.Error("job_save_failed", "job_id", job.ID, "state", job.State, "error", err)
+			}
 		} else {
 			job.Artifact = artifact
 		}
@@ -325,7 +376,78 @@ func (m *JobManager) cleanupStuckJobs(maxDuration time.Duration) {
 			job.State = StateFailed
 			job.Error = &JobError{Code: "job_timeout", Message: "job exceeded maximum duration"}
 			job.UpdatedAt = time.Now().UTC()
-			_ = m.save(job)
+			if err := m.save(job); err != nil {
+				slog.Error("job_save_failed", "job_id", job.ID, "state", job.State, "error", err)
+			}
+		}
+	}
+}
+
+// orphanDetector runs every minute and marks running jobs as failed if:
+//   - active_since is older than 35 minutes (job started but never finished), AND
+//   - last_heartbeat is older than 2 minutes (instance is no longer alive)
+//
+// This recovers jobs left in a running state after a server crash/restart.
+func (m *JobManager) orphanDetector() {
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-t.C:
+			m.detectOrphans()
+		case <-m.done:
+			return
+		}
+	}
+}
+
+func (m *JobManager) detectOrphans() {
+	entries, err := os.ReadDir(m.dir)
+	if err != nil {
+		slog.Error("orphan_detector_readdir", "error", err)
+		return
+	}
+	now := time.Now().UTC()
+	activeSinceCutoff := now.Add(-35 * time.Minute)
+	heartbeatCutoff := now.Add(-2 * time.Minute)
+
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		id := strings.TrimSuffix(e.Name(), ".json")
+
+		// Skip jobs this instance is actively running.
+		m.mu.Lock()
+		_, isActive := m.active[id]
+		m.mu.Unlock()
+		if isActive {
+			continue
+		}
+
+		job, err := m.read(id)
+		if err != nil {
+			continue
+		}
+		// Only inspect jobs stuck in a running-like state.
+		switch job.State {
+		case StatePending, StateDownloading, StateMerging, StateConverting:
+		default:
+			continue
+		}
+		if job.ActiveSince == nil || job.LastHeartbeat == nil {
+			continue
+		}
+		if job.ActiveSince.Before(activeSinceCutoff) && job.LastHeartbeat.Before(heartbeatCutoff) {
+			job.State = StateFailed
+			job.Error = &JobError{Code: "job_orphaned", Message: "job orphaned: server restarted or crashed"}
+			job.UpdatedAt = now
+			if err := m.save(job); err != nil {
+				slog.Error("orphan_detector_save", "job_id", job.ID, "error", err)
+			} else {
+				slog.Warn("orphan_job_failed", "job_id", job.ID, "instance_id", job.InstanceID,
+					"active_since", job.ActiveSince, "last_heartbeat", job.LastHeartbeat)
+			}
 		}
 	}
 }

@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"time"
 
+	botconfig "fetchmoona/internal/bot/config"
+	"fetchmoona/internal/botapp"
 	"github.com/joho/godotenv"
 
 	api "fetchmoona/internal/api"
@@ -34,14 +36,19 @@ import (
 	runtime "fetchmoona/internal/runtime"
 	"fetchmoona/internal/storage"
 	"fetchmoona/internal/usage"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const Version = "2.2.0"
 
 type app struct {
-	server     *http.Server
-	jobManager *storage.JobManager
-	usageSvc   usage.UsageService
+	server        *http.Server
+	jobManager    *storage.JobManager
+	cache         *extract.FileCache
+	merger        *media.Merger
+	artifactStore *storage.ArtifactStore
+	usageSvc      usage.UsageService
+	hybridStats   *api.HybridStatsStore
 }
 
 func (a *app) Shutdown(ctx context.Context) error {
@@ -54,8 +61,20 @@ func (a *app) Shutdown(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("job manager close: %w", err))
 		}
 	}
+	if a.cache != nil {
+		a.cache.Close()
+	}
+	if a.merger != nil {
+		a.merger.Stop()
+	}
+	if a.artifactStore != nil {
+		a.artifactStore.Close()
+	}
 	if a.usageSvc != nil {
 		a.usageSvc.Close()
+	}
+	if a.hybridStats != nil {
+		a.hybridStats.Close()
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("shutdown errors: %v", errs)
@@ -65,18 +84,20 @@ func (a *app) Shutdown(ctx context.Context) error {
 
 // deps holds all initialized services wired together.
 type deps struct {
-	logger        *slog.Logger
-	extractSvc    api.ExtractService
-	downloader    api.DownloadService
-	merger        api.MergeService
-	converter     api.ConvertService
-	jobManager    *storage.JobManager
-	artifactStore *storage.ArtifactStore
-	guard         *outbound.Guard
-	httpClient    *outbound.Client
-	cache         *extract.FileCache
-	depStatus     map[string]string
-	usageSvc      usage.UsageService
+	logger         *slog.Logger
+	extractSvc     api.ExtractService
+	downloader     api.DownloadService
+	merger         api.MergeService
+	mergerConcrete *media.Merger // Concrete type for cleanup
+	converter      api.ConvertService
+	jobManager     *storage.JobManager
+	artifactStore  *storage.ArtifactStore
+	guard          *outbound.Guard
+	httpClient     *outbound.Client
+	cache          *extract.FileCache
+	depStatus      map[string]string
+	usageSvc       usage.UsageService
+	hybridStats    *api.HybridStatsStore
 }
 
 func buildDependencies(cfg config.Config) (*deps, error) {
@@ -121,6 +142,16 @@ func buildDependencies(cfg config.Config) (*deps, error) {
 		return nil, err
 	}
 
+	var hybridStats *api.HybridStatsStore
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("ENABLE_DB_STATS")), "true") && strings.TrimSpace(cfg.Usage.PostgresDSN) != "" {
+		pool, poolErr := pgxpool.New(context.Background(), cfg.Usage.PostgresDSN)
+		if poolErr != nil {
+			logger.Warn("db_stats_disabled", "reason", poolErr)
+		} else {
+			hybridStats = api.NewHybridStatsStore(pool, logger)
+		}
+	}
+
 	// Platform extractors
 	twitterClient := twitterplatform.NewClient(httpClient, "")
 	registry := extract.NewRegistry(
@@ -148,18 +179,20 @@ func buildDependencies(cfg config.Config) (*deps, error) {
 	}
 
 	return &deps{
-		logger:        logger,
-		extractSvc:    extractSvc,
-		downloader:    downloader,
-		merger:        merger,
-		converter:     converter,
-		jobManager:    jobManager,
-		artifactStore: artifactStore,
-		guard:         guard,
-		httpClient:    httpClient,
-		cache:         cache,
-		depStatus:     depStatus,
-		usageSvc:      usageSvc,
+		logger:         logger,
+		extractSvc:     extractSvc,
+		downloader:     downloader,
+		merger:         merger,
+		mergerConcrete: merger,
+		converter:      converter,
+		jobManager:     jobManager,
+		artifactStore:  artifactStore,
+		guard:          guard,
+		httpClient:     httpClient,
+		cache:          cache,
+		depStatus:      depStatus,
+		usageSvc:       usageSvc,
+		hybridStats:    hybridStats,
 	}, nil
 }
 
@@ -183,15 +216,31 @@ func main() {
 		log.Fatal(err)
 	}
 
+	// Initialize ConfigService if ENABLE_DB_CONFIG=true
+	if strings.ToLower(strings.TrimSpace(os.Getenv("ENABLE_DB_CONFIG"))) == "true" {
+		if d.usageSvc == nil || !d.usageSvc.Enabled() {
+			log.Fatal("ENABLE_DB_CONFIG=true requires DATABASE_URL to be set")
+		}
+		cfgSvc := config.NewConfigService(d.usageSvc.Pool(), d.logger)
+		if err := validateRequiredConfigs(cfgSvc); err != nil {
+			log.Fatal(err)
+		}
+		d.logger.Info("config_service_enabled", "source", "database")
+	}
+
 	server, err := newServer(cfg, d)
 	if err != nil {
 		log.Fatal(err)
 	}
 
 	application := &app{
-		server:     server,
-		jobManager: d.jobManager,
-		usageSvc:   d.usageSvc,
+		server:        server,
+		jobManager:    d.jobManager,
+		cache:         d.cache,
+		merger:        d.mergerConcrete,
+		artifactStore: d.artifactStore,
+		usageSvc:      d.usageSvc,
+		hybridStats:   d.hybridStats,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -205,11 +254,62 @@ func main() {
 		}
 	}()
 
+	// Production entrypoint: the backend owns bot lifecycle unless explicitly disabled.
+	botEnabled, botRequired := resolveBotMode()
+	if botEnabled {
+		botCfg, err := botconfig.Load()
+		if err != nil {
+			if botRequired {
+				log.Fatal(err)
+			}
+			d.logger.Warn("bot_disabled", "reason", err)
+		} else if strings.TrimSpace(botCfg.DatabaseURL) == "" {
+			if botRequired {
+				log.Fatal("telegram bot requires DATABASE_URL when bot mode is enabled")
+			}
+			d.logger.Warn("bot_disabled", "reason", "DATABASE_URL missing for bot runtime")
+		} else {
+			go func() {
+				for ctx.Err() == nil {
+					d.logger.Info("bot_starting", "mode", "long_polling")
+					if err := botapp.Run(ctx, botCfg); err != nil && ctx.Err() == nil {
+						if botapp.IsPermanentStartError(err) {
+							d.logger.Error("bot_disabled", "error", err, "reason", "permanent startup failure")
+							return
+						}
+						d.logger.Error("bot_stopped", "error", err, "retry_in", "15s")
+						select {
+						case <-ctx.Done():
+							return
+						case <-time.After(15 * time.Second):
+						}
+						continue
+					}
+					return
+				}
+			}()
+		}
+	}
+
 	<-ctx.Done()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := application.Shutdown(shutdownCtx); err != nil {
 		d.logger.Error("shutdown_error", "error", err)
+	}
+}
+
+func resolveBotMode() (enabled bool, required bool) {
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv("FETCHMOONA_RUN_BOT")))
+	switch raw {
+	case "1", "true", "yes", "on":
+		return true, true
+	case "0", "false", "no", "off":
+		return false, false
+	case "":
+		return strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")) != "", false
+	default:
+		return strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")) != "", false
 	}
 }
 
@@ -236,6 +336,23 @@ func newServer(cfg config.Config, d *deps) (*http.Server, error) {
 	logging.PrintStartupBanner(os.Stdout, cfg.HTTP.Addr, d.depStatus, cfg.Logging.Format)
 	d.logger.Info("dependency_readiness", "yt_dlp", d.depStatus["yt_dlp"], "ffmpeg", d.depStatus["ffmpeg"], "ffprobe", d.depStatus["ffprobe"])
 
+	// RouterOptions still consume the in-memory RateLimiter type directly.
+	// Keep optional DB-backed route limiting separate in middleware below.
+	d.logger.Info("rate_limiter_init", "mode", "in_memory")
+	mediaLimiter := apimiddleware.NewRateLimiter(10, 100)
+	jobLimiter := apimiddleware.NewRateLimiter(5, 50)
+	redisURL := os.Getenv("REDIS_URL")
+
+	// Initialize nonce store (hybrid Redis + in-memory)
+	var nonceStore apimiddleware.WebNonceStore
+	if os.Getenv("ENABLE_REDIS_NONCE_STORE") == "true" && redisURL != "" {
+		d.logger.Info("nonce_store_init", "mode", "hybrid_redis")
+		nonceStore = apimiddleware.NewHybridNonceStore(redisURL, 5*time.Minute, d.logger)
+	} else {
+		d.logger.Info("nonce_store_init", "mode", "in_memory")
+		nonceStore = apimiddleware.NewInMemoryNonceStore()
+	}
+
 	baseHandler := api.NewMux(d.logger, d.extractSvc, d.downloader, d.converter, d.merger, api.RouterOptions{
 		Health: api.HealthOptions{
 			Dependencies: d.depStatus,
@@ -251,17 +368,17 @@ func newServer(cfg config.Config, d *deps) (*http.Server, error) {
 		Jobs:                       d.jobManager,
 		ArtifactStore:              d.artifactStore,
 		OutboundClient:             d.httpClient,
-		ReadyFn:                    func() bool { return true },
+		Stats:                      d.hybridStats,
 		Usage:                      d.usageSvc,
+		MediaLimiter:               mediaLimiter,
+		JobLimiter:                 jobLimiter,
+		ReadyFn:                    func() bool { return true },
 		WebSharedSecret:            cfg.Auth.WebSharedSecret,
 		WebSignatureMaxAge:         cfg.Auth.WebSignatureMaxAge,
 		ProxyResponseHeaderTimeout: cfg.Outbound.ResponseHeaderTimeout,
 	})
 
-	handler, _, err := setupAuthRoutes(cfg, baseHandler)
-	if err != nil {
-		return nil, err
-	}
+	var handler http.Handler = baseHandler
 	handler = apimiddleware.Chain(
 		handler,
 		apimiddleware.RequestID(),
@@ -272,6 +389,7 @@ func newServer(cfg config.Config, d *deps) (*http.Server, error) {
 			WebTrust: apimiddleware.WebTrustConfig{
 				SharedSecret: cfg.Auth.WebSharedSecret,
 				MaxAge:       cfg.Auth.WebSignatureMaxAge,
+				NonceStore:   nonceStore,
 			},
 		}),
 		apimiddleware.DBRateLimit(apimiddleware.NewDBRateLimiter(apimiddleware.DBRateLimitConfig{
@@ -301,12 +419,6 @@ func newServer(cfg config.Config, d *deps) (*http.Server, error) {
 		apimiddleware.Recover(d.logger),
 	)
 
-	if d.usageSvc.APIKeyRequired(context.Background()) {
-		d.logger.Info("api_key_protection_enabled", "api_v1", "/api/v1/*")
-	} else {
-		d.logger.Warn("api_key_protection_disabled", "api_v1", "/api/v1/*", "setting", "public.settings.fetchmoona.api_key_required")
-	}
-
 	return &http.Server{
 		Addr:         cfg.HTTP.Addr,
 		Handler:      handler,
@@ -314,6 +426,26 @@ func newServer(cfg config.Config, d *deps) (*http.Server, error) {
 		WriteTimeout: cfg.HTTP.WriteTimeout,
 		IdleTimeout:  cfg.HTTP.IdleTimeout,
 	}, nil
+}
+
+var requiredConfigKeys = []string{
+	"MAX_DOWNLOAD_BYTES",
+	"MAX_OUTPUT_BYTES",
+	"EXTRACT_TIMEOUT",
+	"JOB_TIMEOUT",
+}
+
+func validateRequiredConfigs(cfgSvc *config.ConfigService) error {
+	var missing []string
+	for _, key := range requiredConfigKeys {
+		if _, err := cfgSvc.Get(key); err != nil {
+			missing = append(missing, key)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("required config keys missing from DB and environment: %s", strings.Join(missing, ", "))
+	}
+	return nil
 }
 
 func dependencyStatus(names ...string) string {

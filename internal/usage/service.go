@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -17,6 +16,7 @@ import (
 )
 
 var ErrInvalidAPIKey = errors.New("invalid api key")
+var ErrCoreSchemaUnavailable = errors.New("core database schema unavailable")
 
 const apiKeyRequiredSettingKey = "fetchmoona.api_key_required"
 
@@ -38,6 +38,7 @@ type Event struct {
 	BytesOut          int64
 	IPHash            string
 	UAHash            string
+	Metadata          map[string]any
 	CreatedAt         time.Time
 }
 
@@ -53,6 +54,8 @@ type Service struct {
 	rateLimitRulesExpiresAt time.Time
 	userRoleMu              sync.RWMutex
 	userRoles               map[string]cachedUserRole
+	stop                    chan struct{}
+	stopped                 sync.Once
 }
 
 type cachedUserRole struct {
@@ -62,8 +65,9 @@ type cachedUserRole struct {
 
 type nullService struct{}
 
-func (n *nullService) Close()        {}
-func (n *nullService) Enabled() bool { return false }
+func (n *nullService) Close()              {}
+func (n *nullService) Enabled() bool       { return false }
+func (n *nullService) Pool() *pgxpool.Pool { return nil }
 func (n *nullService) ValidateAPIKey(ctx context.Context, rawKey string) (string, string, error) {
 	return "", "", ErrInvalidAPIKey
 }
@@ -87,6 +91,7 @@ func (n *nullService) ResolveRateLimitRole(ctx context.Context, actorType, userI
 type UsageService interface {
 	Close()
 	Enabled() bool
+	Pool() *pgxpool.Pool
 	ValidateAPIKey(ctx context.Context, rawKey string) (apiKeyID, ownerUserID string, err error)
 	APIKeyRequired(ctx context.Context) bool
 	RecordUsage(ctx context.Context, event Event) error
@@ -123,12 +128,16 @@ func NewService(ctx context.Context, dsn string) (UsageService, error) {
 		return nil, fmt.Errorf("create usage pool: %w", err)
 	}
 
-	svc := &Service{pool: pool, userRoles: make(map[string]cachedUserRole)}
+	svc := &Service{pool: pool, userRoles: make(map[string]cachedUserRole), stop: make(chan struct{})}
 	if err := svc.ensureSchema(ctx); err != nil {
 		pool.Close()
+		if errors.Is(err, ErrCoreSchemaUnavailable) {
+			return &nullService{}, nil
+		}
 		return nil, err
 	}
 
+	go svc.cleanupExpiredRoles()
 	return svc, nil
 }
 
@@ -136,11 +145,22 @@ func (s *Service) Close() {
 	if s == nil || s.pool == nil {
 		return
 	}
+	s.stopped.Do(func() {
+		close(s.stop)
+	})
 	s.pool.Close()
 }
 
 func (s *Service) Enabled() bool {
 	return s != nil && s.pool != nil
+}
+
+// Pool returns the underlying connection pool. Returns nil if the service is disabled.
+func (s *Service) Pool() *pgxpool.Pool {
+	if s == nil {
+		return nil
+	}
+	return s.pool
 }
 
 func (s *Service) ValidateAPIKey(ctx context.Context, rawKey string) (apiKeyID, ownerUserID string, err error) {
@@ -308,6 +328,27 @@ func (s *Service) resolveRateLimitRoleWithCache(
 	return resolved, nil
 }
 
+func (s *Service) cleanupExpiredRoles() {
+	ticker := time.NewTicker(1 * time.Minute)
+	defer ticker.Stop()
+	
+	for {
+		select {
+		case <-ticker.C:
+			now := time.Now()
+			s.userRoleMu.Lock()
+			for key, cached := range s.userRoles {
+				if now.After(cached.expiresAt) {
+					delete(s.userRoles, key)
+				}
+			}
+			s.userRoleMu.Unlock()
+		case <-s.stop:
+			return
+		}
+	}
+}
+
 func (s *Service) loadUserRateLimitRole(ctx context.Context, userID string) (string, error) {
 	var roleRaw string
 	var tierRaw string
@@ -448,43 +489,13 @@ func (s *Service) RecordUsage(ctx context.Context, event Event) error {
 	createdAt := event.CreatedAt
 	if createdAt.IsZero() {
 		createdAt = time.Now().UTC()
+		event.CreatedAt = createdAt
 	}
 	day := createdAt.Format("2006-01-02")
 	platform := strings.TrimSpace(firstNonEmpty(event.PlatformResolved, event.PlatformRequested, "unknown"))
 	accessType := accessTypeForEvent(event)
-	status := statsStatusForEvent(event)
 	extractions, downloads := statCountersForAction(event.Action)
-	metadata, _ := json.Marshal(map[string]any{
-		"request_id":         strings.TrimSpace(event.RequestID),
-		"channel":            strings.TrimSpace(event.Channel),
-		"actor_type":         strings.TrimSpace(event.ActorType),
-		"api_key_id":         strings.TrimSpace(event.APIKeyID),
-		"route":              strings.TrimSpace(event.Route),
-		"platform_requested": strings.TrimSpace(event.PlatformRequested),
-		"platform_resolved":  strings.TrimSpace(event.PlatformResolved),
-		"cookie_used":        event.CookieUsed,
-		"failure_code":       strings.TrimSpace(event.FailureCode),
-		"http_status":        event.HTTPStatus,
-	})
-
-	_, err := s.pool.Exec(ctx, `
-INSERT INTO public.events (
-	event_type, platform, user_id, api_key_id, status, duration_ms, file_size, ip_hash, ua_hash, metadata, created_at
-) VALUES (
-	NULLIF($1,''), NULLIF($2,''), NULLIF($3,'')::uuid, NULLIF($4,'')::uuid, NULLIF($5,''), $6, $7, NULLIF($8,''), NULLIF($9,''), $10, $11
-)`,
-		strings.TrimSpace(event.Action),
-		platform,
-		strings.TrimSpace(event.UserID),
-		strings.TrimSpace(event.APIKeyID),
-		status,
-		event.DurationMS,
-		maxInt64(event.BytesOut, 0),
-		strings.TrimSpace(event.IPHash),
-		strings.TrimSpace(event.UAHash),
-		metadata,
-		createdAt,
-	)
+	err := WriteEvent(ctx, s.pool, event)
 	if err != nil {
 		return err
 	}
@@ -542,7 +553,7 @@ func (s *Service) ensureSchema(ctx context.Context) error {
 	}
 
 	if !exists {
-		return fmt.Errorf("required table public.api_keys not found - please run migrations")
+		return fmt.Errorf("%w: required table public.api_keys not found", ErrCoreSchemaUnavailable)
 	}
 
 	return nil

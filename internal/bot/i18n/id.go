@@ -77,9 +77,12 @@ var idTranslations = map[string]string{
 	"referral_failed":  "❌ Gagal membuat kode referral",
 
 	// Redeem
-	"redeem_format":  "❌ Format salah. Gunakan: /redeem <kode>\n\nContoh: /redeem REF12345678",
-	"redeem_success": "✅ Kode berhasil ditukar!\n\n🎉 Selamat! Akun kamu telah diupgrade.\n\nGunakan /status untuk cek tier baru kamu.",
-	"redeem_failed":  "❌ %s",
+	"redeem_format":           "❌ Format salah. Gunakan: /redeem <kode>\n\nContoh: /redeem REF12345678",
+	"redeem_success":          "✅ Kode berhasil ditukar!\n\n🎉 Selamat! Akun kamu telah diupgrade.\n\nGunakan /status untuk cek tier baru kamu.",
+	"redeem_failed":           "❌ %s",
+	"referral_code_invalid":   "❌ Kode referral tidak valid atau sudah kadaluarsa.",
+	"referral_code_exhausted": "❌ Kode ini sudah mencapai batas penggunaan.",
+	"referral_already_used":   "❌ Kamu sudah pernah menggunakan kode ini.",
 
 	// Admin
 	"admin_only":        "❌ Perintah ini hanya untuk admin",

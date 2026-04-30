@@ -55,6 +55,8 @@ type inMemoryNonceStore struct {
 	items         map[string]time.Time
 }
 
+const maxNonceStoreSize = 10_000
+
 type RouteSecurityOptions struct {
 	APIKeyRequirement APIKeyRequirementChecker
 	APIKeyValidator   APIKeyValidator
@@ -257,6 +259,13 @@ func (s *inMemoryNonceStore) Reserve(nonce string, expiresAt time.Time) bool {
 	if s.lastCleanupAt.IsZero() || now.Sub(s.lastCleanupAt) >= s.cleanupEvery {
 		s.sweepExpiredLocked(now)
 		s.lastCleanupAt = now
+	}
+
+	if len(s.items) >= maxNonceStoreSize {
+		s.sweepExpiredLocked(now)
+		if len(s.items) >= maxNonceStoreSize {
+			return false
+		}
 	}
 
 	if expiry, exists := s.items[nonce]; exists && expiry.After(now) {

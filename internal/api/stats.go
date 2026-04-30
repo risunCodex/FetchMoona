@@ -254,13 +254,13 @@ func mapKeys(values map[string]struct{}) []string {
 	return keys
 }
 
-func handleStats(statsStore *statsStore) http.HandlerFunc {
+func handleStats(statsStore StatsStore) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		writeSuccess(w, r, http.StatusOK, statsStore.snapshot())
 	}
 }
 
-func handleStatsLog(statsStore *statsStore) http.HandlerFunc {
+func handleStatsLog(statsStore StatsStore) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var body statsLogRequest
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))

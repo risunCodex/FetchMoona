@@ -2,19 +2,16 @@ package services
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"time"
 
-	"fetchmoona/internal/bot/config"
 	"fetchmoona/internal/bot/models"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type UserService struct {
-	db  *pgxpool.Pool
-	cfg *config.Config
+	db *pgxpool.Pool
 }
 
 type DownloadChoice struct {
@@ -22,18 +19,20 @@ type DownloadChoice struct {
 	Quality string `json:"quality"`
 }
 
-func NewUserService(cfg *config.Config) *UserService {
-	pool, err := pgxpool.New(context.Background(), cfg.DatabaseURL)
-	if err != nil {
-		panic(err)
+func NewUserService(pool *pgxpool.Pool) *UserService {
+	return &UserService{db: pool}
+}
+
+func nullableString(s string) *string {
+	if s == "" {
+		return nil
 	}
-	return &UserService{db: pool, cfg: cfg}
+	return &s
 }
 
 func (s *UserService) GetOrCreate(ctx context.Context, telegramID int64, username string) (*models.User, error) {
 	var user models.User
 
-	// Auto-downgrade expired VIP
 	_, _ = s.db.Exec(ctx, `
 		UPDATE public.users 
 		SET tier = 'free' 
@@ -50,7 +49,7 @@ func (s *UserService) GetOrCreate(ctx context.Context, telegramID int64, usernam
 			telegram_username = EXCLUDED.telegram_username,
 			last_bot_interaction_at = NOW()
 		RETURNING id, telegram_id, telegram_username, role, tier, tier_expires_at, bot_blocked, created_at
-	`, telegramID, sql.NullString{String: username, Valid: username != ""}).Scan(
+	`, telegramID, nullableString(username)).Scan(
 		&user.ID, &user.TelegramID, &user.TelegramUsername, &user.Role, &user.Tier, &user.TierExpiresAt, &user.BotBlocked, &user.CreatedAt,
 	)
 	return &user, err
@@ -116,4 +115,8 @@ func (s *UserService) Exec(ctx context.Context, query string, args ...interface{
 
 func (s *UserService) Query(ctx context.Context, query string, args ...interface{}) (interface{}, error) {
 	return s.db.Query(ctx, query, args...)
+}
+
+func (s *UserService) DB() *pgxpool.Pool {
+	return s.db
 }

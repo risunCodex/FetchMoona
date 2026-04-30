@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"fetchmoona/internal/bot/ctxkey"
 	"fetchmoona/internal/bot/i18n"
 	"fetchmoona/internal/bot/services"
 
@@ -22,7 +23,10 @@ type HistoryEntry struct {
 func HistoryHandler(userSvc *services.UserService) bot.HandlerFunc {
 	return func(ctx context.Context, b *bot.Bot, update *models.Update) {
 		lang := i18n.DetectLang(update.Message.From)
-		user, _ := userSvc.GetOrCreate(ctx, update.Message.From.ID, update.Message.From.Username)
+		user, ok := ctxkey.UserFromCtx(ctx)
+		if !ok {
+			return
+		}
 
 		rows, err := userSvc.Query(ctx, `
 			SELECT platform, metadata->>'url' as url, status, created_at 

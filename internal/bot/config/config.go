@@ -1,11 +1,15 @@
 package config
 
 import (
+	"fmt"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 )
+
+var telegramTokenPattern = regexp.MustCompile(`^\d+:[A-Za-z0-9_-]{20,}$`)
 
 type Config struct {
 	TelegramToken  string
@@ -78,6 +82,24 @@ func (c *Config) IsAdmin(telegramID int64, username string) bool {
 		}
 	}
 	return false
+}
+
+func (c *Config) ValidateBotRuntime() error {
+	token := strings.TrimSpace(c.TelegramToken)
+	if token == "" {
+		return fmt.Errorf("TELEGRAM_BOT_TOKEN is required")
+	}
+	lower := strings.ToLower(token)
+	if strings.Contains(lower, "your-bot-token") || strings.Contains(lower, "botfather") {
+		return fmt.Errorf("TELEGRAM_BOT_TOKEN still uses placeholder value")
+	}
+	if !telegramTokenPattern.MatchString(token) {
+		return fmt.Errorf("TELEGRAM_BOT_TOKEN format is invalid")
+	}
+	if strings.TrimSpace(c.DatabaseURL) == "" {
+		return fmt.Errorf("DATABASE_URL is required for telegram bot runtime")
+	}
+	return nil
 }
 
 func getEnvOrDefault(key, def string) string {

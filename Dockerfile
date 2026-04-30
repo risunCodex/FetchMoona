@@ -36,6 +36,8 @@ ENV LOG_FORMAT=json
 ENV EXTRACT_TIMEOUT=30s
 ENV EXTRACT_CACHE_TTL=10m
 ENV YTDLP_BINARY=yt-dlp
+# Set TELEGRAM_BOT_TOKEN to auto-start the bot in the same process.
+# Use FETCHMOONA_RUN_BOT=false to keep backend-only behavior.
 
 EXPOSE 8080
 

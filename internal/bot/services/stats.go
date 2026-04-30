@@ -3,8 +3,6 @@ package services
 import (
 	"context"
 
-	"fetchmoona/internal/bot/config"
-
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -21,8 +19,7 @@ type GlobalStats struct {
 	TodayUsers     int
 }
 
-func NewStatsService(cfg *config.Config) *StatsService {
-	pool, _ := pgxpool.New(context.Background(), cfg.DatabaseURL)
+func NewStatsService(pool *pgxpool.Pool) *StatsService {
 	return &StatsService{db: pool}
 }
 

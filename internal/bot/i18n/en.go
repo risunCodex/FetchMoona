@@ -77,9 +77,12 @@ var enTranslations = map[string]string{
 	"referral_failed":  "❌ Failed to create referral code",
 
 	// Redeem
-	"redeem_format":  "❌ Wrong format. Use: /redeem <code>\n\nExample: /redeem REF12345678",
-	"redeem_success": "✅ Code redeemed successfully!\n\n🎉 Congratulations! Your account has been upgraded.\n\nUse /status to check your new tier.",
-	"redeem_failed":  "❌ %s",
+	"redeem_format":           "❌ Wrong format. Use: /redeem <code>\n\nExample: /redeem REF12345678",
+	"redeem_success":          "✅ Code redeemed successfully!\n\n🎉 Congratulations! Your account has been upgraded.\n\nUse /status to check your new tier.",
+	"redeem_failed":           "❌ %s",
+	"referral_code_invalid":   "❌ Invalid or expired referral code.",
+	"referral_code_exhausted": "❌ This code has reached its usage limit.",
+	"referral_already_used":   "❌ You have already redeemed this code.",
 
 	// Admin
 	"admin_only":        "❌ This command is for admins only",

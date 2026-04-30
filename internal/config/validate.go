@@ -70,6 +70,9 @@ func validate(cfg Config) error {
 	if strings.TrimSpace(cfg.Auth.WebSharedSecret) == "" {
 		return fmt.Errorf("WEB_SHARED_SECRET must not be empty")
 	}
+	if len(cfg.Auth.WebSharedSecret) < 32 {
+		return fmt.Errorf("WEB_SHARED_SECRET must be at least 32 characters for adequate entropy")
+	}
 	if cfg.Auth.WebSignatureMaxAge <= 0 {
 		return fmt.Errorf("WEB_SIGNATURE_MAX_AGE must be > 0")
 	}

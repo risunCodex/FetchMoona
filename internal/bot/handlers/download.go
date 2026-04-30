@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"time"
 
+	"fetchmoona/internal/bot/ctxkey"
 	"fetchmoona/internal/bot/i18n"
 	"fetchmoona/internal/bot/services"
 
@@ -29,9 +30,11 @@ func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 		}
 
 		lang := i18n.DetectLang(update.Message.From)
-		user, _ := userSvc.GetOrCreate(ctx, update.Message.From.ID, update.Message.From.Username)
+		user, ok := ctxkey.UserFromCtx(ctx)
+		if !ok {
+			return
+		}
 
-		// Rate limit check
 		allowed, _, err := rateSvc.Check(ctx, user.TelegramID, user.Tier)
 		if err == nil && !allowed {
 			b.SendMessage(ctx, &bot.SendMessageParams{
@@ -41,17 +44,14 @@ func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 			return
 		}
 
-		// Send processing message
 		msg, _ := b.SendMessage(ctx, &bot.SendMessageParams{
 			ChatID: update.Message.Chat.ID,
 			Text:   i18n.T(lang, "extracting"),
 		})
 
-		// Add timeout for extraction
 		extractCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 
-		// Extract metadata
 		media, err := dlSvc.Extract(extractCtx, url)
 		if err != nil {
 			b.EditMessageText(ctx, &bot.EditMessageTextParams{
@@ -63,7 +63,6 @@ func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 			return
 		}
 
-		// Check if formats available
 		if len(media.Formats) == 0 {
 			b.EditMessageText(ctx, &bot.EditMessageTextParams{
 				ChatID:    update.Message.Chat.ID,
@@ -74,7 +73,6 @@ func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 			return
 		}
 
-		// Build inline keyboard with quality options
 		var buttons [][]models.InlineKeyboardButton
 		for _, format := range media.Formats {
 			token := newCallbackToken()
@@ -90,7 +88,6 @@ func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 			})
 		}
 
-		// Show media info with quality buttons
 		b.EditMessageText(ctx, &bot.EditMessageTextParams{
 			ChatID:    update.Message.Chat.ID,
 			MessageID: msg.ID,

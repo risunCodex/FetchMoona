@@ -31,6 +31,8 @@ type FileCache struct {
 	cleanupTTL  time.Duration
 	mu          sync.Mutex
 	lastCleanup time.Time
+	stop        chan struct{}
+	stopped     sync.Once
 }
 
 type cacheEntry struct {
@@ -50,7 +52,7 @@ func NewFileCache(dir string, ttl time.Duration) (*FileCache, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("create cache dir: %w", err)
 	}
-	cache := &FileCache{dir: dir, ttl: ttl, cleanupTTL: time.Minute}
+	cache := &FileCache{dir: dir, ttl: ttl, cleanupTTL: time.Minute, stop: make(chan struct{})}
 	go cache.startCleanupLoop()
 	return cache, nil
 }
@@ -149,9 +151,23 @@ func (c *FileCache) cleanupExpired() error {
 func (c *FileCache) startCleanupLoop() {
 	ticker := time.NewTicker(c.cleanupTTL)
 	defer ticker.Stop()
-	for range ticker.C {
-		_ = c.cleanupExpired()
+	for {
+		select {
+		case <-ticker.C:
+			_ = c.cleanupExpired()
+		case <-c.stop:
+			return
+		}
 	}
+}
+
+func (c *FileCache) Close() {
+	if c == nil {
+		return
+	}
+	c.stopped.Do(func() {
+		close(c.stop)
+	})
 }
 
 func (c *FileCache) Stats() CacheStats {

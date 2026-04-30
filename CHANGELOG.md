@@ -5,9 +5,21 @@ All notable changes to Fetchmoona will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## [2.3.0] - 2026-04-30
 
-No unreleased changes.
+### Fixed
+- Wired the running backend to its existing DB-backed usage service so `/api/v1/*` now honors dynamic API-key enforcement, API-key validation, DB-loaded route limits, and request usage/event recording when the core backend schema is available.
+- Restored the public `/api/v1/proxy` route so the live router, docs, and tests match the expected browser media-proxy contract again.
+- Fixed secret-validation drift by updating config fixtures and examples to satisfy the current `WEB_SHARED_SECRET` minimum length requirement.
+- Fixed runtime compile drift around optional Redis nonce/rate-limit helpers so the production server, tests, and build all agree on the current middleware contracts.
+
+### Changed
+- Updated backend docs, README, changelog notes, and agent guidance to match the actual runtime split: `/api/v1/web/*` always uses `X-DA-*` HMAC trust, `/api/v1/*` stays anonymous unless DB setting `fetchmoona.api_key_required` enables `X-API-Key`, and DB-backed features fail open when only bot tables are present.
+- Re-enabled DB-backed route-limit loading and role resolution through the shared usage service in the production server wiring.
+- Removed stale SQL migrations for DB-backed job persistence and kept the canonical shared schema aligned with the current file-based Fetchmoona job runtime.
+
+### Tested
+- Verified Fetchmoona with `go test ./...`, `go vet ./...`, and `go build ./cmd/fetchmoona`.
 
 ---
 
@@ -15,11 +27,11 @@ No unreleased changes.
 
 ### Added
 - **Trusted web API surface** via `/api/v1/web/*` with HMAC validation headers from DownAria.
-- **API key enforcement from database settings** using `system.settings['fetchmoona.api_key_required']`.
+- **API key enforcement from database settings** using `public.settings['fetchmoona.api_key_required']`.
 - **Database-backed usage service** for API keys, usage events, daily stats, account lookup, and tier-aware rate limiting.
 - **DB-backed route rate limiting** from `public.rate_limit_rules`, including seeded defaults for `public`, `user`, `premium`, and `premium_plus` tiers.
-- **Admin-unlimited rate-limit behavior** by resolving account role/tier from `accounts.users` and bypassing limiter for admins.
-- **Telegram bot integration groundwork** with shared account/session/referral/metrics database usage.
+- **Admin-unlimited rate-limit behavior** by resolving account role/tier from `public.users` and bypassing limiter for admins.
+- **Telegram bot integration groundwork** with shared `public.users`, `public.bot_sessions`, `public.referral_*`, and analytics tables.
 - **Backend media proxy** (`/api/v1/proxy`) with Range request support for browser seeking, CORS support, and SSRF protection.
 - **Liveness/readiness probes** at `/healthz/live` and `/healthz/ready` alongside richer `/health` diagnostics.
 - **Async job cancellation** through `DELETE /api/v1/jobs/{id}`.
