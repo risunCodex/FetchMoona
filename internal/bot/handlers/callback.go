@@ -71,14 +71,16 @@ func CallbackHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 		}
 		defer func() { _ = c.Bot().Delete(progressMsg) }()
 
-		downloadCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
+		extractCtx, extractCancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer extractCancel()
 
-		media, err := dlSvc.Extract(downloadCtx, data.URL)
+		media, err := dlSvc.Extract(extractCtx, data.URL)
 		if err != nil {
 			_, _ = c.Bot().Edit(progressMsg, i18n.T(lang, "download_failed", err.Error()))
 			return nil
 		}
+		prepareCtx, prepareCancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer prepareCancel()
 
 		var downloadURL string
 		var selected services.Format
@@ -95,7 +97,15 @@ func CallbackHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 			downloadURL = selected.URL
 		}
 		if dlSvc.SupportsAlbum(media) {
-			album, err := dlSvc.PrepareAlbum(downloadCtx, media, data.Quality, data.URL)
+			if albumExceedsKnownUploadLimit(dlSvc, media, data.Quality) {
+				fallbackURL := dlSvc.BuildDownAriaFallbackURL(data.URL)
+				_ = sendOversizeFallbackCard(c, media, buildOversizeMarkup(lang, fallbackURL, data.URL))
+				_ = c.Delete()
+				_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, data.URL, false)
+				return nil
+			}
+
+			album, err := dlSvc.PrepareAlbum(prepareCtx, media, data.Quality, data.URL)
 			if err != nil {
 				_, _ = c.Bot().Edit(progressMsg, i18n.T(lang, "download_failed", err.Error()))
 				_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, data.URL, false)
@@ -129,7 +139,15 @@ func CallbackHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 		}
 		data.Quality = selected.Quality
 
-		prepared, err := dlSvc.PrepareDownload(downloadCtx, media, selected, data.URL)
+		if exceedsKnownUploadLimit(dlSvc, selected) {
+			fallbackURL := dlSvc.BuildDownAriaFallbackURL(data.URL)
+			_ = sendOversizeFallbackCard(c, media, buildOversizeMarkup(lang, fallbackURL, data.URL))
+			_ = c.Delete()
+			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, data.URL, false)
+			return nil
+		}
+
+		prepared, err := dlSvc.PrepareDownload(prepareCtx, media, selected, data.URL)
 		if err != nil {
 			_, _ = c.Bot().Edit(progressMsg, i18n.T(lang, "download_failed", err.Error()))
 			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, data.URL, false)

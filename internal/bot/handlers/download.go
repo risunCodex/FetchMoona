@@ -73,9 +73,20 @@ func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 			primary, _ = choosePrimaryFormat(media)
 		}
 		webFallbackURL := dlSvc.BuildDownAriaFallbackURL(url)
+		prepareCtx, prepareCancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer prepareCancel()
 
 		if dlSvc.SupportsAlbum(media) {
-			album, err := dlSvc.PrepareAlbum(extractCtx, media, primary.Quality, url)
+			if albumExceedsKnownUploadLimit(dlSvc, media, primary.Quality) {
+				markup := buildOversizeMarkup(lang, webFallbackURL, url)
+				_ = c.Delete()
+				_ = sendOversizeFallbackCard(c, media, markup)
+				_ = c.Bot().Delete(msg)
+				_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, url, false)
+				return nil
+			}
+
+			album, err := dlSvc.PrepareAlbum(prepareCtx, media, primary.Quality, url)
 			if err != nil {
 				_, _ = c.Bot().Edit(msg, i18n.T(lang, "download_failed", err.Error()))
 				_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, url, false)
@@ -104,7 +115,16 @@ func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 			return nil
 		}
 
-		prepared, err := dlSvc.PrepareDownload(extractCtx, media, primary, url)
+		if exceedsKnownUploadLimit(dlSvc, primary) {
+			markup := buildOversizeMarkup(lang, webFallbackURL, url)
+			_ = c.Delete()
+			_ = sendOversizeFallbackCard(c, media, markup)
+			_ = c.Bot().Delete(msg)
+			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, url, false)
+			return nil
+		}
+
+		prepared, err := dlSvc.PrepareDownload(prepareCtx, media, primary, url)
 		if err != nil {
 			_, _ = c.Bot().Edit(msg, i18n.T(lang, "download_failed", err.Error()))
 			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, url, false)
@@ -182,6 +202,76 @@ func displayQuality(format services.Format) string {
 		return normalized
 	}
 	return quality
+}
+
+func knownFormatSize(format services.Format) int64 {
+	if format.Size > 0 {
+		return format.Size
+	}
+	if format.FileSizeBytes > 0 {
+		return format.FileSizeBytes
+	}
+	return 0
+}
+
+func exceedsKnownUploadLimit(dlSvc *services.DownloadService, format services.Format) bool {
+	if dlSvc == nil {
+		return false
+	}
+	size := knownFormatSize(format)
+	return size > 0 && !dlSvc.EvaluateSendPolicy(size).AllowUpload
+}
+
+func albumExceedsKnownUploadLimit(dlSvc *services.DownloadService, media *services.Media, quality string) bool {
+	if dlSvc == nil || media == nil || len(media.Items) == 0 {
+		return false
+	}
+	var total int64
+	known := false
+	for _, item := range media.Items {
+		selected, ok := chooseItemFormatForQuality(item.Sources, quality)
+		if !ok {
+			continue
+		}
+		size := knownFormatSize(selected)
+		if size <= 0 {
+			return false
+		}
+		known = true
+		if !dlSvc.EvaluateSendPolicy(size).AllowUpload {
+			return true
+		}
+		total += size
+	}
+	return known && !dlSvc.EvaluateAlbumPolicy(total, buildEstimatedAlbumItems(total)).AllowUpload
+}
+
+func chooseItemFormatForQuality(formats []services.Format, quality string) (services.Format, bool) {
+	quality = strings.TrimSpace(quality)
+	if quality != "" {
+		for _, format := range formats {
+			if strings.EqualFold(strings.TrimSpace(format.Quality), quality) {
+				return format, true
+			}
+		}
+	}
+	if len(formats) == 0 {
+		return services.Format{}, false
+	}
+	best := formats[0]
+	for _, format := range formats[1:] {
+		if qualityScore(format.Quality) > qualityScore(best.Quality) {
+			best = format
+		}
+	}
+	return best, true
+}
+
+func buildEstimatedAlbumItems(total int64) []*services.PreparedDownload {
+	if total <= 0 {
+		return nil
+	}
+	return []*services.PreparedDownload{{SizeBytes: total}}
 }
 
 func choosePrimaryAndAlternates(formats []services.Format, allQualities []string) (services.Format, []services.Format) {
