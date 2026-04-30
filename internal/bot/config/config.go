@@ -17,13 +17,15 @@ type Config struct {
 	AdminIDs       []int64
 	AdminUsernames []string
 
-	BotUsername string
-	Env         string
+	BotUsername  string
+	BotUserAgent string
+	Env          string
 
-	DatabaseURL   string
-	RedisURL      string
-	RedisPassword string
+	DatabaseURL       string
+	UpstashRedisURL   string
+	UpstashRedisToken string
 
+	DownAriaURL   string
 	FetchmoonaURL string
 	FetchmoonaKey string
 	WebhookURL    string
@@ -39,23 +41,26 @@ type DeliveryMode string
 const (
 	DeliveryModePolling DeliveryMode = "polling"
 	DeliveryModeWebhook DeliveryMode = "webhook"
+	telegramUploadLimit              = int64(40 * 1024 * 1024)
 )
 
 func Load() (*Config, error) {
 	cfg := &Config{
-		TelegramToken:   os.Getenv("TELEGRAM_BOT_TOKEN"),
-		BotUsername:     normalizeUsername(os.Getenv("TELEGRAM_BOT_USERNAME")),
-		Env:             strings.TrimSpace(os.Getenv("ENV")),
-		DatabaseURL:     os.Getenv("DATABASE_URL"),
-		RedisURL:        os.Getenv("BOT_REDIS_URL"),
-		RedisPassword:   os.Getenv("BOT_REDIS_PASSWORD"),
-		FetchmoonaURL:   getEnvOrDefault("FETCHMOONA_API_URL", "http://localhost:8080/api/v1"),
-		FetchmoonaKey:   os.Getenv("FETCHMOONA_API_KEY"),
-		WebhookURL:      strings.TrimSpace(os.Getenv("TELEGRAM_WEBHOOK_URL")),
-		WebhookSecret:   strings.TrimSpace(os.Getenv("TELEGRAM_WEBHOOK_SECRET")),
-		MaxFileSize:     getEnvInt64("BOT_MAX_FILE_SIZE_MB", 500) * 1024 * 1024,
-		DownloadTimeout: getEnvDuration("BOT_DOWNLOAD_TIMEOUT", 300*time.Second),
-		SessionTTL:      getEnvDuration("BOT_SESSION_TTL", 30*time.Minute),
+		TelegramToken:     os.Getenv("TELEGRAM_BOT_TOKEN"),
+		BotUsername:       normalizeUsername(os.Getenv("TELEGRAM_BOT_USERNAME")),
+		BotUserAgent:      strings.TrimSpace(getEnvOrDefault("BOT_USER_AGENT", "DownAriaBot/1.0 (+https://t.me/downaria_bot)")),
+		Env:               strings.TrimSpace(os.Getenv("ENV")),
+		DatabaseURL:       os.Getenv("DATABASE_URL"),
+		UpstashRedisURL:   strings.TrimSpace(os.Getenv("UPSTASH_REDIS_REST_URL")),
+		UpstashRedisToken: strings.TrimSpace(os.Getenv("UPSTASH_REDIS_REST_TOKEN")),
+		DownAriaURL:       strings.TrimSpace(getEnvOrDefault("DOWNARIA_WEB_URL", "https://downaria.vercel.app")),
+		FetchmoonaURL:     getEnvOrDefault("FETCHMOONA_API_URL", "http://localhost:8080/api/v1"),
+		FetchmoonaKey:     os.Getenv("FETCHMOONA_API_KEY"),
+		WebhookURL:        strings.TrimSpace(os.Getenv("TELEGRAM_WEBHOOK_URL")),
+		WebhookSecret:     strings.TrimSpace(os.Getenv("TELEGRAM_WEBHOOK_SECRET")),
+		MaxFileSize:       clampTelegramUploadLimit(getEnvInt64("BOT_MAX_FILE_SIZE_MB", 40) * 1024 * 1024),
+		DownloadTimeout:   getEnvDuration("BOT_DOWNLOAD_TIMEOUT", 300*time.Second),
+		SessionTTL:        getEnvDuration("BOT_SESSION_TTL", 30*time.Minute),
 	}
 
 	adminIDsStr := os.Getenv("TELEGRAM_ADMIN_IDS")
@@ -157,6 +162,16 @@ func getEnvOrDefault(key, def string) string {
 		return v
 	}
 	return def
+}
+
+func clampTelegramUploadLimit(size int64) int64 {
+	if size <= 0 {
+		return telegramUploadLimit
+	}
+	if size > telegramUploadLimit {
+		return telegramUploadLimit
+	}
+	return size
 }
 
 func normalizeUsername(username string) string {

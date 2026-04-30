@@ -31,7 +31,6 @@ var enTranslations = map[string]string{
 	"help_cmd_start":     "Start bot",
 	"help_cmd_help":      "Show help",
 	"help_cmd_status":    "Check account status & limit",
-	"help_cmd_history":   "Download history",
 	"help_cmd_refer":     "Get referral link",
 	"help_cmd_redeem":    "Redeem referral code",
 	"help_cmd_stats":     "Bot statistics",
@@ -50,13 +49,21 @@ var enTranslations = map[string]string{
 	"expires_at":    "⏰ Valid until: %s",
 
 	// Download
-	"extracting":       "⏳ Extracting metadata...",
-	"download_failed":  "❌ Failed: %s",
-	"no_formats":       "❌ No download formats available for this URL.",
-	"select_quality":   "📹 %s\n🎬 Platform: %s\n\nSelect quality:",
-	"downloading":      "📥 Downloading %s quality...",
-	"download_success": "✅ %s (%s)",
-	"send_file_failed": "❌ Failed to send file.",
+	"extracting":        "⏳ Extracting...",
+	"extracting_source": "Extracting source...",
+	"resolving_media":   "Preparing media...",
+	"sending_hd":        "Sending HD...",
+	"sending_quality":   "Sending %s...",
+	"uploading_quality": "Uploading %s...",
+	"download_failed":   "❌ Failed: %s",
+	"no_formats":        "❌ No download formats available for this URL.",
+	"extract_preview":   "%s\n\n%s",
+	"select_quality":    "%s",
+	"downloading":       "📥 Preparing %s...",
+	"download_success":  "✅ %s (%s)",
+	"send_file_failed":  "❌ Failed to send file.",
+	"file_too_large":    "❌ File is too large to send via Telegram bot.\nSize: %s\nLimit: %s",
+	"fallback_link":     "Open original link instead:\n%s",
 
 	// History
 	"history_title": "📜 Download History (last 10)",
@@ -116,9 +123,13 @@ var enTranslations = map[string]string{
 	"inline_error_detail": "Failed: %s",
 
 	// Default
-	"default_wip": "🔜 Download feature is under development.\n\nUse /help to see available commands.",
+	"default_invalid_menu": "Invalid message or menu unavailable.\n\nSend a media URL to download directly, or use the menu below.",
 
 	// Buttons
 	"btn_download_quality": "📥 %s",
+	"origin_url":           "Origin URL",
+	"open_in_downaria":     "Open in DownAria",
+	"menu_help_button":     "Help",
+	"menu_status_button":   "Status",
 	"btn_platform":         "Platform: %s",
 }

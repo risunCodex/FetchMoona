@@ -7,6 +7,8 @@ import (
 	"errors"
 	"time"
 
+	"fetchmoona/internal/bot/models"
+
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -43,8 +45,8 @@ func (s *ReferralService) GetOrCreateCode(ctx context.Context, userID string) (s
 	code = generateCode()
 	_, err = s.db.Exec(ctx, `
 		INSERT INTO public.referral_codes (code, created_by, reward_tier, max_uses, used_count, active, expires_at)
-		VALUES ($1, $2, 'premium', 999, 0, true, $3)
-	`, code, userID, time.Now().Add(365*24*time.Hour))
+		VALUES ($1, $2, $3, 999, 0, true, $4)
+	`, code, userID, models.TierPremium, time.Now().Add(365*24*time.Hour))
 
 	return code, err
 }

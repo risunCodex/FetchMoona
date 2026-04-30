@@ -6,6 +6,7 @@ import (
 
 	"fetchmoona/internal/bot/ctxkey"
 	"fetchmoona/internal/bot/i18n"
+	"fetchmoona/internal/bot/models"
 	"fetchmoona/internal/bot/services"
 
 	tele "gopkg.in/telebot.v4"
@@ -23,7 +24,7 @@ func StatusHandler(userSvc *services.UserService) tele.HandlerFunc {
 		tier := i18n.T(lang, "tier_free")
 		limit := i18n.T(lang, "limit_free")
 		if userSvc.IsVIP(user) {
-			if user.Tier == "premium_plus" {
+			if user.Tier == models.TierPremiumPlus {
 				tier = i18n.T(lang, "tier_premium_plus")
 				limit = i18n.T(lang, "limit_premium_plus")
 			} else {

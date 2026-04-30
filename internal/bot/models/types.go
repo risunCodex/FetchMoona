@@ -2,6 +2,15 @@ package models
 
 import "time"
 
+const (
+	RoleUser  = "user"
+	RoleAdmin = "admin"
+
+	TierFree        = "free"
+	TierPremium     = "premium"
+	TierPremiumPlus = "premium_plus"
+)
+
 // User represents a bot user (maps to database users table)
 type User struct {
 	ID                   string     `db:"id"` // UUID

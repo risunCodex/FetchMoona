@@ -386,7 +386,7 @@ func newServer(cfg config.Config, d *deps) (*http.Server, error) {
 		nonceStore = apimiddleware.NewInMemoryNonceStore()
 	}
 
-	baseHandler := api.NewMux(d.logger, d.extractSvc, d.downloader, d.converter, d.merger, api.RouterOptions{
+	routerOptions := api.RouterOptions{
 		Health: api.HealthOptions{
 			Dependencies: d.depStatus,
 			Cache:        d.cache,
@@ -401,7 +401,6 @@ func newServer(cfg config.Config, d *deps) (*http.Server, error) {
 		Jobs:                       d.jobManager,
 		ArtifactStore:              d.artifactStore,
 		OutboundClient:             d.httpClient,
-		Stats:                      d.hybridStats,
 		Usage:                      d.usageSvc,
 		MediaLimiter:               mediaLimiter,
 		JobLimiter:                 jobLimiter,
@@ -409,7 +408,12 @@ func newServer(cfg config.Config, d *deps) (*http.Server, error) {
 		WebSharedSecret:            cfg.Auth.WebSharedSecret,
 		WebSignatureMaxAge:         cfg.Auth.WebSignatureMaxAge,
 		ProxyResponseHeaderTimeout: cfg.Outbound.ResponseHeaderTimeout,
-	})
+	}
+	if d.hybridStats != nil {
+		routerOptions.Stats = d.hybridStats
+	}
+
+	baseHandler := api.NewMux(d.logger, d.extractSvc, d.downloader, d.converter, d.merger, routerOptions)
 
 	var handler http.Handler = baseHandler
 	handler = apimiddleware.Chain(

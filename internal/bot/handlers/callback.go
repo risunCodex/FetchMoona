@@ -3,6 +3,8 @@ package handlers
 import (
 	"context"
 	"fmt"
+	"os"
+	"strings"
 	"time"
 
 	"fetchmoona/internal/bot/i18n"
@@ -24,11 +26,19 @@ func CallbackHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 		}
 
 		lang := i18n.DetectLang(c.Sender())
+		action, payload := resolveCallbackAction(c)
 
-		if c.Callback().Unique != "download_quality" {
+		switch action {
+		case "menu_help":
+			return HelpHandler(c)
+		case "menu_status":
+			return StatusHandler(userSvc)(c)
+		}
+
+		if action != "download_quality" {
 			return nil
 		}
-		data := CallbackData{Token: c.Data()}
+		data := CallbackData{Token: payload}
 
 		user, _ := userSvc.GetOrCreate(context.Background(), c.Sender().ID, c.Sender().Username)
 		if data.Token != "" {
@@ -48,71 +58,238 @@ func CallbackHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 		if err := c.Respond(&tele.CallbackResponse{Text: i18n.T(lang, "processing")}); err != nil {
 			return err
 		}
-
-		if err := c.Edit(i18n.T(lang, "downloading", data.Quality)); err != nil {
+		qualityLabel := data.Quality
+		if strings.TrimSpace(qualityLabel) == "" {
+			qualityLabel = "default"
+		}
+		progressMsg, err := c.Bot().Send(c.Chat(), progressText(i18n.T(lang, "sending_quality", qualityLabel), 3, 8))
+		if err != nil {
 			return err
 		}
+		defer func() { _ = c.Bot().Delete(progressMsg) }()
 
 		downloadCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 
 		media, err := dlSvc.Extract(downloadCtx, data.URL)
 		if err != nil {
-			_ = c.Edit(i18n.T(lang, "download_failed", err.Error()))
+			_, _ = c.Bot().Edit(progressMsg, i18n.T(lang, "download_failed", err.Error()))
 			return nil
 		}
 
 		var downloadURL string
-		var fileSize int64
+		var selected services.Format
 		for _, f := range media.Formats {
 			if f.Quality == data.Quality {
 				downloadURL = f.URL
-				fileSize = f.Size
+				selected = f
 				break
 			}
 		}
 
 		if downloadURL == "" && len(media.Formats) > 0 {
-			downloadURL = media.Formats[0].URL
-			fileSize = media.Formats[0].Size
+			selected = media.Formats[0]
+			downloadURL = selected.URL
 		}
+		if dlSvc.SupportsAlbum(media) {
+			album, err := dlSvc.PrepareAlbum(downloadCtx, media, data.Quality, data.URL)
+			if err != nil {
+				_, _ = c.Bot().Edit(progressMsg, i18n.T(lang, "download_failed", err.Error()))
+				_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, data.URL, false)
+				return nil
+			}
+			defer dlSvc.CleanupPreparedAlbum(album)
+			if !dlSvc.EvaluateAlbumPolicy(album.TotalBytes, album.Items).AllowUpload {
+				message := i18n.T(lang, "file_too_large", formatSize(album.TotalBytes), formatSize(album.LimitBytes))
+				fallbackURL := dlSvc.BuildDownAriaFallbackURL(data.URL)
+				_, _ = c.Bot().Send(c.Chat(), message, buildFallbackMarkup(lang, fallbackURL, data.URL))
+				_ = c.Delete()
+				_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, data.URL, false)
+				return nil
+			}
+			selectedLabel := qualityLabel
+			if len(album.Items) > 0 && album.Items[0] != nil {
+				selectedLabel = data.Quality
+			}
+			_, _ = c.Bot().Edit(progressMsg, progressText(i18n.T(lang, "uploading_quality", selectedLabel), 8, 8))
+			success, _ := sendPreparedAlbum(c, media, album, buildOriginOnlyMarkup(lang, data.URL))
+			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, data.URL, success)
+			if !success {
+				return c.Send(i18n.T(lang, "send_file_failed"))
+			}
+			return nil
+		}
+		selected.URL = downloadURL
+		selected.Quality = data.Quality
+		selectedLabel := displayQuality(selected)
+		if strings.TrimSpace(selected.Quality) == "" {
+			selected.Quality = selectedLabel
+		}
+		data.Quality = selected.Quality
 
-		reader, _, err := dlSvc.Download(downloadCtx, downloadURL)
+		prepared, err := dlSvc.PrepareDownload(downloadCtx, media, selected, data.URL)
 		if err != nil {
-			_ = c.Edit(i18n.T(lang, "download_failed", err.Error()))
+			_, _ = c.Bot().Edit(progressMsg, i18n.T(lang, "download_failed", err.Error()))
 			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, data.URL, false)
 			return nil
 		}
-		defer reader.Close()
+		defer dlSvc.CleanupPreparedDownload(prepared)
 
-		caption := i18n.T(lang, "download_success", media.Title, data.Quality)
-
-		var sendErr error
-		fileName := media.Title + ".mp4"
-		if fileSize > 50*1024*1024 {
-			_, sendErr = c.Bot().Send(c.Chat(), &tele.Document{
-				File:     tele.FromReader(reader),
-				FileName: fileName,
-				Caption:  caption,
-			})
-		} else {
-			_, sendErr = c.Bot().Send(c.Chat(), &tele.Video{
-				File:     tele.FromReader(reader),
-				FileName: fileName,
-				Caption:  caption,
-			})
+		if prepared == nil {
+			_, _ = c.Bot().Edit(progressMsg, i18n.T(lang, "download_failed", i18n.T(lang, "error_generic")))
+			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, data.URL, false)
+			return nil
 		}
 
-		success := sendErr == nil
-		_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, data.URL, success)
+		if !dlSvc.EvaluateSendPolicy(prepared.SizeBytes).AllowUpload {
+			message := i18n.T(lang, "file_too_large", formatSize(prepared.SizeBytes), formatSize(prepared.LimitBytes))
+			fallbackURL := dlSvc.BuildDownAriaFallbackURL(data.URL)
+			_, _ = c.Bot().Send(c.Chat(), message, buildFallbackMarkup(lang, fallbackURL, data.URL))
+			_ = c.Delete()
+			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, data.URL, false)
+			return nil
+		}
+		_, _ = c.Bot().Edit(progressMsg, progressText(i18n.T(lang, "uploading_quality", selectedLabel), 8, 8))
 
-		_ = c.Delete()
+		success, _ := sendPreparedMedia(c, media, prepared, buildOriginOnlyMarkup(lang, data.URL))
+
+		_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, data.URL, success)
 
 		if !success {
 			return c.Send(i18n.T(lang, "send_file_failed"))
 		}
 		return nil
 	}
+}
+
+func sendPreparedAlbum(c tele.Context, media *services.Media, album *services.PreparedAlbum, markup *tele.ReplyMarkup) (bool, error) {
+	if album == nil || len(album.Items) == 0 {
+		return false, fmt.Errorf("prepared album missing items")
+	}
+	items := make(tele.Album, 0, len(album.Items))
+	files := make([]*os.File, 0, len(album.Items))
+	defer func() {
+		for _, file := range files {
+			_ = file.Close()
+		}
+	}()
+	for _, item := range album.Items {
+		if item == nil || strings.TrimSpace(item.FilePath) == "" {
+			continue
+		}
+		file, err := os.Open(item.FilePath)
+		if err != nil {
+			return false, err
+		}
+		files = append(files, file)
+		if strings.HasPrefix(strings.ToLower(item.ContentType), "image/") {
+			items = append(items, &tele.Photo{File: tele.FromReader(file), Caption: "", CaptionAbove: false})
+			continue
+		}
+		items = append(items, &tele.Document{File: tele.FromReader(file), FileName: item.FileName})
+	}
+	if len(items) == 0 {
+		return false, fmt.Errorf("prepared album contains no sendable items")
+	}
+	items.SetCaption(buildFinalCaption(media, album.Items[0]))
+	if err := c.SendAlbum(items, &tele.SendOptions{ParseMode: tele.ModeHTML}); err != nil {
+		return false, err
+	}
+	if markup != nil {
+		_, err := c.Bot().Send(c.Chat(), buildFinalCaption(media, album.Items[0]), &tele.SendOptions{ParseMode: tele.ModeHTML}, markup)
+		if err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+func resolveCallbackAction(c tele.Context) (action string, payload string) {
+	if c == nil || c.Callback() == nil {
+		return "", ""
+	}
+	raw := strings.TrimSpace(c.Callback().Data)
+	raw = strings.TrimPrefix(raw, "\f")
+	if unique := strings.TrimSpace(c.Callback().Unique); unique != "" {
+		payload = strings.TrimSpace(c.Data())
+		if payload == "" && strings.HasPrefix(raw, unique) {
+			if parts := strings.SplitN(raw, "|", 2); len(parts) == 2 {
+				payload = strings.TrimSpace(parts[1])
+			}
+		}
+		return unique, payload
+	}
+	if raw == "" {
+		return "", ""
+	}
+	parts := strings.SplitN(raw, "|", 2)
+	action = strings.TrimSpace(parts[0])
+	if len(parts) == 2 {
+		payload = strings.TrimSpace(parts[1])
+	}
+	return action, payload
+}
+
+func sendPreparedMedia(c tele.Context, media *services.Media, prepared *services.PreparedDownload, markup *tele.ReplyMarkup) (bool, error) {
+	if prepared == nil || strings.TrimSpace(prepared.FilePath) == "" {
+		return false, fmt.Errorf("prepared download missing file path")
+	}
+	file, err := os.Open(prepared.FilePath)
+	if err != nil {
+		return false, err
+	}
+	defer file.Close()
+
+	caption := buildFinalCaption(media, prepared)
+
+	if strings.HasPrefix(strings.ToLower(prepared.ContentType), "video/") {
+		_, err = c.Bot().Send(c.Chat(), &tele.Video{
+			File:     tele.FromReader(file),
+			FileName: prepared.FileName,
+			Caption:  caption,
+		}, &tele.SendOptions{ParseMode: tele.ModeHTML}, markup)
+	} else {
+		_, err = c.Bot().Send(c.Chat(), &tele.Document{
+			File:     tele.FromReader(file),
+			FileName: prepared.FileName,
+			Caption:  caption,
+		}, &tele.SendOptions{ParseMode: tele.ModeHTML}, markup)
+	}
+	return err == nil, err
+}
+
+func buildFinalCaption(media *services.Media, prepared *services.PreparedDownload) string {
+	title := prepared.FileName
+	if media != nil && strings.TrimSpace(media.Title) != "" {
+		title = media.Title
+	}
+	author := ""
+	if media != nil {
+		author = firstNonEmptyString(string(media.Username), string(media.Author), string(media.Uploader), string(media.Channel))
+	}
+	title = htmlEscape(strings.TrimSpace(title))
+	if author == "" {
+		return fmt.Sprintf("<blockquote>%s</blockquote>", title)
+	}
+	author = strings.TrimSpace(author)
+	if !strings.HasPrefix(author, "@") {
+		author = "@" + author
+	}
+	return fmt.Sprintf("%s\n<blockquote>%s</blockquote>", htmlEscape(author), title)
+}
+
+func htmlEscape(value string) string {
+	replacer := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+	return replacer.Replace(value)
+}
+
+func firstNonEmptyString(values ...string) string {
+	for _, value := range values {
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 // formatSize formats bytes to human-readable string

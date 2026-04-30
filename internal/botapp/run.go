@@ -17,6 +17,7 @@ import (
 	"fetchmoona/internal/bot/middleware"
 	"fetchmoona/internal/bot/services"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	tele "gopkg.in/telebot.v4"
 )
@@ -50,7 +51,15 @@ func NewRuntime(ctx context.Context, cfg *botconfig.Config) (*Runtime, error) {
 		return nil, fmt.Errorf("%w: %v", ErrPermanentStartFailure, err)
 	}
 
-	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+	dbConfig, err := pgxpool.ParseConfig(cfg.DatabaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse bot dsn: %w", err)
+	}
+
+	// Disable prepared statement caching for compatibility with transaction-mode poolers.
+	dbConfig.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+
+	pool, err := pgxpool.NewWithConfig(ctx, dbConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -68,6 +77,7 @@ func NewRuntime(ctx context.Context, cfg *botconfig.Config) (*Runtime, error) {
 	b, err := tele.NewBot(tele.Settings{
 		Token:   cfg.TelegramToken,
 		Poller:  &tele.LongPoller{Timeout: 10 * time.Second},
+		Client:  services.NewHTTPClient(cfg.BotUserAgent, 30*time.Second),
 		Offline: cfg.DeliveryMode() == botconfig.DeliveryModeWebhook,
 		OnError: func(err error, c tele.Context) {
 			if c != nil {
@@ -91,13 +101,12 @@ func NewRuntime(ctx context.Context, cfg *botconfig.Config) (*Runtime, error) {
 }
 
 func (r *Runtime) registerHandlers() {
-	authMw := middleware.NewAuth(r.userSvc)
+	authMw := middleware.NewAuth(r.cfg, r.userSvc)
 	loggerMw := middleware.Logging
 
 	r.bot.Handle("/start", loggerMw(authMw.Wrap(handlers.StartHandler(r.userSvc, r.refSvc))))
 	r.bot.Handle("/help", loggerMw(authMw.Wrap(handlers.HelpHandler)))
 	r.bot.Handle("/status", loggerMw(authMw.Wrap(handlers.StatusHandler(r.userSvc))))
-	r.bot.Handle("/history", loggerMw(authMw.Wrap(handlers.HistoryHandler(r.userSvc))))
 	r.bot.Handle("/refer", loggerMw(authMw.Wrap(handlers.ReferHandler(r.cfg, r.userSvc, r.refSvc))))
 	r.bot.Handle("/redeem", loggerMw(authMw.Wrap(handlers.RedeemHandler(r.userSvc, r.refSvc))))
 

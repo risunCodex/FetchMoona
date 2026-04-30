@@ -7,6 +7,7 @@ import (
 
 	"fetchmoona/internal/bot/ctxkey"
 	"fetchmoona/internal/bot/i18n"
+	"fetchmoona/internal/bot/models"
 	"fetchmoona/internal/bot/services"
 
 	tele "gopkg.in/telebot.v4"
@@ -32,7 +33,7 @@ func StartHandler(userSvc *services.UserService, refSvc *services.ReferralServic
 
 		tier := i18n.T(lang, "tier_free")
 		if userSvc.IsVIP(user) {
-			if user.Tier == "premium_plus" {
+			if user.Tier == models.TierPremiumPlus {
 				tier = i18n.T(lang, "tier_premium_plus")
 			} else {
 				tier = i18n.T(lang, "tier_premium")

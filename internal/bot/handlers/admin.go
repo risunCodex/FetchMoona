@@ -9,6 +9,7 @@ import (
 
 	"fetchmoona/internal/bot/config"
 	"fetchmoona/internal/bot/i18n"
+	"fetchmoona/internal/bot/models"
 	"fetchmoona/internal/bot/services"
 
 	tele "gopkg.in/telebot.v4"
@@ -69,9 +70,9 @@ func VIPHandler(cfg *config.Config, userSvc *services.UserService) tele.HandlerF
 
 		_, err := userSvc.Exec(context.Background(), `
 			UPDATE public.users 
-			SET tier = 'premium', tier_expires_at = $1 
-			WHERE telegram_id = $2
-		`, expiresAt, targetID)
+			SET tier = $1, tier_expires_at = $2 
+			WHERE telegram_id = $3
+		`, models.TierPremium, expiresAt, targetID)
 
 		if err != nil {
 			return c.Send(i18n.T(lang, "vip_failed"))

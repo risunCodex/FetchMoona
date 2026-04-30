@@ -12,5 +12,9 @@ func DefaultHandler(c tele.Context) error {
 	}
 
 	lang := i18n.DetectLang(c.Sender())
-	return c.Send(i18n.T(lang, "default_wip"))
+	markup := &tele.ReplyMarkup{}
+	helpButton := markup.Data(i18n.T(lang, "menu_help_button"), "menu_help")
+	statusButton := markup.Data(i18n.T(lang, "menu_status_button"), "menu_status")
+	markup.Inline(markup.Row(helpButton, statusButton))
+	return c.Send(i18n.T(lang, "default_invalid_menu"), markup)
 }

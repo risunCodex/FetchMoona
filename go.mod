@@ -3,6 +3,7 @@ module fetchmoona
 go 1.24.0
 
 require (
+	github.com/google/uuid v1.1.2
 	github.com/jackc/pgx/v5 v5.7.1
 	github.com/joho/godotenv v1.5.1
 	github.com/melbahja/got v0.7.0

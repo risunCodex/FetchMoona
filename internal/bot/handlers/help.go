@@ -17,7 +17,6 @@ func HelpHandler(c tele.Context) error {
 /start - %s
 /help - %s
 /status - %s
-/history - %s
 
 %s
 /refer - %s
@@ -39,7 +38,6 @@ https://tiktok.com/@user/video/...`,
 		i18n.T(lang, "help_cmd_start"),
 		i18n.T(lang, "help_cmd_help"),
 		i18n.T(lang, "help_cmd_status"),
-		i18n.T(lang, "help_cmd_history"),
 		i18n.T(lang, "help_referral"),
 		i18n.T(lang, "help_cmd_refer"),
 		i18n.T(lang, "help_cmd_redeem"),

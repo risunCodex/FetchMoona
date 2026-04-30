@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -338,6 +339,8 @@ type sourceResp struct {
 	Quality       string                `json:"quality,omitempty"`
 	URL           string                `json:"url"`
 	MIMEType      string                `json:"mime_type,omitempty"`
+	Width         int                   `json:"width,omitempty"`
+	Height        int                   `json:"height,omitempty"`
 	FileSizeBytes int64                 `json:"file_size_bytes,omitempty"`
 	StreamProfile extract.StreamProfile `json:"stream_profile,omitempty"`
 	IsProgressive bool                  `json:"is_progressive"`
@@ -622,9 +625,11 @@ func filterAndMapMedia(items []extract.MediaItem) []mediaItemResp {
 				continue
 			}
 			sources = append(sources, sourceResp{
-				Quality:       source.Quality,
+				Quality:       displaySourceQuality(source),
 				URL:           source.URL,
 				MIMEType:      source.MIMEType,
+				Width:         source.Width,
+				Height:        source.Height,
 				FileSizeBytes: source.FileSizeBytes,
 				StreamProfile: source.StreamProfile,
 				IsProgressive: source.IsProgressive,
@@ -645,4 +650,58 @@ func filterAndMapMedia(items []extract.MediaItem) []mediaItemResp {
 		})
 	}
 	return filtered
+}
+
+func displaySourceQuality(source extract.MediaSource) string {
+	if source.Width > 0 && source.Height > 0 {
+		base := strconv.Itoa(source.Width) + "x" + strconv.Itoa(source.Height)
+		switch {
+		case source.Height >= 2160:
+			return base + " (4K)"
+		case source.Height >= 1440:
+			return base + " (2K)"
+		case source.Height >= 1080:
+			return base + " (FHD)"
+		case source.Height >= 720:
+			return base + " (HD)"
+		case source.Height >= 480:
+			return base + " (SD)"
+		default:
+			return base
+		}
+	}
+	quality := strings.TrimSpace(source.Quality)
+	if quality == "" {
+		return quality
+	}
+	if normalized := normalizeDisplayQuality(quality); normalized != "" {
+		return normalized
+	}
+	return quality
+}
+
+func normalizeDisplayQuality(quality string) string {
+	q := strings.ToLower(strings.TrimSpace(quality))
+	switch {
+	case strings.Contains(q, "2160") || strings.Contains(q, "4k"):
+		return "4K"
+	case strings.Contains(q, "1440") || strings.Contains(q, "2k"):
+		return "2K"
+	case strings.Contains(q, "1080") || strings.Contains(q, "fhd"):
+		return "FHD"
+	case strings.Contains(q, "720") || strings.Contains(q, "hd"):
+		return "HD"
+	case strings.Contains(q, "480") || strings.Contains(q, "sd"):
+		return "SD"
+	case strings.Contains(q, "360"):
+		return "360p"
+	case strings.Contains(q, "240"):
+		return "240p"
+	case strings.Contains(q, "144"):
+		return "144p"
+	case strings.Contains(q, "audio") || strings.Contains(q, "mp3"):
+		return "Audio"
+	default:
+		return ""
+	}
 }

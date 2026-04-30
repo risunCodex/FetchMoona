@@ -31,7 +31,6 @@ var idTranslations = map[string]string{
 	"help_cmd_start":     "Mulai bot",
 	"help_cmd_help":      "Tampilkan bantuan",
 	"help_cmd_status":    "Cek status akun & limit",
-	"help_cmd_history":   "Riwayat download",
 	"help_cmd_refer":     "Dapatkan link referral",
 	"help_cmd_redeem":    "Tukar kode referral",
 	"help_cmd_stats":     "Statistik bot",
@@ -50,13 +49,21 @@ var idTranslations = map[string]string{
 	"expires_at":    "⏰ Berlaku hingga: %s",
 
 	// Download
-	"extracting":       "⏳ Mengekstrak metadata...",
-	"download_failed":  "❌ Gagal: %s",
-	"no_formats":       "❌ Tidak ada format download tersedia untuk URL ini.",
-	"select_quality":   "📹 %s\n🎬 Platform: %s\n\nPilih kualitas:",
-	"downloading":      "📥 Downloading %s quality...",
-	"download_success": "✅ %s (%s)",
-	"send_file_failed": "❌ Gagal mengirim file.",
+	"extracting":        "⏳ Mengekstrak...",
+	"extracting_source": "Mengekstrak sumber...",
+	"resolving_media":   "Menyiapkan media...",
+	"sending_hd":        "Mengirim HD...",
+	"sending_quality":   "Mengirim %s...",
+	"uploading_quality": "Mengunggah %s...",
+	"download_failed":   "❌ Gagal: %s",
+	"no_formats":        "❌ Tidak ada format download tersedia untuk URL ini.",
+	"extract_preview":   "%s\n\n%s",
+	"select_quality":    "%s",
+	"downloading":       "📥 Menyiapkan %s...",
+	"download_success":  "✅ %s (%s)",
+	"send_file_failed":  "❌ Gagal mengirim file.",
+	"file_too_large":    "❌ File terlalu besar untuk dikirim lewat bot Telegram.\nUkuran: %s\nBatas: %s",
+	"fallback_link":     "Buka link asli sebagai alternatif:\n%s",
 
 	// History
 	"history_title": "📜 Riwayat Download (10 terakhir)",
@@ -116,9 +123,13 @@ var idTranslations = map[string]string{
 	"inline_error_detail": "Gagal: %s",
 
 	// Default
-	"default_wip": "🔜 Fitur download sedang dalam pengembangan.\n\nGunakan /help untuk melihat perintah yang tersedia.",
+	"default_invalid_menu": "Pesan tidak valid atau menu tidak tersedia.\n\nKirim URL media untuk langsung download, atau pilih menu di bawah.",
 
 	// Buttons
 	"btn_download_quality": "📥 %s",
+	"origin_url":           "Origin URL",
+	"open_in_downaria":     "Open in DownAria",
+	"menu_help_button":     "Help",
+	"menu_status_button":   "Status",
 	"btn_platform":         "Platform: %s",
 }

@@ -3,10 +3,12 @@ package services
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"time"
 
 	"fetchmoona/internal/bot/models"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -32,27 +34,42 @@ func nullableString(s string) *string {
 
 func (s *UserService) GetOrCreate(ctx context.Context, telegramID int64, username string) (*models.User, error) {
 	var user models.User
+	userID := uuid.New().String()
+	email := fmt.Sprintf("tg_%d@telegram.bot", telegramID)
 
 	_, _ = s.db.Exec(ctx, `
 		UPDATE public.users 
-		SET tier = 'free' 
+		SET tier = $2 
 		WHERE telegram_id = $1 
-		AND tier = 'premium' 
+		AND tier = $3 
 		AND tier_expires_at IS NOT NULL 
 		AND tier_expires_at < NOW()
-	`, telegramID)
+	`, telegramID, models.TierFree, models.TierPremium)
 
 	err := s.db.QueryRow(ctx, `
 		INSERT INTO public.users (id, email, telegram_id, telegram_username, role, tier, last_bot_interaction_at)
-		VALUES (gen_random_uuid(), 'tg_' || $1 || '@telegram.bot', $1, $2, 'user', 'free', NOW())
+		VALUES ($1, $2, $3, $4, $5, $6, NOW())
 		ON CONFLICT (telegram_id) DO UPDATE SET 
 			telegram_username = EXCLUDED.telegram_username,
 			last_bot_interaction_at = NOW()
 		RETURNING id, telegram_id, telegram_username, role, tier, tier_expires_at, bot_blocked, created_at
-	`, telegramID, nullableString(username)).Scan(
+	`, userID, email, telegramID, nullableString(username), models.RoleUser, models.TierFree).Scan(
 		&user.ID, &user.TelegramID, &user.TelegramUsername, &user.Role, &user.Tier, &user.TierExpiresAt, &user.BotBlocked, &user.CreatedAt,
 	)
 	return &user, err
+}
+
+func (s *UserService) EnsureAdminProfile(ctx context.Context, telegramID int64) error {
+	_, err := s.db.Exec(ctx, `
+		UPDATE public.users
+		SET role = $2,
+		    tier = $3,
+		    tier_expires_at = NULL,
+		    bot_blocked = false,
+		    last_bot_interaction_at = NOW()
+		WHERE telegram_id = $1
+	`, telegramID, models.RoleAdmin, models.TierPremiumPlus)
+	return err
 }
 
 func (s *UserService) GetStats(ctx context.Context, userID string) (total, today int, err error) {
@@ -100,7 +117,7 @@ func (s *UserService) GetDownloadChoice(ctx context.Context, telegramID int64, t
 }
 
 func (s *UserService) IsVIP(user *models.User) bool {
-	if user.Tier != "premium" && user.Tier != "premium_plus" {
+	if user.Tier != models.TierPremium && user.Tier != models.TierPremiumPlus {
 		return false
 	}
 	if user.TierExpiresAt != nil && user.TierExpiresAt.Before(time.Now()) {
