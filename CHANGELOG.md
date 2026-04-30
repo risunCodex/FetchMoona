@@ -27,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Trusted web API surface** via `/api/v1/web/*` with HMAC validation headers from DownAria.
-- **API key enforcement from database settings** using `public.settings['fetchmoona.api_key_required']`.
+- **API key enforcement from database settings** using `public.system_config['fetchmoona.api_key_required']`.
 - **Database-backed usage service** for API keys, usage events, daily stats, account lookup, and tier-aware rate limiting.
 - **DB-backed route rate limiting** from `public.rate_limit_rules`, including seeded defaults for `public`, `user`, `premium`, and `premium_plus` tiers.
 - **Admin-unlimited rate-limit behavior** by resolving account role/tier from `public.users` and bypassing limiter for admins.

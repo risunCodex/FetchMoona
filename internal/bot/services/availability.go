@@ -16,7 +16,7 @@ func IsTelegramServiceBlocked(ctx context.Context, db *pgxpool.Pool) bool {
 	}
 	rows, err := db.Query(ctx, `
 		SELECT key, value
-		FROM public.settings
+		FROM public.system_config
 		WHERE key IN ('fetchmoona.availability.mode', 'fetchmoona.availability.disabled_services')`)
 	if err != nil {
 		return false

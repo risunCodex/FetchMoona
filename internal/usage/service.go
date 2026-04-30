@@ -463,7 +463,7 @@ func cloneRateLimitRules(input []RateLimitRule) []RateLimitRule {
 
 func (s *Service) loadAPIKeyRequired(ctx context.Context) (bool, error) {
 	var raw string
-	err := s.pool.QueryRow(ctx, `SELECT value #>> '{}' FROM public.settings WHERE key = $1`, apiKeyRequiredSettingKey).Scan(&raw)
+	err := s.pool.QueryRow(ctx, `SELECT value #>> '{}' FROM public.system_config WHERE key = $1`, apiKeyRequiredSettingKey).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -538,7 +538,7 @@ func (s *Service) ensureSchema(ctx context.Context) error {
 		return nil
 	}
 
-	required := []string{"api_keys", "settings", "rate_limit_rules", "events", "daily_stats"}
+	required := []string{"api_keys", "system_config", "rate_limit_rules", "events", "daily_stats"}
 	for _, table := range required {
 		var exists bool
 		err := s.pool.QueryRow(ctx, `

@@ -23,7 +23,7 @@ Protected routes under `/api/v1/web/*` require HMAC signature headers from DownA
 
 ### Public API Mode
 Routes under `/api/v1/*` are anonymous by default.
-When `DATABASE_URL` is configured and `public.settings['fetchmoona.api_key_required']` is true, `/api/v1/*` requires `X-API-Key` validated against `public.api_keys`.
+When `DATABASE_URL` is configured and `public.system_config['fetchmoona.api_key_required']` is true, `/api/v1/*` requires `X-API-Key` validated against `public.api_keys`.
 Trusted frontend routes under `/api/v1/web/*` still use HMAC validation.
 
 ## Endpoints

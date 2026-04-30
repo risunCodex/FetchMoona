@@ -12,7 +12,7 @@ Fetchmoona is a Go service for extracting media metadata and producing downloada
 - universal extraction and source selection through `yt-dlp`
 - synchronous `download`, `convert`, and `merge` endpoints, with `/download` as the primary smart artifact endpoint
 - asynchronous jobs with persisted manifests and artifact fetch endpoints used as the follow-up path when `/download` returns `202`
-- split route security: `/api/v1/*` stays anonymous by default, but switches to DB-backed `X-API-Key` enforcement when `public.settings['fetchmoona.api_key_required']` is true; `/api/v1/web/*` stays HMAC-protected for trusted DownAria web traffic
+- split route security: `/api/v1/*` stays anonymous by default, but switches to DB-backed `X-API-Key` enforcement when `public.system_config['fetchmoona.api_key_required']` is true; `/api/v1/web/*` stays HMAC-protected for trusted DownAria web traffic
 - optional single-binary mode: the main `fetchmoona` process can also run the Telegram bot in the same container/process
 - structured error model, health reporting, and runtime safeguards
 - pretty terminal logging mode with startup banner for interactive runs
@@ -58,7 +58,7 @@ go run ./cmd/fetchmoona
 
 - API routes and async flow are summarized in this README and `AGENTS.md`
 - Authentication:
-  - `/api/v1/*` is anonymous in media-only mode, or DB-enforced with `X-API-Key` when `public.settings['fetchmoona.api_key_required']` is enabled
+  - `/api/v1/*` is anonymous in media-only mode, or DB-enforced with `X-API-Key` when `public.system_config['fetchmoona.api_key_required']` is enabled
   - `/api/v1/web/*` requires HMAC signed DownAria headers (`X-DA-Timestamp`, `X-DA-Nonce`, `X-DA-Signature`; optional `X-DA-User-Id`)
 - Environment defaults and optional knobs are documented in `.env.example`
 
@@ -92,8 +92,8 @@ go run ./cmd/fetchmoona
 
 - Server runtime:
   - no core database tables required for extract/download/merge/convert
-  - with `DATABASE_URL` plus core backend tables, runtime also uses `public.api_keys`, `public.settings`, `public.rate_limit_rules`, `public.events`, `public.daily_stats`, `public.system_stats`, and `public.users`
-  - `public.system_config` is optional and only used when `ENABLE_DB_CONFIG=true`
+  - with `DATABASE_URL` plus core backend tables, runtime also uses `public.api_keys`, `public.system_config`, `public.rate_limit_rules`, `public.events`, `public.daily_stats`, `public.system_stats`, and `public.users`
+  - `public.system_config` is part of the core shared schema and stores dynamic API-key, availability, and runtime config
 - Bot-only tables:
   - `public.users`
   - `public.referral_codes`

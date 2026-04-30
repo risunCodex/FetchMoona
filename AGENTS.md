@@ -129,7 +129,7 @@ It captures the project's build/test commands, API intent, and coding style.
 - Route security: `WEB_SHARED_SECRET` and `WEB_SIGNATURE_MAX_AGE`
 - Shared database: `DATABASE_URL`
   - Media server runtime does not require core DB tables for extract/download/merge/convert.
-  - When `DATABASE_URL` and the core backend tables are present, runtime also enables DB-backed API-key validation from `public.api_keys`, dynamic API-key requirement from `public.settings['fetchmoona.api_key_required']`, DB route limits from `public.rate_limit_rules`, usage events in `public.events`, daily rollups in `public.daily_stats`, and user/tier lookup from `public.users`.
+  - When `DATABASE_URL` and the core backend tables are present, runtime also enables DB-backed API-key validation from `public.api_keys`, dynamic API-key requirement from `public.system_config['fetchmoona.api_key_required']`, DB route limits from `public.rate_limit_rules`, usage events in `public.events`, daily rollups in `public.daily_stats`, and user/tier lookup from `public.users`.
   - If `DATABASE_URL` is set but the core backend schema is absent, backend media routes fail open to anonymous/media-only behavior while bot-specific DB flows can still run.
 	- Bot flows use `public.users`, `public.referral_codes`, `public.referral_redemptions`, and `public.events`.
 	- Bot download-choice sessions are Redis-backed via `BOT_REDIS_URL`; they must not be persisted in Supabase/Postgres.
@@ -147,7 +147,7 @@ It captures the project's build/test commands, API intent, and coding style.
 
 ### Standalone Mode
 - `/api/v1/*` accepts anonymous traffic in media-only mode.
-- `/api/v1/*` switches to `X-API-Key` enforcement only when `public.settings['fetchmoona.api_key_required']` resolves true through the DB-backed usage service.
+- `/api/v1/*` switches to `X-API-Key` enforcement only when `public.system_config['fetchmoona.api_key_required']` resolves true through the DB-backed usage service.
 - `/api/v1/web/*` always remains web-trust protected when enabled in the server pipeline.
 
 ## Health And Diagnostics

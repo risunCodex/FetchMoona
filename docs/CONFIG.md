@@ -97,7 +97,7 @@ Rule fields:
 
 Notes:
 - Identity keying is `api_key_id` (API key caller), `user_id` (trusted web user), otherwise client IP.
-- `/api/v1/*` only requires `X-API-Key` when `public.settings['fetchmoona.api_key_required']` resolves to `true`.
+- `/api/v1/*` only requires `X-API-Key` when `public.system_config['fetchmoona.api_key_required']` resolves to `true`.
 - API keys are validated against active rows in `public.api_keys` and inherit rate-limit role from the owning `public.users` row.
 - Rules are managed from DownAria console (`/console/rate-limits`).
 - If no rule matches, requests are allowed.
@@ -185,7 +185,7 @@ CREATE TABLE public.events (
 **Additional backend tables**
 ```sql
 CREATE TABLE public.api_keys (...);
-CREATE TABLE public.settings (...);
+CREATE TABLE public.system_config (...);
 CREATE TABLE public.rate_limit_rules (...);
 CREATE TABLE public.daily_stats (...);
 CREATE TABLE public.system_stats (...);
@@ -201,7 +201,7 @@ CREATE TABLE public.referral_redemptions (...);
 Notes:
 - Server runtime does not require core DB tables for basic media routes, but `DATABASE_URL` enables DB-backed limits and usage analytics.
 - Server runtime does not require core DB tables for basic media routes, but `DATABASE_URL` plus the core backend schema enables DB-backed API-key enforcement, limits, usage events, and daily stats.
-- `public.system_config` is optional and only used when `ENABLE_DB_CONFIG=true`.
+- `public.system_config` is part of the core shared schema and stores dynamic API-key, availability, and runtime config.
 - Bot-only tables: `public.users`, `public.referral_codes`, `public.referral_redemptions`, `public.events`.
 - Bot download-choice sessions live in Redis, not in Supabase/Postgres.
 

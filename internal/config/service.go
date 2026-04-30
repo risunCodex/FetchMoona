@@ -46,7 +46,7 @@ func (c *ConfigService) Get(key string) (interface{}, error) {
 	defer cancel()
 
 	var valueJSON []byte
-	err := c.pool.QueryRow(ctx, `SELECT value FROM system_config WHERE key = $1`, key).Scan(&valueJSON)
+	err := c.pool.QueryRow(ctx, `SELECT value FROM public.system_config WHERE key = $1`, key).Scan(&valueJSON)
 	if err == nil {
 		var val interface{}
 		if err := json.Unmarshal(valueJSON, &val); err == nil {

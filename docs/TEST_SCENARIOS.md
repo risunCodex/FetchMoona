@@ -261,7 +261,7 @@ The cleanup goroutine only catches jobs that exceed `maxDuration` while the serv
 | `EXTRACT_TIMEOUT` upper bound | ✅ | Must be `< 5 minutes` |
 | `MAX_MEDIA_DURATION` upper bound | ✅ | Must be `< 2 hours` |
 
-**No issues found.** Config is loaded once at startup; there is no runtime DB-backed config reload (the `system_config` table in migration 005 is not yet wired to the running service — it is a future capability).
+**No issues found.** Config is loaded once at startup; API-key requirement and availability are loaded from `public.system_config`; broader runtime config still falls back to environment values unless DB config is explicitly enabled.
 
 ### HybridStatsStore (`internal/usage/service.go`)
 
