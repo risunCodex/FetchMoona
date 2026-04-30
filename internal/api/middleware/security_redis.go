@@ -15,12 +15,14 @@ type HybridNonceStore struct {
 	mu       sync.Mutex
 	degraded bool
 	logger   *slog.Logger
+	done     chan struct{}
 }
 
 func NewHybridNonceStore(redisURL string, cleanupEvery time.Duration, logger *slog.Logger) WebNonceStore {
 	h := &HybridNonceStore{
 		fallback: NewInMemoryNonceStore().(*inMemoryNonceStore),
 		logger:   logger,
+		done:     make(chan struct{}),
 	}
 	if cleanupEvery > 0 {
 		h.fallback.cleanupEvery = cleanupEvery
@@ -70,20 +72,33 @@ func (h *HybridNonceStore) healthCheck() {
 
 	consecutiveSuccesses := 0
 
-	for range ticker.C {
-		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-		err := h.redis.Ping(ctx).Err()
-		cancel()
+	for {
+		select {
+		case <-h.done:
+			return
+		case <-ticker.C:
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			err := h.redis.Ping(ctx).Err()
+			cancel()
 
-		if err == nil {
-			consecutiveSuccesses++
-			if consecutiveSuccesses >= 3 && h.isDegraded() {
-				h.clearDegraded()
+			if err == nil {
+				consecutiveSuccesses++
+				if consecutiveSuccesses >= 3 && h.isDegraded() {
+					h.clearDegraded()
+					consecutiveSuccesses = 0
+				}
+			} else {
 				consecutiveSuccesses = 0
 			}
-		} else {
-			consecutiveSuccesses = 0
 		}
+	}
+}
+
+// Close stops the health check goroutine and closes the Redis client.
+func (h *HybridNonceStore) Close() {
+	close(h.done)
+	if h.redis != nil {
+		h.redis.Close()
 	}
 }
 

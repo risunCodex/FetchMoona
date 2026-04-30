@@ -27,6 +27,8 @@ type statsStore struct {
 	currentDate     string
 	updatedAt       time.Time
 	lastCleanup     time.Time
+	lastPersist     time.Time
+	dirty           bool
 	visitorsTotal   int64
 	visitorsToday   int64
 	extractTotal    int64
@@ -151,6 +153,12 @@ func (s *statsStore) snapshot() statsResponse {
 	if s.updatedAt.IsZero() {
 		s.updatedAt = now
 	}
+	// Flush any debounced dirty state on read.
+	if s.dirty {
+		s.dirty = false
+		s.lastPersist = now
+		s.flushToDisk()
+	}
 	resp := statsResponse{
 		UpdatedAt: s.updatedAt.Format(time.RFC3339),
 	}
@@ -207,6 +215,21 @@ func (s *statsStore) loadFromFile() {
 }
 
 func (s *statsStore) persistLocked() {
+	if s.filePath == "" {
+		return
+	}
+	now := time.Now()
+	// Debounce: persist at most once per second to avoid I/O bottleneck under high load.
+	if now.Sub(s.lastPersist) < time.Second {
+		s.dirty = true
+		return
+	}
+	s.dirty = false
+	s.lastPersist = now
+	s.flushToDisk()
+}
+
+func (s *statsStore) flushToDisk() {
 	if s.filePath == "" {
 		return
 	}

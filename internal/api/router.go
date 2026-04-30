@@ -419,6 +419,10 @@ func (r *usageRecorder) Write(data []byte) (int, error) {
 	return written, err
 }
 
+func (r *usageRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
 func emitUsageEvent(r *http.Request, options RouterOptions, success bool, status int, failureCode string, platformRequested string, bytesOut int64, cookieHeader string) {
 	if options.Usage == nil || r == nil {
 		return

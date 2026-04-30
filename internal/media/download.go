@@ -198,8 +198,10 @@ func (s *Downloader) downloadWithGot(ctx context.Context, req DownloadRequest, f
 	}
 	targetPath := filepath.Join(tmpDir, filepath.Base(filename))
 
-	// Configure Got downloader
-	g := got.New()
+	// Configure Got downloader with request context for cancellation support.
+	// got.NewWithContext propagates ctx to downloads initiated via g.Download(),
+	// but g.Do() requires us to pass context through the Got instance.
+	g := got.NewWithContext(ctx)
 	g.Client = s.client.HTTPClientWithoutTimeout()
 
 	headers := buildHeaders(req)
@@ -218,7 +220,7 @@ func (s *Downloader) downloadWithGot(ctx context.Context, req DownloadRequest, f
 
 	s.logInfo(ctx, "download_stage", slog.String("stage", "got_start"), slog.String("url", req.URL))
 
-	// Handle progress
+	// Handle progress and context cancellation
 	stopProgress := make(chan struct{})
 	if update != nil {
 		go func() {
@@ -242,7 +244,20 @@ func (s *Downloader) downloadWithGot(ctx context.Context, req DownloadRequest, f
 		}()
 	}
 
-	err = g.Do(download)
+	// Use g.Download which properly propagates context for cancellation.
+	// We set headers and concurrency on the Got instance's download via Do,
+	// but since Do doesn't propagate context, we run in a goroutine and
+	// monitor context cancellation ourselves.
+	downloadDone := make(chan error, 1)
+	go func() {
+		downloadDone <- g.Do(download)
+	}()
+
+	select {
+	case err = <-downloadDone:
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
 	close(stopProgress)
 
 	if err != nil {
@@ -298,16 +313,20 @@ func moveByCopy(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	defer in.Close()
 
 	out, err := os.Create(dst)
 	if err != nil {
+		in.Close()
 		return err
 	}
-	defer out.Close()
 
-	if _, err := io.Copy(out, in); err != nil {
-		return err
+	_, copyErr := io.Copy(out, in)
+	in.Close()
+	out.Close()
+
+	if copyErr != nil {
+		_ = os.Remove(dst)
+		return copyErr
 	}
 	return os.Remove(src)
 }

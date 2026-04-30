@@ -50,6 +50,7 @@ type app struct {
 	artifactStore *storage.ArtifactStore
 	usageSvc      usage.UsageService
 	hybridStats   *api.HybridStatsStore
+	dbPool        *pgxpool.Pool
 	botRuntime    *botapp.Runtime
 }
 
@@ -78,6 +79,9 @@ func (a *app) Shutdown(ctx context.Context) error {
 	if a.hybridStats != nil {
 		a.hybridStats.Close()
 	}
+	if a.dbPool != nil {
+		a.dbPool.Close()
+	}
 	if a.botRuntime != nil {
 		a.botRuntime.Close()
 	}
@@ -103,6 +107,7 @@ type deps struct {
 	depStatus       map[string]string
 	usageSvc        usage.UsageService
 	hybridStats     *api.HybridStatsStore
+	dbPool          *pgxpool.Pool
 	availabilitySvc *availability.DBService
 }
 
@@ -149,11 +154,13 @@ func buildDependencies(cfg config.Config) (*deps, error) {
 	}
 
 	var hybridStats *api.HybridStatsStore
+	var dbPool *pgxpool.Pool
 	if strings.TrimSpace(cfg.Usage.PostgresDSN) != "" && !strings.EqualFold(strings.TrimSpace(os.Getenv("ENABLE_DB_STATS")), "false") {
 		pool, poolErr := pgxpool.New(context.Background(), cfg.Usage.PostgresDSN)
 		if poolErr != nil {
 			logger.Warn("db_stats_disabled", "reason", poolErr)
 		} else {
+			dbPool = pool
 			hybridStats = api.NewHybridStatsStore(pool, logger)
 		}
 	}
@@ -204,6 +211,7 @@ func buildDependencies(cfg config.Config) (*deps, error) {
 		depStatus:       depStatus,
 		usageSvc:        usageSvc,
 		hybridStats:     hybridStats,
+		dbPool:          dbPool,
 		availabilitySvc: availabilitySvc,
 	}, nil
 }
@@ -256,6 +264,7 @@ func main() {
 		artifactStore: d.artifactStore,
 		usageSvc:      d.usageSvc,
 		hybridStats:   d.hybridStats,
+		dbPool:        d.dbPool,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

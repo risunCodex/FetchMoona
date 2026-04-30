@@ -5,6 +5,7 @@ import (
 
 	"fetchmoona/internal/extract"
 	"fetchmoona/internal/netutil"
+	runtime "fetchmoona/internal/runtime"
 	"fetchmoona/internal/storage"
 	"os"
 	"path/filepath"
@@ -142,5 +143,10 @@ func cleanupDownloadedPath(path string) {
 		return
 	}
 	_ = os.Remove(path)
-	_ = os.RemoveAll(filepath.Dir(path))
+	// Only remove the parent directory if it is safely under the runtime temp root.
+	parent := filepath.Dir(path)
+	root := runtime.Root()
+	if root != "" && strings.HasPrefix(parent, root) && parent != root {
+		_ = os.RemoveAll(parent)
+	}
 }

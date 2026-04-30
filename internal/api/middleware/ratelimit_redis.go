@@ -19,6 +19,7 @@ type HybridRateLimiter struct {
 	rate      float64
 	burst     int
 	logger    *slog.Logger
+	done      chan struct{}
 }
 
 func NewHybridRateLimiter(redisURL string, rate float64, burst int, logger *slog.Logger) *HybridRateLimiter {
@@ -28,6 +29,7 @@ func NewHybridRateLimiter(redisURL string, rate float64, burst int, logger *slog
 		rate:     rate,
 		burst:    burst,
 		logger:   logger,
+		done:     make(chan struct{}),
 	}
 
 	if redisURL != "" {
@@ -98,19 +100,24 @@ func (h *HybridRateLimiter) healthCheck() {
 
 	consecutiveSuccesses := 0
 
-	for range ticker.C {
-		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-		err := h.redis.Ping(ctx).Err()
-		cancel()
+	for {
+		select {
+		case <-h.done:
+			return
+		case <-ticker.C:
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			err := h.redis.Ping(ctx).Err()
+			cancel()
 
-		if err == nil {
-			consecutiveSuccesses++
-			if consecutiveSuccesses >= 3 && h.isDegraded() {
-				h.clearDegraded()
+			if err == nil {
+				consecutiveSuccesses++
+				if consecutiveSuccesses >= 3 && h.isDegraded() {
+					h.clearDegraded()
+					consecutiveSuccesses = 0
+				}
+			} else {
 				consecutiveSuccesses = 0
 			}
-		} else {
-			consecutiveSuccesses = 0
 		}
 	}
 }
@@ -144,6 +151,7 @@ func (h *HybridRateLimiter) clearDegraded() {
 }
 
 func (h *HybridRateLimiter) Stop() {
+	close(h.done)
 	if h.redis != nil {
 		h.redis.Close()
 	}

@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"mime"
 	"os"
-	"os/exec"
 	"strings"
 )
 
@@ -68,9 +67,9 @@ func (s *Converter) Convert(ctx context.Context, req ConvertRequest) (*ConvertRe
 	_ = file.Close()
 	_ = os.Remove(file.Name())
 	args := buildConvertFFmpegArgs(req, format, outputPath)
-	cmd := exec.CommandContext(ctx, s.ffmpegPath, args...)
-	cmd.Env = runtime.MinimalEnv()
-	if output, err := cmd.CombinedOutput(); err != nil {
+	executor := NewExecutor(ctx, s.ffmpegPath, args...)
+	executor.SetEnv(runtime.MinimalEnv())
+	if output, err := executor.CombinedOutput(); err != nil {
 		_ = os.Remove(outputPath)
 		s.logWarn(ctx, "convert_stage", slog.String("stage", "command_failed"), slog.String("url", req.URL), slog.String("error", strings.TrimSpace(string(output))))
 		return nil, extract.WrapCode(extract.KindConvertFailed, "convert_command_failed", strings.TrimSpace(string(output)), false, err)
@@ -91,9 +90,9 @@ func (s *Converter) verifyConvertedOutput(ctx context.Context, path string, audi
 	if s == nil || s.ffprobePath == "" || strings.TrimSpace(path) == "" {
 		return nil
 	}
-	cmd := exec.CommandContext(ctx, s.ffprobePath, "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", path)
-	cmd.Env = runtime.MinimalEnv()
-	output, err := cmd.CombinedOutput()
+	executor := NewExecutor(ctx, s.ffprobePath, "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", path)
+	executor.SetEnv(runtime.MinimalEnv())
+	output, err := executor.CombinedOutput()
 	if err != nil {
 		return extract.WrapCode(extract.KindConvertFailed, "convert_validation_failed", strings.TrimSpace(string(output)), false, err)
 	}

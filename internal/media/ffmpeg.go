@@ -7,7 +7,6 @@ import (
 	runtime "fetchmoona/internal/runtime"
 	"fmt"
 	"os"
-	"os/exec"
 	"strings"
 )
 
@@ -15,11 +14,20 @@ func (s *Merger) runFFmpegMerge(ctx context.Context, videoPath, audioPath, forma
 	var output []byte
 	for attempt := 0; attempt < 2; attempt++ {
 		_ = os.Remove(outputPath)
-		cmd := exec.CommandContext(ctx, s.ffmpegPath, buildFFmpegArgs(videoPath, audioPath, format, outputPath)...)
-		cmd.Env = runtime.MinimalEnv()
-		output, _ = cmd.CombinedOutput()
-		if cmd.ProcessState != nil && cmd.ProcessState.Success() {
+		executor := NewExecutor(ctx, s.ffmpegPath, buildFFmpegArgs(videoPath, audioPath, format, outputPath)...)
+		executor.SetEnv(runtime.MinimalEnv())
+		output, _ = executor.CombinedOutput()
+		if executor.ProcessState() != nil && executor.ProcessState().Success() {
 			return output, nil
+		}
+		// Don't retry non-transient errors (missing files, unsupported codecs, context cancelled).
+		outputStr := strings.ToLower(string(output))
+		if ctx.Err() != nil ||
+			strings.Contains(outputStr, "no such file") ||
+			strings.Contains(outputStr, "invalid data found") ||
+			strings.Contains(outputStr, "codec not currently supported") ||
+			strings.Contains(outputStr, "decoder") && strings.Contains(outputStr, "not found") {
+			break
 		}
 		if attempt == 0 && s != nil && s.logger != nil {
 			s.logger.Warn("ffmpeg first attempt failed, retrying", "output", strings.TrimSpace(string(output)))
@@ -35,9 +43,9 @@ func (s *Merger) verifyMediaArtifact(ctx context.Context, path string, expectVid
 	if strings.TrimSpace(path) == "" || s.ffprobePath == "" {
 		return nil
 	}
-	cmd := exec.CommandContext(ctx, s.ffprobePath, "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", path)
-	cmd.Env = runtime.MinimalEnv()
-	output, err := cmd.CombinedOutput()
+	executor := NewExecutor(ctx, s.ffprobePath, "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", path)
+	executor.SetEnv(runtime.MinimalEnv())
+	output, err := executor.CombinedOutput()
 	if err != nil {
 		trimmed := strings.TrimSpace(string(output))
 		if trimmed == "" {
@@ -76,9 +84,9 @@ func (s *Merger) validateRequestedQuality(ctx context.Context, path string, requ
 	if targetHeight <= 0 || strings.TrimSpace(path) == "" || s.ffprobePath == "" {
 		return nil
 	}
-	cmd := exec.CommandContext(ctx, s.ffprobePath, "-v", "error", "-show_entries", "stream=codec_type,width,height", "-of", "json", path)
-	cmd.Env = runtime.MinimalEnv()
-	output, err := cmd.CombinedOutput()
+	executor := NewExecutor(ctx, s.ffprobePath, "-v", "error", "-show_entries", "stream=codec_type,width,height", "-of", "json", path)
+	executor.SetEnv(runtime.MinimalEnv())
+	output, err := executor.CombinedOutput()
 	if err != nil {
 		return nil
 	}
@@ -112,10 +120,10 @@ func (s *Merger) runFFmpegContainerConvert(ctx context.Context, inputPath, forma
 	var output []byte
 	for attempt := 0; attempt < 2; attempt++ {
 		_ = os.Remove(outputPath)
-		cmd := exec.CommandContext(ctx, s.ffmpegPath, buildFFmpegContainerConvertArgs(inputPath, format, outputPath)...)
-		cmd.Env = runtime.MinimalEnv()
-		output, _ = cmd.CombinedOutput()
-		if cmd.ProcessState != nil && cmd.ProcessState.Success() {
+		executor := NewExecutor(ctx, s.ffmpegPath, buildFFmpegContainerConvertArgs(inputPath, format, outputPath)...)
+		executor.SetEnv(runtime.MinimalEnv())
+		output, _ = executor.CombinedOutput()
+		if executor.ProcessState() != nil && executor.ProcessState().Success() {
 			return output, nil
 		}
 		if attempt == 0 && s != nil && s.logger != nil {

@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -58,7 +59,7 @@ type Merger struct {
 	maxOutputBytes int64
 	maxDuration    time.Duration
 	workspaceRoot  string
-	workspaceTTL   time.Duration
+	workspaceTTL   atomic.Int64 // stores time.Duration as int64 (nanoseconds)
 	stop           chan struct{}
 	stopped        sync.Once
 }
@@ -102,9 +103,9 @@ func NewMerger(dl *Downloader, ytdlpBinary string, sourceExtractor SourceExtract
 		maxOutputBytes: maxOutputBytes,
 		maxDuration:    maxDuration,
 		workspaceRoot:  workspaceRoot,
-		workspaceTTL:   30 * time.Minute,
 		stop:           make(chan struct{}),
 	}
+	m.workspaceTTL.Store(int64(30 * time.Minute))
 	go m.cleanupWorkspaces()
 	return m
 }
@@ -123,7 +124,8 @@ func (s *Merger) cleanupWorkspaces() {
 }
 
 func (s *Merger) evictStaleWorkspaces() {
-	if s.workspaceRoot == "" || s.workspaceTTL <= 0 {
+	ttl := time.Duration(s.workspaceTTL.Load())
+	if s.workspaceRoot == "" || ttl <= 0 {
 		return
 	}
 	entries, err := os.ReadDir(s.workspaceRoot)
@@ -139,7 +141,7 @@ func (s *Merger) evictStaleWorkspaces() {
 		if err != nil {
 			continue
 		}
-		if now.Sub(info.ModTime()) > s.workspaceTTL {
+		if now.Sub(info.ModTime()) > ttl {
 			_ = os.RemoveAll(filepath.Join(s.workspaceRoot, entry.Name()))
 		}
 	}
@@ -156,7 +158,7 @@ func (s *Merger) Stop() {
 
 func (s *Merger) SetWorkspaceTTL(value time.Duration) {
 	if s != nil && value > 0 {
-		s.workspaceTTL = value
+		s.workspaceTTL.Store(int64(value))
 	}
 }
 
@@ -399,8 +401,10 @@ func (s *Merger) workspaceDir(req MergeRequest, selection *Selection) (string, e
 		root = runtime.Subdir("workspaces")
 	}
 	dir := filepath.Join(root, workspaceKey(req, selection))
-	if info, err := os.Stat(dir); err == nil && s.workspaceTTL > 0 && time.Since(info.ModTime()) > s.workspaceTTL {
-		_ = os.RemoveAll(dir)
+	if wsTTL := time.Duration(s.workspaceTTL.Load()); wsTTL > 0 {
+		if info, err := os.Stat(dir); err == nil && time.Since(info.ModTime()) > wsTTL {
+			_ = os.RemoveAll(dir)
+		}
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err

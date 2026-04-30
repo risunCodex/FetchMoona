@@ -43,6 +43,24 @@ func (e *CommandExecutor) Run() error {
 	return e.Wait()
 }
 
+// CombinedOutput runs the command and returns combined stdout+stderr.
+// Ensures process group cleanup on completion.
+func (e *CommandExecutor) CombinedOutput() ([]byte, error) {
+	output, err := e.cmd.CombinedOutput()
+	e.Cleanup()
+	return output, err
+}
+
+// SetEnv sets the environment for the command.
+func (e *CommandExecutor) SetEnv(env []string) {
+	e.cmd.Env = env
+}
+
+// ProcessState returns the process state after the command has exited.
+func (e *CommandExecutor) ProcessState() *os.ProcessState {
+	return e.cmd.ProcessState
+}
+
 func ResolveBinary(customPath string, names ...string) string {
 	if strings.TrimSpace(customPath) != "" {
 		if _, err := os.Stat(customPath); err == nil {

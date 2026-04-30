@@ -109,6 +109,7 @@ func NewJobManager(dir string, artifactStore *ArtifactStore, jobTimeout time.Dur
 			select {
 			case <-t.C:
 				m.cleanupStuckJobs(30 * time.Minute)
+				m.cleanupOldJobFiles(24 * time.Hour)
 			case <-m.done:
 				return
 			}
@@ -387,6 +388,43 @@ func (m *JobManager) cleanupStuckJobs(maxDuration time.Duration) {
 			if err := m.save(job); err != nil {
 				slog.Error("job_save_failed", "job_id", job.ID, "state", job.State, "error", err)
 			}
+		}
+	}
+}
+
+// cleanupOldJobFiles removes job state files for terminal jobs older than maxAge.
+func (m *JobManager) cleanupOldJobFiles(maxAge time.Duration) {
+	entries, err := os.ReadDir(m.dir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().UTC().Add(-maxAge)
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || info.ModTime().After(cutoff) {
+			continue
+		}
+		id := strings.TrimSuffix(e.Name(), ".json")
+		// Skip actively running jobs.
+		m.mu.Lock()
+		_, isActive := m.active[id]
+		m.mu.Unlock()
+		if isActive {
+			continue
+		}
+		job, err := m.read(id)
+		if err != nil {
+			// Unreadable/corrupt file older than maxAge — remove it.
+			_ = os.Remove(filepath.Join(m.dir, e.Name()))
+			continue
+		}
+		// Only remove terminal state jobs.
+		switch job.State {
+		case StateCompleted, StateFailed, StateExpired, StateCancelled:
+			_ = os.Remove(filepath.Join(m.dir, e.Name()))
 		}
 	}
 }

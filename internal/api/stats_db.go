@@ -19,8 +19,9 @@ type HybridStatsStore struct {
 	db     *pgxpool.Pool
 	logger *slog.Logger
 
-	mu      sync.Mutex
-	pending map[string]int64 // "<date>:<metric>" or "total:<metric>" -> delta
+	mu        sync.Mutex
+	pending   map[string]int64 // "<date>:<metric>" or "total:<metric>" -> delta
+	closeOnce sync.Once
 
 	stop chan struct{}
 	done chan struct{}
@@ -175,7 +176,10 @@ func (h *HybridStatsStore) upsertBatch(ctx context.Context, batch map[string]int
 }
 
 // Close flushes remaining data and stops the background worker.
+// Safe to call multiple times.
 func (h *HybridStatsStore) Close() {
-	close(h.stop)
-	<-h.done
+	h.closeOnce.Do(func() {
+		close(h.stop)
+		<-h.done
+	})
 }
