@@ -107,6 +107,9 @@ func TestExtractRouteRecordsUsageEvent(t *testing.T) {
 	if event.PlatformResolved != "twitter" {
 		t.Fatalf("platform_resolved = %q, want %q", event.PlatformResolved, "twitter")
 	}
+	if event.BytesOut != 0 {
+		t.Fatalf("bytes_out = %d, want 0 for API channel", event.BytesOut)
+	}
 	if !event.CookieUsed {
 		t.Fatal("expected CookieUsed=true")
 	}

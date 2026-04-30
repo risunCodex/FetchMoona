@@ -429,18 +429,26 @@ func (s *DownloadService) applyBackendHeaders(req *http.Request) {
 	}
 }
 
-func (s *DownloadService) RecordDownload(ctx context.Context, userSvc *UserService, userID string, platform, rawURL string, success bool) error {
+func (s *DownloadService) RecordDownload(ctx context.Context, userSvc *UserService, userID string, platform, rawURL string, bytesOut int64, success bool, metadata map[string]any) error {
+	if metadata == nil {
+		metadata = map[string]any{}
+	}
+	metadata["telegram_download"] = true
 	return usage.WriteEvent(ctx, userSvc.DB(), usage.Event{
 		Channel:          "bot",
 		ActorType:        "user",
 		UserID:           userID,
 		Action:           "download",
 		PlatformResolved: platform,
+		BytesOut:         bytesOut,
 		Success:          success,
-		Metadata: map[string]any{
-			"url": strings.TrimSpace(rawURL),
-		},
+		Metadata:         withRawURL(metadata, rawURL),
 	})
+}
+
+func withRawURL(metadata map[string]any, rawURL string) map[string]any {
+	metadata["url"] = strings.TrimSpace(rawURL)
+	return metadata
 }
 
 func (m *Media) SourceURL() string {

@@ -12,6 +12,7 @@ import (
 )
 
 type DBRateLimitRule struct {
+	Channel       string
 	ID            string
 	RoutePattern  string
 	RoleName      string
@@ -61,6 +62,7 @@ type DBRateLimitConfig struct {
 }
 
 type dbLimiterEntry struct {
+	channel       string
 	ruleKey       string
 	routePattern  string
 	roleName      string
@@ -137,9 +139,10 @@ func (d *DBRateLimiter) reload(ctx context.Context) error {
 		if !rule.Active || strings.TrimSpace(rule.RoutePattern) == "" || rule.MaxRequests <= 0 || rule.WindowSeconds <= 0 {
 			continue
 		}
+		channel := normalizeRateLimitChannel(rule.Channel)
 		routePattern := strings.TrimSpace(rule.RoutePattern)
 		roleName := strings.ToLower(strings.TrimSpace(rule.RoleName))
-		ruleKey := composeRuleKey(routePattern, roleName, rule.MaxRequests, rule.WindowSeconds)
+		ruleKey := composeRuleKey(channel, routePattern, roleName, rule.MaxRequests, rule.WindowSeconds)
 
 		limiter := prevLimitersByRuleKey[ruleKey]
 		if limiter == nil {
@@ -153,6 +156,7 @@ func (d *DBRateLimiter) reload(ctx context.Context) error {
 			reusedLimiters[limiter] = struct{}{}
 		}
 		nextEntries = append(nextEntries, dbLimiterEntry{
+			channel:       channel,
 			ruleKey:       ruleKey,
 			routePattern:  routePattern,
 			roleName:      roleName,
@@ -205,10 +209,11 @@ func (d *DBRateLimiter) maybeReload(ctx context.Context) {
 	_ = d.reload(ctx)
 }
 
-func (d *DBRateLimiter) resolveEntry(path, roleName string) *dbLimiterEntry {
+func (d *DBRateLimiter) resolveEntry(channel, path, roleName string) *dbLimiterEntry {
 	if d == nil {
 		return nil
 	}
+	channel = normalizeRateLimitChannel(channel)
 	path = strings.TrimSpace(path)
 	roleName = strings.ToLower(strings.TrimSpace(roleName))
 
@@ -216,6 +221,9 @@ func (d *DBRateLimiter) resolveEntry(path, roleName string) *dbLimiterEntry {
 	defer d.mu.RUnlock()
 	for i := range d.entries {
 		entry := &d.entries[i]
+		if normalizeRateLimitChannel(entry.channel) != channel {
+			continue
+		}
 		if !pathMatchesRoutePattern(path, entry.routePattern) {
 			continue
 		}
@@ -269,7 +277,7 @@ func DBRateLimit(limiter *DBRateLimiter) Middleware {
 				next.ServeHTTP(w, r)
 				return
 			}
-			entry := limiter.resolveEntry(r.URL.Path, roleName)
+			entry := limiter.resolveEntry(channelFromRequest(r), r.URL.Path, roleName)
 			if entry == nil || entry.limiter == nil {
 				next.ServeHTTP(w, r)
 				return
@@ -292,8 +300,34 @@ func DBRateLimit(limiter *DBRateLimiter) Middleware {
 	}
 }
 
-func composeRuleKey(routePattern, roleName string, maxRequests, windowSeconds int) string {
-	return routePattern + "\x00" + roleName + "\x00" + strconv.Itoa(maxRequests) + "\x00" + strconv.Itoa(windowSeconds)
+func composeRuleKey(channel, routePattern, roleName string, maxRequests, windowSeconds int) string {
+	return channel + "\x00" + routePattern + "\x00" + roleName + "\x00" + strconv.Itoa(maxRequests) + "\x00" + strconv.Itoa(windowSeconds)
+}
+
+func normalizeRateLimitChannel(channel string) string {
+	switch strings.ToLower(strings.TrimSpace(channel)) {
+	case "web":
+		return "web"
+	case "bot":
+		return "bot"
+	default:
+		return "api"
+	}
+}
+
+func channelFromRequest(r *http.Request) string {
+	if r == nil {
+		return "api"
+	}
+	path := strings.TrimSpace(r.URL.Path)
+	switch {
+	case strings.HasPrefix(path, "/api/v1/web/"):
+		return "web"
+	case strings.HasPrefix(path, "/bot/"):
+		return "bot"
+	default:
+		return "api"
+	}
 }
 
 func pathMatchesRoutePattern(path, pattern string) bool {

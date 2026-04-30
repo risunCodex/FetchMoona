@@ -149,7 +149,7 @@ func buildDependencies(cfg config.Config) (*deps, error) {
 	}
 
 	var hybridStats *api.HybridStatsStore
-	if strings.EqualFold(strings.TrimSpace(os.Getenv("ENABLE_DB_STATS")), "true") && strings.TrimSpace(cfg.Usage.PostgresDSN) != "" {
+	if strings.TrimSpace(cfg.Usage.PostgresDSN) != "" && !strings.EqualFold(strings.TrimSpace(os.Getenv("ENABLE_DB_STATS")), "false") {
 		pool, poolErr := pgxpool.New(context.Background(), cfg.Usage.PostgresDSN)
 		if poolErr != nil {
 			logger.Warn("db_stats_disabled", "reason", poolErr)
@@ -453,6 +453,7 @@ func newServer(cfg config.Config, d *deps) (*http.Server, error) {
 				out := make([]apimiddleware.DBRateLimitRule, 0, len(rules))
 				for _, rule := range rules {
 					out = append(out, apimiddleware.DBRateLimitRule{
+						Channel:       rule.Channel,
 						ID:            rule.ID,
 						RoutePattern:  rule.RoutePattern,
 						RoleName:      rule.RoleName,

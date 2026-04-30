@@ -6,19 +6,23 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"fetchmoona/internal/bot/config"
 	"fetchmoona/internal/bot/models"
+	"fetchmoona/internal/usage"
 )
 
 type RateLimitService struct {
-	cfg          *config.Config
 	httpClient   *http.Client
+	usageSvc     usage.UsageService
 	upstashURL   string
 	upstashToken string
+	waitSeconds  int
 	mu           sync.Mutex
 	memory       map[string]memoryRateLimit
 }
@@ -32,12 +36,13 @@ type upstashResult struct {
 	Result int64 `json:"result"`
 }
 
-func NewRateLimitService(cfg *config.Config) *RateLimitService {
+func NewRateLimitService(cfg *config.Config, usageSvc usage.UsageService) *RateLimitService {
 	service := &RateLimitService{
-		cfg:          cfg,
 		httpClient:   &http.Client{Timeout: 10 * time.Second},
+		usageSvc:     usageSvc,
 		upstashURL:   strings.TrimRight(strings.TrimSpace(cfg.UpstashRedisURL), "/"),
 		upstashToken: strings.TrimSpace(cfg.UpstashRedisToken),
+		waitSeconds:  loadFreeWaitSeconds(),
 		memory:       make(map[string]memoryRateLimit),
 	}
 	if service.upstashURL == "" || service.upstashToken == "" {
@@ -48,28 +53,22 @@ func NewRateLimitService(cfg *config.Config) *RateLimitService {
 }
 
 func (s *RateLimitService) Check(ctx context.Context, telegramID int64, tier string) (bool, int, error) {
-	limit := 10
-	switch tier {
-	case models.TierPremium:
-		limit = 100
-	case models.TierPremiumPlus:
-		limit = 500
-	}
+	limit, windowSeconds := s.resolveBotLimit(ctx, tier)
 
-	key := fmt.Sprintf("bot:ratelimit:%d:daily", telegramID)
+	key := fmt.Sprintf("bot:ratelimit:%d:%d", telegramID, windowSeconds)
 	if s.upstashURL == "" || s.upstashToken == "" {
-		return s.checkMemory(key, limit)
+		return s.checkMemory(key, limit, windowSeconds)
 	}
-	return s.checkUpstash(ctx, key, limit)
+	return s.checkUpstash(ctx, key, limit, windowSeconds)
 }
 
-func (s *RateLimitService) checkUpstash(ctx context.Context, key string, limit int) (bool, int, error) {
+func (s *RateLimitService) checkUpstash(ctx context.Context, key string, limit int, windowSeconds int) (bool, int, error) {
 	count, err := s.upstashIncr(ctx, key)
 	if err != nil {
-		return s.checkMemory(key, limit)
+		return s.checkMemory(key, limit, windowSeconds)
 	}
 	if count == 1 {
-		_ = s.upstashExpire(ctx, key, int64((24 * time.Hour).Seconds()))
+		_ = s.upstashExpire(ctx, key, int64(windowSeconds))
 	}
 	remaining := limit - int(count) + 1
 	if remaining < 0 {
@@ -114,7 +113,7 @@ func (s *RateLimitService) upstashCommand(ctx context.Context, command []any) (i
 	return result.Result, nil
 }
 
-func (s *RateLimitService) checkMemory(key string, limit int) (bool, int, error) {
+func (s *RateLimitService) checkMemory(key string, limit int, windowSeconds int) (bool, int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -126,7 +125,7 @@ func (s *RateLimitService) checkMemory(key string, limit int) (bool, int, error)
 	}
 	entry := s.memory[key]
 	if entry.expiresAt.IsZero() || !now.Before(entry.expiresAt) {
-		entry = memoryRateLimit{expiresAt: now.Add(24 * time.Hour)}
+		entry = memoryRateLimit{expiresAt: now.Add(time.Duration(windowSeconds) * time.Second)}
 	}
 	entry.count++
 	s.memory[key] = entry
@@ -137,4 +136,79 @@ func (s *RateLimitService) checkMemory(key string, limit int) (bool, int, error)
 	}
 
 	return entry.count <= int64(limit), remaining, nil
+}
+
+func (s *RateLimitService) FreeWaitDuration() time.Duration {
+	if s == nil || s.waitSeconds <= 0 {
+		return 0
+	}
+	return time.Duration(s.waitSeconds) * time.Second
+}
+
+func (s *RateLimitService) resolveBotLimit(ctx context.Context, tier string) (int, int) {
+	role := roleFromTier(tier)
+	defaultLimit := 10
+	switch role {
+	case "premium":
+		defaultLimit = 100
+	case "premium_plus", "admin":
+		defaultLimit = 500
+	}
+	defaultWindow := 24 * 60 * 60
+	if s == nil || s.usageSvc == nil || !s.usageSvc.Enabled() {
+		return defaultLimit, defaultWindow
+	}
+	rules, err := s.usageSvc.RateLimitRules(ctx)
+	if err != nil {
+		return defaultLimit, defaultWindow
+	}
+	for _, rule := range rules {
+		if strings.ToLower(strings.TrimSpace(rule.Channel)) != "bot" {
+			continue
+		}
+		if strings.TrimSpace(rule.RoutePattern) != "/bot/download" {
+			continue
+		}
+		if strings.ToLower(strings.TrimSpace(rule.RoleName)) != role {
+			continue
+		}
+		if rule.MaxRequests <= 0 || rule.WindowSeconds <= 0 {
+			continue
+		}
+		return rule.MaxRequests, rule.WindowSeconds
+	}
+	return defaultLimit, defaultWindow
+}
+
+func roleFromTier(tier string) string {
+	switch strings.ToLower(strings.TrimSpace(tier)) {
+	case models.RoleAdmin:
+		return "admin"
+	case models.TierPremium:
+		return "premium"
+	case models.TierPremiumPlus:
+		return "premium_plus"
+	default:
+		return "free"
+	}
+}
+
+func loadFreeWaitSeconds() int {
+	raw := strings.TrimSpace(strings.Trim(strings.TrimSpace(getSystemConfigEnv("fetchmoona.bot.free_wait_seconds")), `"`))
+	if raw == "" {
+		return 5
+	}
+	seconds, err := strconv.Atoi(raw)
+	if err != nil || seconds < 0 {
+		return 5
+	}
+	if seconds > 30 {
+		return 30
+	}
+	return seconds
+}
+
+func getSystemConfigEnv(key string) string {
+	envKey := "SYSTEM_CONFIG_" + strings.NewReplacer(".", "_", "-", "_").Replace(strings.ToUpper(strings.TrimSpace(key)))
+	return os.Getenv(envKey)
 }

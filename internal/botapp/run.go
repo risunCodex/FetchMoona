@@ -16,6 +16,7 @@ import (
 	"fetchmoona/internal/bot/handlers"
 	"fetchmoona/internal/bot/middleware"
 	"fetchmoona/internal/bot/services"
+	"fetchmoona/internal/usage"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -32,6 +33,7 @@ type Runtime struct {
 	session  services.BotSessionStore
 	dlSvc    *services.DownloadService
 	rateSvc  *services.RateLimitService
+	usageSvc usage.UsageService
 	refSvc   *services.ReferralService
 	statsSvc *services.StatsService
 	stopOnce sync.Once
@@ -77,10 +79,17 @@ func NewRuntime(ctx context.Context, cfg *botconfig.Config) (*Runtime, error) {
 		session:  sessionStore,
 		userSvc:  services.NewUserService(pool, sessionStore),
 		dlSvc:    services.NewDownloadService(cfg),
-		rateSvc:  services.NewRateLimitService(cfg),
 		refSvc:   services.NewReferralService(pool),
 		statsSvc: services.NewStatsService(pool),
 	}
+	usageSvc, usageErr := usage.NewService(ctx, cfg.DatabaseURL)
+	if usageErr != nil {
+		pool.Close()
+		_ = sessionStore.Close()
+		return nil, usageErr
+	}
+	rt.usageSvc = usageSvc
+	rt.rateSvc = services.NewRateLimitService(cfg, usageSvc)
 
 	b, err := tele.NewBot(tele.Settings{
 		Token:   cfg.TelegramToken,
@@ -96,6 +105,7 @@ func NewRuntime(ctx context.Context, cfg *botconfig.Config) (*Runtime, error) {
 		},
 	})
 	if err != nil {
+		usageSvc.Close()
 		pool.Close()
 		if isPermanentTelegramStartupError(err) {
 			return nil, fmt.Errorf("%w: %v", ErrPermanentStartFailure, err)
@@ -215,6 +225,9 @@ func (r *Runtime) Stop() {
 
 func (r *Runtime) Close() {
 	r.Stop()
+	if r.usageSvc != nil {
+		r.usageSvc.Close()
+	}
 	if r.pool != nil {
 		r.pool.Close()
 	}

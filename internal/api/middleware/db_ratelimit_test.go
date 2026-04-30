@@ -36,9 +36,9 @@ func TestDBRateLimiterResolvePrefersRoleAndSpecificPattern(t *testing.T) {
 	limiter := NewDBRateLimiter(DBRateLimitConfig{
 		Provider: &stubDBRateLimitProvider{
 			rules: []DBRateLimitRule{
-				{ID: "a", RoutePattern: "/api/v1", RoleName: "", MaxRequests: 30, WindowSeconds: 60, Active: true},
-				{ID: "b", RoutePattern: "/api/v1/download", RoleName: "", MaxRequests: 20, WindowSeconds: 60, Active: true},
-				{ID: "c", RoutePattern: "/api/v1/download", RoleName: "api_key", MaxRequests: 10, WindowSeconds: 60, Active: true},
+				{ID: "a", Channel: "api", RoutePattern: "/api/v1", RoleName: "", MaxRequests: 30, WindowSeconds: 60, Active: true},
+				{ID: "b", Channel: "api", RoutePattern: "/api/v1/download", RoleName: "", MaxRequests: 20, WindowSeconds: 60, Active: true},
+				{ID: "c", Channel: "api", RoutePattern: "/api/v1/download", RoleName: "api_key", MaxRequests: 10, WindowSeconds: 60, Active: true},
 			},
 		},
 	})
@@ -49,7 +49,7 @@ func TestDBRateLimiterResolvePrefersRoleAndSpecificPattern(t *testing.T) {
 		t.Fatalf("reload() error = %v", err)
 	}
 
-	entry := limiter.resolveEntry("/api/v1/download", "api_key")
+	entry := limiter.resolveEntry("api", "/api/v1/download", "api_key")
 	if entry == nil {
 		t.Fatal("resolveEntry(api_key) returned nil")
 	}
@@ -57,7 +57,7 @@ func TestDBRateLimiterResolvePrefersRoleAndSpecificPattern(t *testing.T) {
 		t.Fatalf("roleName = %q, want %q", entry.roleName, "api_key")
 	}
 
-	entry = limiter.resolveEntry("/api/v1/download", "public")
+	entry = limiter.resolveEntry("api", "/api/v1/download", "public")
 	if entry == nil {
 		t.Fatal("resolveEntry(public) returned nil")
 	}
@@ -73,7 +73,7 @@ func TestDBRateLimitMiddlewareBlocksAfterLimit(t *testing.T) {
 	limiter := NewDBRateLimiter(DBRateLimitConfig{
 		Provider: &stubDBRateLimitProvider{
 			rules: []DBRateLimitRule{
-				{ID: "r1", RoutePattern: "/api/v1/download", RoleName: "public", MaxRequests: 1, WindowSeconds: 60, Active: true},
+				{ID: "r1", Channel: "api", RoutePattern: "/api/v1/download", RoleName: "public", MaxRequests: 1, WindowSeconds: 60, Active: true},
 			},
 		},
 	})
@@ -170,7 +170,7 @@ func TestDBRateLimitMiddlewareSkipsAdminRole(t *testing.T) {
 	limiter := NewDBRateLimiter(DBRateLimitConfig{
 		Provider: &stubDBRateLimitProvider{
 			rules: []DBRateLimitRule{
-				{ID: "r1", RoutePattern: "/api/v1", RoleName: "", MaxRequests: 1, WindowSeconds: 60, Active: true},
+				{ID: "r1", Channel: "api", RoutePattern: "/api/v1", RoleName: "", MaxRequests: 1, WindowSeconds: 60, Active: true},
 			},
 		},
 		RoleResolver: &stubDBRateLimitRoleResolver{role: "admin"},
@@ -194,5 +194,34 @@ func TestDBRateLimitMiddlewareSkipsAdminRole(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("request %d status = %d, want %d", i+1, rec.Code, http.StatusOK)
 		}
+	}
+}
+
+func TestDBRateLimiterSeparatesChannels(t *testing.T) {
+	limiter := NewDBRateLimiter(DBRateLimitConfig{
+		Provider: &stubDBRateLimitProvider{
+			rules: []DBRateLimitRule{
+				{ID: "api", Channel: "api", RoutePattern: "/api/v1/download", RoleName: "public", MaxRequests: 10, WindowSeconds: 60, Active: true},
+				{ID: "bot", Channel: "bot", RoutePattern: "/bot/download", RoleName: "user", MaxRequests: 2, WindowSeconds: 60, Active: true},
+			},
+		},
+	})
+	if limiter == nil {
+		t.Fatal("NewDBRateLimiter returned nil")
+	}
+	if err := limiter.reload(context.Background()); err != nil {
+		t.Fatalf("reload() error = %v", err)
+	}
+
+	apiEntry := limiter.resolveEntry("api", "/api/v1/download", "public")
+	if apiEntry == nil || apiEntry.channel != "api" {
+		t.Fatalf("expected api entry, got %#v", apiEntry)
+	}
+	botEntry := limiter.resolveEntry("bot", "/bot/download", "user")
+	if botEntry == nil || botEntry.channel != "bot" {
+		t.Fatalf("expected bot entry, got %#v", botEntry)
+	}
+	if limiter.resolveEntry("bot", "/api/v1/download", "public") != nil {
+		t.Fatal("bot channel should not resolve api route rule")
 	}
 }

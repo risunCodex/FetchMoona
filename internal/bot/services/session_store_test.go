@@ -73,8 +73,11 @@ func TestRedisBotSessionStoreSaveAndGetDownloadChoice(t *testing.T) {
 	ttl := 30 * time.Minute
 
 	err := store.SaveDownloadChoice(context.Background(), 42, "tok_1", DownloadChoice{
-		URL:     "https://example.com/video",
-		Quality: "720p",
+		URL:       "https://example.com/video",
+		Quality:   "720p",
+		DirectURL: "https://cdn.example.com/video.mp4",
+		Platform:  "youtube",
+		Title:     "Sample",
 	}, ttl)
 	if err != nil {
 		t.Fatalf("SaveDownloadChoice error = %v", err)
@@ -89,6 +92,12 @@ func TestRedisBotSessionStoreSaveAndGetDownloadChoice(t *testing.T) {
 	}
 	if choice.Quality != "720p" {
 		t.Fatalf("choice.Quality = %q, want %q", choice.Quality, "720p")
+	}
+	if choice.DirectURL != "https://cdn.example.com/video.mp4" {
+		t.Fatalf("choice.DirectURL = %q", choice.DirectURL)
+	}
+	if choice.Platform != "youtube" {
+		t.Fatalf("choice.Platform = %q", choice.Platform)
 	}
 	if got := client.expires[downloadChoiceKey(42)]; got != ttl {
 		t.Fatalf("ttl = %v, want %v", got, ttl)

@@ -445,6 +445,9 @@ func emitUsageEvent(r *http.Request, options RouterOptions, success bool, status
 	}
 	ipHash := hashValue(netutil.ClientIP(r))
 	uaHash := hashValue(r.UserAgent())
+	if channel == middleware.ChannelAPI {
+		bytesOut = 0
+	}
 
 	_ = options.Usage.RecordUsage(r.Context(), usage.Event{
 		RequestID:         middleware.FromContext(r.Context()),

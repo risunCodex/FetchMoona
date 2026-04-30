@@ -17,8 +17,11 @@ type UserService struct {
 }
 
 type DownloadChoice struct {
-	URL     string `json:"url"`
-	Quality string `json:"quality"`
+	URL       string `json:"url"`
+	Quality   string `json:"quality"`
+	DirectURL string `json:"direct_url,omitempty"`
+	Platform  string `json:"platform,omitempty"`
+	Title     string `json:"title,omitempty"`
 }
 
 func NewUserService(pool *pgxpool.Pool, sessions BotSessionStore) *UserService {
@@ -82,11 +85,11 @@ func (s *UserService) GetStats(ctx context.Context, userID string) (total, today
 	return
 }
 
-func (s *UserService) SaveDownloadChoice(ctx context.Context, telegramID int64, token, url, quality string, ttl time.Duration) error {
+func (s *UserService) SaveDownloadChoice(ctx context.Context, telegramID int64, token string, choice DownloadChoice, ttl time.Duration) error {
 	if s.sessions == nil {
 		return fmt.Errorf("bot session store is not configured")
 	}
-	return s.sessions.SaveDownloadChoice(ctx, telegramID, token, DownloadChoice{URL: url, Quality: quality}, ttl)
+	return s.sessions.SaveDownloadChoice(ctx, telegramID, token, choice, ttl)
 }
 
 func (s *UserService) GetDownloadChoice(ctx context.Context, telegramID int64, token string) (*DownloadChoice, error) {

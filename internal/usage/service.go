@@ -100,6 +100,7 @@ type UsageService interface {
 }
 
 type RateLimitRule struct {
+	Channel       string
 	ID            string
 	RoutePattern  string
 	RoleName      string
@@ -414,6 +415,7 @@ func mapRoleTierToRateLimitRole(roleRaw, tierRaw string) string {
 func (s *Service) loadRateLimitRules(ctx context.Context) ([]RateLimitRule, error) {
 	rows, err := s.pool.Query(ctx, `
 SELECT
+	COALESCE(channel, 'api'),
 	id::text,
 	COALESCE(route_pattern, ''),
 	COALESCE(role_name, ''),
@@ -432,6 +434,7 @@ ORDER BY created_at DESC`)
 	for rows.Next() {
 		var rule RateLimitRule
 		if err := rows.Scan(
+			&rule.Channel,
 			&rule.ID,
 			&rule.RoutePattern,
 			&rule.RoleName,
@@ -441,6 +444,7 @@ ORDER BY created_at DESC`)
 		); err != nil {
 			return nil, err
 		}
+		rule.Channel = normalizeRateLimitChannel(rule.Channel)
 		if strings.TrimSpace(rule.RoutePattern) == "" || rule.MaxRequests <= 0 || rule.WindowSeconds <= 0 || !rule.Active {
 			continue
 		}
@@ -450,6 +454,17 @@ ORDER BY created_at DESC`)
 		return nil, rows.Err()
 	}
 	return rules, nil
+}
+
+func normalizeRateLimitChannel(channel string) string {
+	switch strings.ToLower(strings.TrimSpace(channel)) {
+	case "web":
+		return "web"
+	case "bot":
+		return "bot"
+	default:
+		return "api"
+	}
 }
 
 func cloneRateLimitRules(input []RateLimitRule) []RateLimitRule {
@@ -521,7 +536,7 @@ SET extractions = public.daily_stats.extractions + EXCLUDED.extractions,
 	updated_at = now()`,
 		day,
 		platform,
-		accessType,
+		strings.TrimSpace(event.Channel)+":"+accessType,
 		extractions,
 		downloads,
 		boolToInt(!event.Success),

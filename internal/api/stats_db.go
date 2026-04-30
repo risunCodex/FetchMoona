@@ -28,6 +28,9 @@ type HybridStatsStore struct {
 
 // NewHybridStatsStore creates a HybridStatsStore and starts the background flush worker.
 func NewHybridStatsStore(db *pgxpool.Pool, logger *slog.Logger) *HybridStatsStore {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	h := &HybridStatsStore{
 		statsStore: newStatsStore(),
 		db:         db,
