@@ -32,17 +32,17 @@ type JobError struct {
 }
 
 type Job struct {
-	ID              string     `json:"id"`
-	Type            string     `json:"type"`
-	State           string     `json:"state"`
-	CreatedAt       time.Time  `json:"created_at"`
-	StartedAt       time.Time  `json:"started_at,omitempty"`
-	UpdatedAt       time.Time  `json:"updated_at"`
-	Message         string     `json:"message,omitempty"`
-	Progress        int        `json:"progress,omitempty"` // 0-100
-	SelectedFormats []string   `json:"selected_formats,omitempty"`
-	Artifact        *Artifact  `json:"artifact,omitempty"`
-	Error           *JobError  `json:"error,omitempty"`
+	ID              string    `json:"id"`
+	Type            string    `json:"type"`
+	State           string    `json:"state"`
+	CreatedAt       time.Time `json:"created_at"`
+	StartedAt       time.Time `json:"started_at,omitempty"`
+	UpdatedAt       time.Time `json:"updated_at"`
+	Message         string    `json:"message,omitempty"`
+	Progress        int       `json:"progress,omitempty"` // 0-100
+	SelectedFormats []string  `json:"selected_formats,omitempty"`
+	Artifact        *Artifact `json:"artifact,omitempty"`
+	Error           *JobError `json:"error,omitempty"`
 	// Orphan detection fields
 	ActiveSince   *time.Time `json:"active_since,omitempty"`
 	InstanceID    string     `json:"instance_id,omitempty"`
@@ -181,24 +181,32 @@ func (m *JobManager) run(job *Job, runner JobRunner) {
 		m.mu.Unlock()
 		return
 	}
+	var jobStateMu sync.Mutex
+	mutateAndSave := func(mutator func()) {
+		jobStateMu.Lock()
+		mutator()
+		if err := m.save(job); err != nil {
+			slog.Error("job_save_failed", "job_id", job.ID, "state", job.State, "error", err)
+		}
+		jobStateMu.Unlock()
+	}
 
 	update := func(u JobUpdate) {
 		if ctx.Err() != nil {
 			return
 		}
-		if strings.TrimSpace(u.State) != "" {
-			job.State = u.State
-		}
-		if strings.TrimSpace(u.Message) != "" {
-			job.Message = u.Message
-		}
-		if u.Progress >= 0 {
-			job.Progress = u.Progress
-		}
-		job.UpdatedAt = time.Now().UTC()
-		if err := m.save(job); err != nil {
-			slog.Error("job_save_failed", "job_id", job.ID, "state", job.State, "error", err)
-		}
+		mutateAndSave(func() {
+			if strings.TrimSpace(u.State) != "" {
+				job.State = u.State
+			}
+			if strings.TrimSpace(u.Message) != "" {
+				job.Message = u.Message
+			}
+			if u.Progress >= 0 {
+				job.Progress = u.Progress
+			}
+			job.UpdatedAt = time.Now().UTC()
+		})
 	}
 	job.StartedAt = time.Now().UTC()
 	now := time.Now().UTC()
@@ -215,11 +223,10 @@ func (m *JobManager) run(job *Job, runner JobRunner) {
 		for {
 			select {
 			case <-t.C:
-				ts := time.Now().UTC()
-				job.LastHeartbeat = &ts
-				if err := m.save(job); err != nil {
-					slog.Warn("heartbeat_save_failed", "job_id", job.ID, "error", err)
-				}
+				mutateAndSave(func() {
+					ts := time.Now().UTC()
+					job.LastHeartbeat = &ts
+				})
 			case <-hbDone:
 				return
 			case <-m.done:
@@ -234,30 +241,31 @@ func (m *JobManager) run(job *Job, runner JobRunner) {
 	delete(m.active, job.ID)
 	delete(m.cancels, job.ID)
 	m.mu.Unlock()
-	job.UpdatedAt = time.Now().UTC()
-	job.SelectedFormats = meta.SelectedFormats
 	if ctx.Err() == context.Canceled {
-		job.State = StateCancelled
-		job.Error = &JobError{Code: "job_cancelled", Message: "job was cancelled"}
-		if err := m.save(job); err != nil {
-			slog.Error("job_save_failed", "job_id", job.ID, "state", job.State, "error", err)
-		}
+		mutateAndSave(func() {
+			job.UpdatedAt = time.Now().UTC()
+			job.SelectedFormats = meta.SelectedFormats
+			job.State = StateCancelled
+			job.Error = &JobError{Code: "job_cancelled", Message: "job was cancelled"}
+		})
 		return
 	}
 	if jobErr != nil {
-		job.State = StateFailed
-		job.Error = jobErr
-		if err := m.save(job); err != nil {
-			slog.Error("job_save_failed", "job_id", job.ID, "state", job.State, "error", err)
-		}
+		mutateAndSave(func() {
+			job.UpdatedAt = time.Now().UTC()
+			job.SelectedFormats = meta.SelectedFormats
+			job.State = StateFailed
+			job.Error = jobErr
+		})
 		return
 	}
-	job.State = StateCompleted
-	job.Artifact = artifact
-	job.Error = nil
-	if err := m.save(job); err != nil {
-		slog.Error("job_save_failed", "job_id", job.ID, "state", job.State, "error", err)
-	}
+	mutateAndSave(func() {
+		job.UpdatedAt = time.Now().UTC()
+		job.SelectedFormats = meta.SelectedFormats
+		job.State = StateCompleted
+		job.Artifact = artifact
+		job.Error = nil
+	})
 }
 
 func (m *JobManager) Cancel(ctx context.Context, id string) error {

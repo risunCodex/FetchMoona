@@ -41,6 +41,9 @@ func CallbackHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 		data := CallbackData{Token: payload}
 
 		user, _ := userSvc.GetOrCreate(context.Background(), c.Sender().ID, c.Sender().Username)
+		if services.IsTelegramServiceBlocked(context.Background(), userSvc.DB()) {
+			return c.Respond(&tele.CallbackResponse{Text: "Telegram service is in maintenance mode.", ShowAlert: true})
+		}
 		if data.Token != "" {
 			choice, err := userSvc.GetDownloadChoice(context.Background(), user.TelegramID, data.Token)
 			if err != nil {
@@ -100,9 +103,8 @@ func CallbackHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 			}
 			defer dlSvc.CleanupPreparedAlbum(album)
 			if !dlSvc.EvaluateAlbumPolicy(album.TotalBytes, album.Items).AllowUpload {
-				message := i18n.T(lang, "file_too_large", formatSize(album.TotalBytes), formatSize(album.LimitBytes))
 				fallbackURL := dlSvc.BuildDownAriaFallbackURL(data.URL)
-				_, _ = c.Bot().Send(c.Chat(), message, buildFallbackMarkup(lang, fallbackURL, data.URL))
+				_ = sendOversizeFallbackCard(c, media, buildOversizeMarkup(lang, fallbackURL, data.URL))
 				_ = c.Delete()
 				_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, data.URL, false)
 				return nil
@@ -142,9 +144,8 @@ func CallbackHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 		}
 
 		if !dlSvc.EvaluateSendPolicy(prepared.SizeBytes).AllowUpload {
-			message := i18n.T(lang, "file_too_large", formatSize(prepared.SizeBytes), formatSize(prepared.LimitBytes))
 			fallbackURL := dlSvc.BuildDownAriaFallbackURL(data.URL)
-			_, _ = c.Bot().Send(c.Chat(), message, buildFallbackMarkup(lang, fallbackURL, data.URL))
+			_ = sendOversizeFallbackCard(c, media, buildOversizeMarkup(lang, fallbackURL, data.URL))
 			_ = c.Delete()
 			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, data.URL, false)
 			return nil

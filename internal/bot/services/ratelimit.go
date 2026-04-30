@@ -119,6 +119,11 @@ func (s *RateLimitService) checkMemory(key string, limit int) (bool, int, error)
 	defer s.mu.Unlock()
 
 	now := time.Now()
+	for existingKey, existingEntry := range s.memory {
+		if !existingEntry.expiresAt.IsZero() && !now.Before(existingEntry.expiresAt) {
+			delete(s.memory, existingKey)
+		}
+	}
 	entry := s.memory[key]
 	if entry.expiresAt.IsZero() || !now.Before(entry.expiresAt) {
 		entry = memoryRateLimit{expiresAt: now.Add(24 * time.Hour)}

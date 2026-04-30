@@ -35,6 +35,9 @@ func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 		if !ok {
 			return nil
 		}
+		if services.IsTelegramServiceBlocked(context.Background(), userSvc.DB()) {
+			return c.Send("Telegram service is temporarily in maintenance mode.")
+		}
 
 		allowed, _, err := rateSvc.Check(context.Background(), user.TelegramID, user.Tier)
 		if err == nil && !allowed {
@@ -82,10 +85,9 @@ func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 			_, _ = c.Bot().Edit(msg, progressText(i18n.T(lang, "sending_hd"), 8, 8))
 
 			if album == nil || !dlSvc.EvaluateAlbumPolicy(album.TotalBytes, album.Items).AllowUpload {
-				message := i18n.T(lang, "file_too_large", formatSize(album.TotalBytes), formatSize(album.LimitBytes))
-				markup := buildResultMarkup(lang, userSvc, user.TelegramID, alternates, webFallbackURL, url)
+				markup := buildOversizeMarkup(lang, webFallbackURL, url)
 				_ = c.Delete()
-				_, _ = c.Bot().Send(c.Chat(), message, markup)
+				_ = sendOversizeFallbackCard(c, media, markup)
 				_ = c.Bot().Delete(msg)
 				_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, url, false)
 				return nil
@@ -112,16 +114,9 @@ func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 		_, _ = c.Bot().Edit(msg, progressText(i18n.T(lang, "sending_hd"), 8, 8))
 
 		if prepared == nil || !dlSvc.EvaluateSendPolicy(prepared.SizeBytes).AllowUpload {
-			sizeBytes := int64(0)
-			limitBytes := dlSvc.MaxUploadLimit()
-			if prepared != nil {
-				sizeBytes = prepared.SizeBytes
-				limitBytes = prepared.LimitBytes
-			}
-			message := i18n.T(lang, "file_too_large", formatSize(sizeBytes), formatSize(limitBytes))
-			markup := buildResultMarkup(lang, userSvc, user.TelegramID, alternates, webFallbackURL, url)
+			markup := buildOversizeMarkup(lang, webFallbackURL, url)
 			_ = c.Delete()
-			_, _ = c.Bot().Send(c.Chat(), message, markup)
+			_ = sendOversizeFallbackCard(c, media, markup)
 			_ = c.Bot().Delete(msg)
 			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, url, false)
 			return nil
@@ -331,6 +326,60 @@ func buildOriginOnlyMarkup(lang i18n.Lang, sourceURL string) *tele.ReplyMarkup {
 	markup := &tele.ReplyMarkup{}
 	markup.Inline(markup.Row(markup.URL(i18n.T(lang, "origin_url"), sourceURL)))
 	return markup
+}
+
+func buildOversizeMarkup(lang i18n.Lang, webURL string, sourceURL string) *tele.ReplyMarkup {
+	markup := &tele.ReplyMarkup{}
+	if strings.TrimSpace(webURL) != "" {
+		markup.Inline(markup.Row(markup.URL(i18n.T(lang, "open_in_downaria"), webURL)))
+		return markup
+	}
+	return buildOriginOnlyMarkup(lang, sourceURL)
+}
+
+func sendOversizeFallbackCard(c tele.Context, media *services.Media, markup *tele.ReplyMarkup) error {
+	thumbnail := ""
+	if media != nil {
+		thumbnail = strings.TrimSpace(media.ThumbnailURL)
+		if thumbnail == "" {
+			for _, item := range media.Items {
+				if strings.TrimSpace(item.ThumbnailURL) != "" {
+					thumbnail = strings.TrimSpace(item.ThumbnailURL)
+					break
+				}
+			}
+		}
+	}
+
+	caption := buildOversizeCaption(media)
+	if thumbnail != "" {
+		_, err := c.Bot().Send(c.Chat(), &tele.Photo{File: tele.FromURL(thumbnail), Caption: caption}, &tele.SendOptions{ParseMode: tele.ModeHTML}, markup)
+		if err == nil {
+			return nil
+		}
+	}
+	_, err := c.Bot().Send(c.Chat(), caption, &tele.SendOptions{ParseMode: tele.ModeHTML}, markup)
+	return err
+}
+
+func buildOversizeCaption(media *services.Media) string {
+	title := "Media"
+	author := ""
+	if media != nil {
+		if strings.TrimSpace(media.Title) != "" {
+			title = strings.TrimSpace(media.Title)
+		}
+		author = firstNonEmptyString(string(media.Username), string(media.Author), string(media.Uploader), string(media.Channel))
+	}
+	title = htmlEscape(title)
+	warning := "⚠️ Direct download not available. Continue download at Downaria."
+	if strings.TrimSpace(author) == "" {
+		return fmt.Sprintf("<blockquote>%s</blockquote>\n%s", title, warning)
+	}
+	if !strings.HasPrefix(author, "@") {
+		author = "@" + author
+	}
+	return fmt.Sprintf("%s\n<blockquote>%s</blockquote>\n%s", htmlEscape(author), title, warning)
 }
 
 func normalizeQualityKey(quality string) string {

@@ -40,6 +40,9 @@ func validate(cfg Config) error {
 	if cfg.Security.MaxOutputBytes <= 0 {
 		return fmt.Errorf("Security.MaxOutputBytes must be > 0")
 	}
+	if cfg.Security.ProxyMaxBytes <= 0 {
+		return fmt.Errorf("Security.ProxyMaxBytes must be > 0")
+	}
 	if strings.TrimSpace(cfg.YTDLP.BinaryPath) == "" {
 		return fmt.Errorf("YTDLP.BinaryPath must not be empty")
 	}

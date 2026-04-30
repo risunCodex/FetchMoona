@@ -65,20 +65,22 @@ func (f *flexibleText) UnmarshalJSON(data []byte) error {
 }
 
 type Media struct {
-	Title    string       `json:"title"`
-	Platform string       `json:"platform"`
-	Filename string       `json:"filename"`
-	Author   flexibleText `json:"author"`
-	Username flexibleText `json:"username"`
-	Uploader flexibleText `json:"uploader"`
-	Channel  flexibleText `json:"channel"`
-	Duration int          `json:"duration"`
-	Formats  []Format     `json:"formats"`
-	Items    []Item       `json:"media"`
+	Title        string       `json:"title"`
+	Platform     string       `json:"platform"`
+	Filename     string       `json:"filename"`
+	ThumbnailURL string       `json:"thumbnail_url"`
+	Author       flexibleText `json:"author"`
+	Username     flexibleText `json:"username"`
+	Uploader     flexibleText `json:"uploader"`
+	Channel      flexibleText `json:"channel"`
+	Duration     int          `json:"duration"`
+	Formats      []Format     `json:"formats"`
+	Items        []Item       `json:"media"`
 }
 
 type Item struct {
-	Sources []Format `json:"sources"`
+	ThumbnailURL string   `json:"thumbnail_url"`
+	Sources      []Format `json:"sources"`
 }
 
 type Format struct {

@@ -26,6 +26,7 @@ type HealthOptions struct {
 type SecurityOptions struct {
 	Guard          URLGuard
 	MaxOutputBytes int64
+	ProxyMaxBytes  int64
 }
 
 // StatsStore is the minimal interface consumed by the router and handlers.

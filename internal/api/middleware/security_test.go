@@ -87,3 +87,20 @@ func TestRouteSecurityUsesDynamicAPIKeyRequirement(t *testing.T) {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusUnauthorized)
 	}
 }
+
+func TestRouteSecurityForceAPIKey(t *testing.T) {
+	handler := RouteSecurity(RouteSecurityOptions{
+		ForceAPIKey:     true,
+		APIKeyValidator: stubAPIKeyValidator{apiKeyID: "k_1", userID: "u_1"},
+	})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/extract", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusUnauthorized)
+	}
+}

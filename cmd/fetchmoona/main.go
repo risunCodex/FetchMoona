@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"fetchmoona/internal/availability"
 	botconfig "fetchmoona/internal/bot/config"
 	"fetchmoona/internal/botapp"
 	"github.com/joho/godotenv"
@@ -88,20 +89,21 @@ func (a *app) Shutdown(ctx context.Context) error {
 
 // deps holds all initialized services wired together.
 type deps struct {
-	logger         *slog.Logger
-	extractSvc     api.ExtractService
-	downloader     api.DownloadService
-	merger         api.MergeService
-	mergerConcrete *media.Merger // Concrete type for cleanup
-	converter      api.ConvertService
-	jobManager     *storage.JobManager
-	artifactStore  *storage.ArtifactStore
-	guard          *outbound.Guard
-	httpClient     *outbound.Client
-	cache          *extract.FileCache
-	depStatus      map[string]string
-	usageSvc       usage.UsageService
-	hybridStats    *api.HybridStatsStore
+	logger          *slog.Logger
+	extractSvc      api.ExtractService
+	downloader      api.DownloadService
+	merger          api.MergeService
+	mergerConcrete  *media.Merger // Concrete type for cleanup
+	converter       api.ConvertService
+	jobManager      *storage.JobManager
+	artifactStore   *storage.ArtifactStore
+	guard           *outbound.Guard
+	httpClient      *outbound.Client
+	cache           *extract.FileCache
+	depStatus       map[string]string
+	usageSvc        usage.UsageService
+	hybridStats     *api.HybridStatsStore
+	availabilitySvc *availability.DBService
 }
 
 func buildDependencies(cfg config.Config) (*deps, error) {
@@ -156,6 +158,11 @@ func buildDependencies(cfg config.Config) (*deps, error) {
 		}
 	}
 
+	var availabilitySvc *availability.DBService
+	if usageSvc != nil && usageSvc.Enabled() {
+		availabilitySvc = availability.NewDBService(usageSvc.Pool(), 15*time.Second)
+	}
+
 	// Platform extractors
 	twitterClient := twitterplatform.NewClient(httpClient, "")
 	registry := extract.NewRegistry(
@@ -183,20 +190,21 @@ func buildDependencies(cfg config.Config) (*deps, error) {
 	}
 
 	return &deps{
-		logger:         logger,
-		extractSvc:     extractSvc,
-		downloader:     downloader,
-		merger:         merger,
-		mergerConcrete: merger,
-		converter:      converter,
-		jobManager:     jobManager,
-		artifactStore:  artifactStore,
-		guard:          guard,
-		httpClient:     httpClient,
-		cache:          cache,
-		depStatus:      depStatus,
-		usageSvc:       usageSvc,
-		hybridStats:    hybridStats,
+		logger:          logger,
+		extractSvc:      extractSvc,
+		downloader:      downloader,
+		merger:          merger,
+		mergerConcrete:  merger,
+		converter:       converter,
+		jobManager:      jobManager,
+		artifactStore:   artifactStore,
+		guard:           guard,
+		httpClient:      httpClient,
+		cache:           cache,
+		depStatus:       depStatus,
+		usageSvc:        usageSvc,
+		hybridStats:     hybridStats,
+		availabilitySvc: availabilitySvc,
 	}, nil
 }
 
@@ -218,6 +226,9 @@ func main() {
 	d, err := buildDependencies(cfg)
 	if err != nil {
 		log.Fatal(err)
+	}
+	if cfg.Security.RequireAPIKey && (d.usageSvc == nil || !d.usageSvc.Enabled()) {
+		log.Fatal("FETCHMOONA_REQUIRE_API_KEY=true requires core usage database schema and DATABASE_URL")
 	}
 
 	// Initialize ConfigService if ENABLE_DB_CONFIG=true
@@ -368,6 +379,7 @@ func loadDotEnv() {
 func newServer(cfg config.Config, d *deps) (*http.Server, error) {
 	logging.PrintStartupBanner(os.Stdout, cfg.HTTP.Addr, d.depStatus, cfg.Logging.Format)
 	d.logger.Info("dependency_readiness", "yt_dlp", d.depStatus["yt_dlp"], "ffmpeg", d.depStatus["ffmpeg"], "ffprobe", d.depStatus["ffprobe"])
+	d.logger.Info("api_auth_mode", "force_api_key", cfg.Security.RequireAPIKey, "usage_enabled", d.usageSvc != nil && d.usageSvc.Enabled())
 
 	// RouterOptions still consume the in-memory RateLimiter type directly.
 	// Keep optional DB-backed route limiting separate in middleware below.
@@ -397,6 +409,7 @@ func newServer(cfg config.Config, d *deps) (*http.Server, error) {
 		Security: api.SecurityOptions{
 			Guard:          d.guard,
 			MaxOutputBytes: cfg.Security.MaxOutputBytes,
+			ProxyMaxBytes:  cfg.Security.ProxyMaxBytes,
 		},
 		Jobs:                       d.jobManager,
 		ArtifactStore:              d.artifactStore,
@@ -420,9 +433,11 @@ func newServer(cfg config.Config, d *deps) (*http.Server, error) {
 		handler,
 		apimiddleware.RequestID(),
 		apimiddleware.CORS(),
+		apimiddleware.ServiceAvailability(apimiddleware.AvailabilityMiddlewareOptions{Service: d.availabilitySvc}),
 		apimiddleware.RouteSecurity(apimiddleware.RouteSecurityOptions{
 			APIKeyRequirement: d.usageSvc,
 			APIKeyValidator:   d.usageSvc,
+			ForceAPIKey:       cfg.Security.RequireAPIKey,
 			WebTrust: apimiddleware.WebTrustConfig{
 				SharedSecret: cfg.Auth.WebSharedSecret,
 				MaxAge:       cfg.Auth.WebSignatureMaxAge,

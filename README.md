@@ -81,11 +81,12 @@ go run ./cmd/fetchmoona
 - async artifacts are stored with TTL and quota cleanup
 - `/health` caches temp-storage tree stats briefly so repeated health checks stay bounded
 - when `DATABASE_URL` is configured and the core backend tables are present, Fetchmoona also validates API keys from `public.api_keys`, loads DB-backed route limits from `public.rate_limit_rules`, and records usage analytics into `public.events` plus `public.daily_stats`
-- when the Telegram bot is enabled, it uses the same `DATABASE_URL` for bot state and event history tables
-- Telegram bot-only flows use `public.users`, `public.bot_sessions`, `public.referral_codes`, `public.referral_redemptions`, and `public.events`
+- when the Telegram bot is enabled, it uses the same `DATABASE_URL` for bot user/referral/event tables
+- Telegram bot-only DB flows use `public.users`, `public.referral_codes`, `public.referral_redemptions`, and `public.events`
+- Telegram bot download-choice sessions are stored in Redis via `BOT_REDIS_URL`, not in `public.bot_sessions`
 - the Telegram bot uses webhook mode in production when `TELEGRAM_WEBHOOK_URL` is configured, and falls back to long polling elsewhere
 - webhook requests can be protected with `TELEGRAM_WEBHOOK_SECRET` via `X-Telegram-Bot-Api-Secret-Token`
-- `BOT_REDIS_URL`/`BOT_REDIS_PASSWORD` remain optional Redis-backed bot rate limit settings
+- `BOT_REDIS_URL` backs bot sessions and should include auth in the Redis URI when required
 
 ## Database Ownership
 
@@ -95,7 +96,6 @@ go run ./cmd/fetchmoona
   - `public.system_config` is optional and only used when `ENABLE_DB_CONFIG=true`
 - Bot-only tables:
   - `public.users`
-  - `public.bot_sessions`
   - `public.referral_codes`
   - `public.referral_redemptions`
   - `public.events`

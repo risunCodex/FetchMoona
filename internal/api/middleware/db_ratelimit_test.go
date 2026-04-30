@@ -158,6 +158,9 @@ func TestRoleMatchesRateLimitAliases(t *testing.T) {
 	if !roleMatchesRateLimit("user", "premium") {
 		t.Fatal("user should match premium")
 	}
+	if !roleMatchesRateLimit("api_key", "api_key") {
+		t.Fatal("api_key should match api_key")
+	}
 	if roleMatchesRateLimit("premium", "public") {
 		t.Fatal("premium should not match public")
 	}

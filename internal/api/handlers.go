@@ -404,6 +404,13 @@ func doProxyRequest(w http.ResponseWriter, r *http.Request, options RouterOption
 		return
 	}
 
+	if options.Security.ProxyMaxBytes > 0 {
+		if contentLength := resp.ContentLength; contentLength > options.Security.ProxyMaxBytes {
+			writeError(w, r, extract.WrapCode(extract.KindInvalidInput, "proxy_response_too_large", "proxied response exceeds allowed size", false, nil))
+			return
+		}
+	}
+
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
 }

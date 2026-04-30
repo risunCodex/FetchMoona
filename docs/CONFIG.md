@@ -17,7 +17,7 @@
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `WEB_SIGNATURE_MAX_AGE` | Max age for HMAC signatures | `60s` |
-| `DATABASE_URL` | Supabase/PostgreSQL DSN for optional DB-backed API keys, route limits, usage analytics, and Telegram bot state | - |
+| `DATABASE_URL` | Supabase/PostgreSQL DSN for optional DB-backed API keys, route limits, usage analytics, and Telegram bot user/event data | - |
 
 **Example Supabase Transaction Pooler DSN:**
 ```
@@ -32,8 +32,7 @@ postgresql://postgres.<project-ref>:<db-password>@aws-0-<region>.pooler.supabase
 | `TELEGRAM_ADMIN_IDS` | Comma-separated numeric admin Telegram IDs | - |
 | `TELEGRAM_BOT_USERNAME` | Bot username for `/command@bot_username` matching | - |
 | `TELEGRAM_ADMIN_USERNAME` | Optional comma-separated admin username fallback | - |
-| `BOT_REDIS_URL` | Optional Redis protocol URL or `host:port` for bot rate limits | in-memory |
-| `BOT_REDIS_PASSWORD` | Optional Redis password when not embedded in `BOT_REDIS_URL` | - |
+| `BOT_REDIS_URL` | Redis protocol URL for bot sessions and optional bot rate limits | required for bot runtime |
 | `FETCHMOONA_API_URL` | Bot API base URL | `http://localhost:8080/api/v1` |
 | `FETCHMOONA_API_KEY` | Bot API key when a custom API gateway in front of Fetchmoona requires one | - |
 | `TELEGRAM_WEBHOOK_URL` | Public webhook URL for production bot delivery | - |
@@ -195,7 +194,6 @@ CREATE TABLE public.users (...);
 
 **Bot-only tables**
 ```sql
-CREATE TABLE public.bot_sessions (...);
 CREATE TABLE public.referral_codes (...);
 CREATE TABLE public.referral_redemptions (...);
 ```
@@ -204,7 +202,8 @@ Notes:
 - Server runtime does not require core DB tables for basic media routes, but `DATABASE_URL` enables DB-backed limits and usage analytics.
 - Server runtime does not require core DB tables for basic media routes, but `DATABASE_URL` plus the core backend schema enables DB-backed API-key enforcement, limits, usage events, and daily stats.
 - `public.system_config` is optional and only used when `ENABLE_DB_CONFIG=true`.
-- Bot-only tables: `public.users`, `public.bot_sessions`, `public.referral_codes`, `public.referral_redemptions`, `public.events`.
+- Bot-only tables: `public.users`, `public.referral_codes`, `public.referral_redemptions`, `public.events`.
+- Bot download-choice sessions live in Redis, not in Supabase/Postgres.
 
 ## Performance Tuning
 

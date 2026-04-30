@@ -2,7 +2,6 @@ package services
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"time"
 
@@ -13,7 +12,8 @@ import (
 )
 
 type UserService struct {
-	db *pgxpool.Pool
+	db       *pgxpool.Pool
+	sessions BotSessionStore
 }
 
 type DownloadChoice struct {
@@ -21,8 +21,8 @@ type DownloadChoice struct {
 	Quality string `json:"quality"`
 }
 
-func NewUserService(pool *pgxpool.Pool) *UserService {
-	return &UserService{db: pool}
+func NewUserService(pool *pgxpool.Pool, sessions BotSessionStore) *UserService {
+	return &UserService{db: pool, sessions: sessions}
 }
 
 func nullableString(s string) *string {
@@ -83,37 +83,17 @@ func (s *UserService) GetStats(ctx context.Context, userID string) (total, today
 }
 
 func (s *UserService) SaveDownloadChoice(ctx context.Context, telegramID int64, token, url, quality string, ttl time.Duration) error {
-	payload, err := json.Marshal(map[string]DownloadChoice{token: {URL: url, Quality: quality}})
-	if err != nil {
-		return err
+	if s.sessions == nil {
+		return fmt.Errorf("bot session store is not configured")
 	}
-	_, err = s.db.Exec(ctx, `
-		INSERT INTO public.bot_sessions (telegram_id, state, data, expires_at, updated_at)
-		VALUES ($1, 'download_choice', $2::jsonb, NOW() + ($3 * INTERVAL '1 second'), NOW())
-		ON CONFLICT (telegram_id) DO UPDATE SET
-			state = 'download_choice',
-			data = public.bot_sessions.data || EXCLUDED.data,
-			expires_at = GREATEST(public.bot_sessions.expires_at, EXCLUDED.expires_at),
-			updated_at = NOW()
-	`, telegramID, string(payload), int64(ttl.Seconds()))
-	return err
+	return s.sessions.SaveDownloadChoice(ctx, telegramID, token, DownloadChoice{URL: url, Quality: quality}, ttl)
 }
 
 func (s *UserService) GetDownloadChoice(ctx context.Context, telegramID int64, token string) (*DownloadChoice, error) {
-	var raw []byte
-	err := s.db.QueryRow(ctx, `
-		SELECT data -> $2
-		FROM public.bot_sessions
-		WHERE telegram_id = $1 AND expires_at > NOW()
-	`, telegramID, token).Scan(&raw)
-	if err != nil {
-		return nil, err
+	if s.sessions == nil {
+		return nil, fmt.Errorf("bot session store is not configured")
 	}
-	var choice DownloadChoice
-	if err := json.Unmarshal(raw, &choice); err != nil {
-		return nil, err
-	}
-	return &choice, nil
+	return s.sessions.GetDownloadChoice(ctx, telegramID, token)
 }
 
 func (s *UserService) IsVIP(user *models.User) bool {

@@ -331,7 +331,7 @@ func roleMatchesRateLimit(ruleRoleName, actorRoleName string) bool {
 	case "authenticated", "user":
 		return actorRoleName == "user" || actorRoleName == "premium" || actorRoleName == "premium_plus"
 	case "api_key":
-		return actorRoleName == "user" || actorRoleName == "premium" || actorRoleName == "premium_plus"
+		return actorRoleName == "api_key" || actorRoleName == "user" || actorRoleName == "premium" || actorRoleName == "premium_plus"
 	}
 	return false
 }

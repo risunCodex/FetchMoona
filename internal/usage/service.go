@@ -331,7 +331,7 @@ func (s *Service) resolveRateLimitRoleWithCache(
 func (s *Service) cleanupExpiredRoles() {
 	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
-	
+
 	for {
 		select {
 		case <-ticker.C:
@@ -538,22 +538,22 @@ func (s *Service) ensureSchema(ctx context.Context) error {
 		return nil
 	}
 
-	// Check if required tables exist
-	var exists bool
-	err := s.pool.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT FROM information_schema.tables 
-			WHERE table_schema = 'public' 
-			AND table_name = 'api_keys'
-		)
-	`).Scan(&exists)
-
-	if err != nil {
-		return fmt.Errorf("schema check failed: %w", err)
-	}
-
-	if !exists {
-		return fmt.Errorf("%w: required table public.api_keys not found", ErrCoreSchemaUnavailable)
+	required := []string{"api_keys", "settings", "rate_limit_rules", "events", "daily_stats"}
+	for _, table := range required {
+		var exists bool
+		err := s.pool.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT FROM information_schema.tables
+				WHERE table_schema = 'public'
+				AND table_name = $1
+			)
+		`, table).Scan(&exists)
+		if err != nil {
+			return fmt.Errorf("schema check failed for %s: %w", table, err)
+		}
+		if !exists {
+			return fmt.Errorf("%w: required table public.%s not found", ErrCoreSchemaUnavailable, table)
+		}
 	}
 
 	return nil

@@ -22,6 +22,7 @@ type Config struct {
 	Env          string
 
 	DatabaseURL       string
+	BotRedisURL       string
 	UpstashRedisURL   string
 	UpstashRedisToken string
 
@@ -32,6 +33,7 @@ type Config struct {
 	WebhookSecret string
 
 	MaxFileSize     int64
+	WebhookMaxBytes int64
 	DownloadTimeout time.Duration
 	SessionTTL      time.Duration
 }
@@ -51,6 +53,7 @@ func Load() (*Config, error) {
 		BotUserAgent:      strings.TrimSpace(getEnvOrDefault("BOT_USER_AGENT", "DownAriaBot/1.0 (+https://t.me/downaria_bot)")),
 		Env:               strings.TrimSpace(os.Getenv("ENV")),
 		DatabaseURL:       os.Getenv("DATABASE_URL"),
+		BotRedisURL:       strings.TrimSpace(os.Getenv("BOT_REDIS_URL")),
 		UpstashRedisURL:   strings.TrimSpace(os.Getenv("UPSTASH_REDIS_REST_URL")),
 		UpstashRedisToken: strings.TrimSpace(os.Getenv("UPSTASH_REDIS_REST_TOKEN")),
 		DownAriaURL:       strings.TrimSpace(getEnvOrDefault("DOWNARIA_WEB_URL", "https://downaria.vercel.app")),
@@ -59,6 +62,7 @@ func Load() (*Config, error) {
 		WebhookURL:        strings.TrimSpace(os.Getenv("TELEGRAM_WEBHOOK_URL")),
 		WebhookSecret:     strings.TrimSpace(os.Getenv("TELEGRAM_WEBHOOK_SECRET")),
 		MaxFileSize:       clampTelegramUploadLimit(getEnvInt64("BOT_MAX_FILE_SIZE_MB", 40) * 1024 * 1024),
+		WebhookMaxBytes:   getEnvInt64("TELEGRAM_WEBHOOK_MAX_BYTES", 5*1024*1024),
 		DownloadTimeout:   getEnvDuration("BOT_DOWNLOAD_TIMEOUT", 300*time.Second),
 		SessionTTL:        getEnvDuration("BOT_SESSION_TTL", 30*time.Minute),
 	}
@@ -118,6 +122,9 @@ func (c *Config) ValidateBotRuntime() error {
 	if strings.TrimSpace(c.DatabaseURL) == "" {
 		return fmt.Errorf("DATABASE_URL is required for telegram bot runtime")
 	}
+	if strings.TrimSpace(c.BotRedisURL) == "" {
+		return fmt.Errorf("BOT_REDIS_URL is required for telegram bot session storage")
+	}
 	if c.DeliveryMode() == DeliveryModeWebhook {
 		if c.WebhookURL == "" {
 			return fmt.Errorf("TELEGRAM_WEBHOOK_URL is required for webhook bot runtime")
@@ -125,6 +132,9 @@ func (c *Config) ValidateBotRuntime() error {
 		if _, err := url.ParseRequestURI(c.WebhookURL); err != nil {
 			return fmt.Errorf("TELEGRAM_WEBHOOK_URL is invalid: %w", err)
 		}
+	}
+	if c.WebhookMaxBytes <= 0 {
+		return fmt.Errorf("TELEGRAM_WEBHOOK_MAX_BYTES must be > 0")
 	}
 	return nil
 }

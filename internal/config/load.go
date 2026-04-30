@@ -49,6 +49,13 @@ func LoadFromEnv() (Config, error) {
 		return Config{}, err
 	}
 
+	proxyMaxBytes, err := bytesEnvOrDefault("PROXY_MAX_BYTES", 1<<30)
+	if err != nil {
+		return Config{}, err
+	}
+
+	requireAPIKey := strings.EqualFold(strings.TrimSpace(os.Getenv("FETCHMOONA_REQUIRE_API_KEY")), "true")
+
 	maxMediaDuration, err := durationEnvOrDefault("MAX_MEDIA_DURATION", 119*time.Minute)
 	if err != nil {
 		return Config{}, err
@@ -112,7 +119,9 @@ func LoadFromEnv() (Config, error) {
 		Security: SecurityConfig{
 			MaxDownloadBytes: maxDownloadBytes,
 			MaxOutputBytes:   maxOutputBytes,
+			ProxyMaxBytes:    proxyMaxBytes,
 			MaxDuration:      maxMediaDuration,
+			RequireAPIKey:    requireAPIKey,
 		},
 		YTDLP: YTDLPConfig{
 			BinaryPath: stringEnvOrDefault("YTDLP_BINARY", "yt-dlp"),

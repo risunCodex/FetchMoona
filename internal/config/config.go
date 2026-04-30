@@ -43,7 +43,9 @@ type JobConfig struct {
 type SecurityConfig struct {
 	MaxDownloadBytes int64
 	MaxOutputBytes   int64
+	ProxyMaxBytes    int64
 	MaxDuration      time.Duration
+	RequireAPIKey    bool
 }
 
 type YTDLPConfig struct{ BinaryPath string }

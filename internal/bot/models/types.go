@@ -24,15 +24,6 @@ type User struct {
 	CreatedAt            time.Time  `db:"created_at"`
 }
 
-// BotSession represents a user's bot session state
-type BotSession struct {
-	TelegramID int64                  `db:"telegram_id"`
-	State      string                 `db:"state"`
-	Data       map[string]interface{} `db:"data"`
-	ExpiresAt  time.Time              `db:"expires_at"`
-	UpdatedAt  time.Time              `db:"updated_at"`
-}
-
 // DownloadRequest represents a download request
 type DownloadRequest struct {
 	URL     string

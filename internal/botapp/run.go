@@ -29,6 +29,7 @@ type Runtime struct {
 	pool     *pgxpool.Pool
 	bot      *tele.Bot
 	userSvc  *services.UserService
+	session  services.BotSessionStore
 	dlSvc    *services.DownloadService
 	rateSvc  *services.RateLimitService
 	refSvc   *services.ReferralService
@@ -64,10 +65,17 @@ func NewRuntime(ctx context.Context, cfg *botconfig.Config) (*Runtime, error) {
 		return nil, err
 	}
 
+	sessionStore, err := services.NewRedisBotSessionStore(cfg)
+	if err != nil {
+		pool.Close()
+		return nil, err
+	}
+
 	rt := &Runtime{
 		cfg:      cfg,
 		pool:     pool,
-		userSvc:  services.NewUserService(pool),
+		session:  sessionStore,
+		userSvc:  services.NewUserService(pool, sessionStore),
 		dlSvc:    services.NewDownloadService(cfg),
 		rateSvc:  services.NewRateLimitService(cfg),
 		refSvc:   services.NewReferralService(pool),
@@ -181,12 +189,12 @@ func (r *Runtime) HandleWebhook(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
-	body, err := io.ReadAll(req.Body)
+	defer req.Body.Close()
+	body, err := io.ReadAll(http.MaxBytesReader(w, req.Body, r.cfg.WebhookMaxBytes))
 	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
 		return
 	}
-	defer req.Body.Close()
 
 	var update tele.Update
 	if err := json.Unmarshal(body, &update); err != nil {
@@ -209,6 +217,9 @@ func (r *Runtime) Close() {
 	r.Stop()
 	if r.pool != nil {
 		r.pool.Close()
+	}
+	if r.session != nil {
+		_ = r.session.Close()
 	}
 }
 

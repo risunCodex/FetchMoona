@@ -60,6 +60,7 @@ const maxNonceStoreSize = 10_000
 type RouteSecurityOptions struct {
 	APIKeyRequirement APIKeyRequirementChecker
 	APIKeyValidator   APIKeyValidator
+	ForceAPIKey       bool
 	WebTrust          WebTrustConfig
 }
 
@@ -125,7 +126,7 @@ func RouteSecurity(options RouteSecurityOptions) Middleware {
 				return
 			}
 			if strings.HasPrefix(path, "/api/v1/") {
-				if options.APIKeyRequirement != nil && options.APIKeyRequirement.APIKeyRequired(r.Context()) {
+				if options.ForceAPIKey || (options.APIKeyRequirement != nil && options.APIKeyRequirement.APIKeyRequired(r.Context())) {
 					apiProtected.ServeHTTP(w, r)
 					return
 				}
