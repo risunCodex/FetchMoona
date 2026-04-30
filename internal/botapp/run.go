@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"strings"
 
 	botconfig "fetchmoona/internal/bot/config"
@@ -56,7 +57,11 @@ func Run(ctx context.Context, cfg *botconfig.Config) error {
 		if isPermanentTelegramStartupError(err) {
 			return fmt.Errorf("%w: %v", ErrPermanentStartFailure, err)
 		}
-		return err
+		if isIgnorableDeleteWebhookError(err) {
+			slog.Warn("bot_delete_webhook_failed_continuing", "error", err)
+		} else {
+			return err
+		}
 	}
 
 	b.RegisterHandlerMatchFunc(commandMatch(cfg, "start"), middleware.Logging(authMw.Wrap(handlers.StartHandler(userSvc, refSvc))))
@@ -94,6 +99,14 @@ func isPermanentTelegramStartupError(err error) bool {
 		return false
 	}
 	return strings.Contains(message, "not found") || strings.Contains(message, "unauthorized") || strings.Contains(message, "forbidden")
+}
+
+func isIgnorableDeleteWebhookError(err error) bool {
+	message := strings.ToLower(strings.TrimSpace(err.Error()))
+	if message == "" {
+		return false
+	}
+	return strings.Contains(message, "unexpected end of json input") || strings.Contains(message, "decode response body")
 }
 
 func commandMatch(cfg *botconfig.Config, command string) bot.MatchFunc {
