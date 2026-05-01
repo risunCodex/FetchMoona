@@ -2,8 +2,9 @@ package i18n
 
 var idTranslations = map[string]string{
 	// Common
-	"error_generic": "❌ Terjadi kesalahan. Coba lagi nanti.",
-	"error_banned":  "❌ Akun Anda telah diblokir dari menggunakan bot ini.",
+	"error_generic":    "❌ Terjadi kesalahan. Coba lagi nanti.",
+	"error_banned":     "❌ Akun Anda telah diblokir dari menggunakan bot ini.",
+	"maintenance_mode": "🔧 Bot sedang dalam pemeliharaan. Coba lagi nanti.",
 	"limit_reached": "❌ Limit harian tercapai. Upgrade ke Premium untuk limit lebih tinggi!",
 	"processing":    "⏳ Processing...",
 

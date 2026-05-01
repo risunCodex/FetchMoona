@@ -2,8 +2,9 @@ package i18n
 
 var enTranslations = map[string]string{
 	// Common
-	"error_generic": "❌ An error occurred. Please try again later.",
-	"error_banned":  "❌ Your account has been blocked from using this bot.",
+	"error_generic":    "❌ An error occurred. Please try again later.",
+	"error_banned":     "❌ Your account has been blocked from using this bot.",
+	"maintenance_mode": "🔧 The bot is currently under maintenance. Please try again later.",
 	"limit_reached": "❌ Daily limit reached. Upgrade to Premium for higher limits!",
 	"processing":    "⏳ Processing...",
 

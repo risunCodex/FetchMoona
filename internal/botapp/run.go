@@ -16,6 +16,7 @@ import (
 	"fetchmoona/internal/bot/handlers"
 	"fetchmoona/internal/bot/middleware"
 	"fetchmoona/internal/bot/services"
+	"fetchmoona/internal/availability"
 	"fetchmoona/internal/usage"
 
 	"github.com/jackc/pgx/v5"
@@ -35,6 +36,7 @@ type Runtime struct {
 	rateSvc  *services.RateLimitService
 	usageSvc usage.UsageService
 	statsSvc *services.StatsService
+	availSvc *availability.DBService
 	stopOnce sync.Once
 }
 
@@ -88,6 +90,9 @@ func NewRuntime(ctx context.Context, cfg *botconfig.Config) (*Runtime, error) {
 	}
 	rt.usageSvc = usageSvc
 	rt.rateSvc = services.NewRateLimitService(cfg, usageSvc)
+	if usageSvc.Enabled() {
+		rt.availSvc = availability.NewDBService(usageSvc.Pool(), 15*time.Second)
+	}
 
 	b, err := tele.NewBot(tele.Settings{
 		Token:   cfg.TelegramToken,
@@ -118,6 +123,9 @@ func NewRuntime(ctx context.Context, cfg *botconfig.Config) (*Runtime, error) {
 
 func (r *Runtime) registerHandlers() {
 	authMw := middleware.NewAuth(r.cfg, r.userSvc)
+	if r.availSvc != nil {
+		authMw = authMw.WithAvailability(r.availSvc)
+	}
 	loggerMw := middleware.Logging
 
 	r.bot.Handle("/start", loggerMw(authMw.Wrap(handlers.StartHandler(r.userSvc))))
