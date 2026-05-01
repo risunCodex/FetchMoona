@@ -57,11 +57,11 @@ func CallbackHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 			}
 		}
 
-		allowed, _, err := rateSvc.Check(context.Background(), user.TelegramID, user.Tier)
+		allowed, _, err := rateSvc.Check(context.Background(), user.TelegramID, user.Plan)
 		if err == nil && !allowed {
 			return c.Respond(&tele.CallbackResponse{Text: i18n.T(lang, "limit_reached"), ShowAlert: true})
 		}
-		if strings.EqualFold(user.Tier, "free") {
+		if strings.EqualFold(user.Plan, "free") {
 			if wait := rateSvc.FreeWaitDuration(); wait > 0 {
 				time.Sleep(wait)
 			}
@@ -94,7 +94,7 @@ func CallbackHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 			_ = c.Delete()
 			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, data.URL, 0, false, map[string]any{
 				"telegram_id": user.TelegramID,
-				"tier":        user.Tier,
+				"plan":        user.Plan,
 				"quality":     data.Quality,
 			})
 			return nil
@@ -123,7 +123,7 @@ func CallbackHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 				_ = c.Delete()
 				_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, data.URL, 0, false, map[string]any{
 					"telegram_id": user.TelegramID,
-					"tier":        user.Tier,
+					"plan":        user.Plan,
 					"quality":     data.Quality,
 					"is_album":    true,
 				})
@@ -135,7 +135,7 @@ func CallbackHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 				_, _ = c.Bot().Edit(progressMsg, i18n.T(lang, "download_failed", err.Error()))
 				_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, data.URL, 0, false, map[string]any{
 					"telegram_id": user.TelegramID,
-					"tier":        user.Tier,
+					"plan":        user.Plan,
 					"quality":     data.Quality,
 					"is_album":    true,
 				})
@@ -148,7 +148,7 @@ func CallbackHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 				_ = c.Delete()
 				_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, data.URL, 0, false, map[string]any{
 					"telegram_id": user.TelegramID,
-					"tier":        user.Tier,
+					"plan":        user.Plan,
 					"quality":     data.Quality,
 					"is_album":    true,
 				})
@@ -162,7 +162,7 @@ func CallbackHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 			success, _ := sendPreparedAlbum(c, media, album, nil)
 			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, data.URL, album.TotalBytes, success, map[string]any{
 				"telegram_id": user.TelegramID,
-				"tier":        user.Tier,
+				"plan":        user.Plan,
 				"quality":     data.Quality,
 				"is_album":    true,
 			})
@@ -185,7 +185,7 @@ func CallbackHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 			_ = c.Delete()
 			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, data.URL, 0, false, map[string]any{
 				"telegram_id": user.TelegramID,
-				"tier":        user.Tier,
+				"plan":        user.Plan,
 				"quality":     data.Quality,
 			})
 			return nil
@@ -196,7 +196,7 @@ func CallbackHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 			_, _ = c.Bot().Edit(progressMsg, i18n.T(lang, "download_failed", err.Error()))
 			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, data.URL, 0, false, map[string]any{
 				"telegram_id": user.TelegramID,
-				"tier":        user.Tier,
+				"plan":        user.Plan,
 				"quality":     data.Quality,
 			})
 			return nil
@@ -207,7 +207,7 @@ func CallbackHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 			_, _ = c.Bot().Edit(progressMsg, i18n.T(lang, "download_failed", i18n.T(lang, "error_generic")))
 			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, data.URL, 0, false, map[string]any{
 				"telegram_id": user.TelegramID,
-				"tier":        user.Tier,
+				"plan":        user.Plan,
 				"quality":     data.Quality,
 			})
 			return nil
@@ -219,7 +219,7 @@ func CallbackHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 			_ = c.Delete()
 			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, data.URL, 0, false, map[string]any{
 				"telegram_id": user.TelegramID,
-				"tier":        user.Tier,
+				"plan":        user.Plan,
 				"quality":     data.Quality,
 			})
 			return nil
@@ -230,7 +230,7 @@ func CallbackHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 
 		_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, data.URL, prepared.SizeBytes, success, map[string]any{
 			"telegram_id": user.TelegramID,
-			"tier":        user.Tier,
+			"plan":        user.Plan,
 			"quality":     data.Quality,
 		})
 

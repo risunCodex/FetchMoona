@@ -35,14 +35,12 @@ func StatsHandler(cfg *config.Config, statsSvc *services.StatsService) tele.Hand
 			return c.Send(i18n.T(lang, "stats_failed"))
 		}
 
-		msg := fmt.Sprintf("%s\n\n%s\n%s\n%s\n%s\n\n%s\n%s\n%s",
+		msg := fmt.Sprintf("%s\n\n%s\n%s\n%s\n\n%s\n%s",
 			i18n.T(lang, "stats_title"),
 			i18n.T(lang, "stats_users", stats.TotalUsers),
-			i18n.T(lang, "stats_premium", stats.VIPUsers),
+			i18n.T(lang, "stats_premium", stats.PremiumUsers),
 			i18n.T(lang, "stats_downloads", stats.TotalDownloads),
-			i18n.T(lang, "stats_success", stats.SuccessRate),
 			i18n.T(lang, "stats_today"),
-			i18n.T(lang, "stats_today_dl", stats.TodayDownloads),
 			i18n.T(lang, "stats_today_users", stats.TodayUsers),
 		)
 
@@ -50,7 +48,7 @@ func StatsHandler(cfg *config.Config, statsSvc *services.StatsService) tele.Hand
 	}
 }
 
-func VIPHandler(cfg *config.Config, userSvc *services.UserService) tele.HandlerFunc {
+func PlanHandler(cfg *config.Config, userSvc *services.UserService) tele.HandlerFunc {
 	return func(c tele.Context) error {
 		lang := i18n.DetectLang(c.Sender())
 
@@ -60,25 +58,36 @@ func VIPHandler(cfg *config.Config, userSvc *services.UserService) tele.HandlerF
 
 		parts := strings.Fields(c.Text())
 		if len(parts) < 3 {
-			return c.Send(i18n.T(lang, "vip_format"))
+			return c.Send(i18n.T(lang, "plan_cmd_format"))
 		}
 
 		targetID, _ := strconv.ParseInt(parts[1], 10, 64)
-		days, _ := strconv.Atoi(parts[2])
+		planName := strings.ToLower(parts[2])
 
-		expiresAt := time.Now().Add(time.Duration(days) * 24 * time.Hour)
-
-		_, err := userSvc.Exec(context.Background(), `
-			UPDATE public.users 
-			SET tier = $1, tier_expires_at = $2 
-			WHERE telegram_id = $3
-		`, models.TierPremium, expiresAt, targetID)
-
-		if err != nil {
-			return c.Send(i18n.T(lang, "vip_failed"))
+		if planName != models.PlanFree && planName != models.PlanPremium && planName != models.PlanVIP {
+			return c.Send(i18n.T(lang, "plan_cmd_invalid"))
 		}
 
-		return c.Send(i18n.T(lang, "vip_success", targetID, days))
+		var expiresAt *time.Time
+		if planName != models.PlanFree && len(parts) >= 4 {
+			days, _ := strconv.Atoi(parts[3])
+			if days > 0 {
+				t := time.Now().Add(time.Duration(days) * 24 * time.Hour)
+				expiresAt = &t
+			}
+		}
+
+		_, err := userSvc.Exec(context.Background(), `
+			UPDATE public.telegram_users
+			SET plan = $1, plan_expires_at = $2, updated_at = NOW()
+			WHERE telegram_id = $3
+		`, planName, expiresAt, targetID)
+
+		if err != nil {
+			return c.Send(i18n.T(lang, "plan_cmd_failed"))
+		}
+
+		return c.Send(i18n.T(lang, "plan_cmd_success", targetID, planName))
 	}
 }
 
@@ -98,8 +107,8 @@ func BanHandler(cfg *config.Config, userSvc *services.UserService) tele.HandlerF
 		targetID, _ := strconv.ParseInt(parts[1], 10, 64)
 
 		_, err := userSvc.Exec(context.Background(), `
-			UPDATE public.users 
-			SET bot_blocked = true 
+			UPDATE public.telegram_users
+			SET is_banned = true, updated_at = NOW()
 			WHERE telegram_id = $1
 		`, targetID)
 
@@ -108,6 +117,35 @@ func BanHandler(cfg *config.Config, userSvc *services.UserService) tele.HandlerF
 		}
 
 		return c.Send(i18n.T(lang, "ban_success", targetID))
+	}
+}
+
+func UnbanHandler(cfg *config.Config, userSvc *services.UserService) tele.HandlerFunc {
+	return func(c tele.Context) error {
+		lang := i18n.DetectLang(c.Sender())
+
+		if !isAdminUser(cfg, c.Sender()) {
+			return nil
+		}
+
+		parts := strings.Fields(c.Text())
+		if len(parts) < 2 {
+			return c.Send(i18n.T(lang, "unban_format"))
+		}
+
+		targetID, _ := strconv.ParseInt(parts[1], 10, 64)
+
+		_, err := userSvc.Exec(context.Background(), `
+			UPDATE public.telegram_users
+			SET is_banned = false, updated_at = NOW()
+			WHERE telegram_id = $1
+		`, targetID)
+
+		if err != nil {
+			return c.Send(i18n.T(lang, "unban_failed"))
+		}
+
+		return c.Send(i18n.T(lang, "unban_success", targetID))
 	}
 }
 
@@ -129,7 +167,7 @@ func BroadcastHandler(cfg *config.Config, userSvc *services.UserService) tele.Ha
 			return err
 		}
 
-		rows, err := userSvc.Query(context.Background(), `SELECT telegram_id FROM public.users WHERE bot_blocked = false AND telegram_id IS NOT NULL`)
+		rows, err := userSvc.Query(context.Background(), `SELECT telegram_id FROM public.telegram_users WHERE is_banned = false`)
 		if err != nil {
 			_, _ = c.Bot().Edit(statusMsg, i18n.T(lang, "broadcast_failed"))
 			return nil

@@ -34,7 +34,6 @@ type Runtime struct {
 	dlSvc    *services.DownloadService
 	rateSvc  *services.RateLimitService
 	usageSvc usage.UsageService
-	refSvc   *services.ReferralService
 	statsSvc *services.StatsService
 	stopOnce sync.Once
 }
@@ -79,7 +78,6 @@ func NewRuntime(ctx context.Context, cfg *botconfig.Config) (*Runtime, error) {
 		session:  sessionStore,
 		userSvc:  services.NewUserService(pool, sessionStore),
 		dlSvc:    services.NewDownloadService(cfg),
-		refSvc:   services.NewReferralService(pool),
 		statsSvc: services.NewStatsService(pool),
 	}
 	usageSvc, usageErr := usage.NewService(ctx, cfg.DatabaseURL)
@@ -122,15 +120,15 @@ func (r *Runtime) registerHandlers() {
 	authMw := middleware.NewAuth(r.cfg, r.userSvc)
 	loggerMw := middleware.Logging
 
-	r.bot.Handle("/start", loggerMw(authMw.Wrap(handlers.StartHandler(r.userSvc, r.refSvc))))
+	r.bot.Handle("/start", loggerMw(authMw.Wrap(handlers.StartHandler(r.userSvc))))
 	r.bot.Handle("/help", loggerMw(authMw.Wrap(handlers.HelpHandler)))
 	r.bot.Handle("/status", loggerMw(authMw.Wrap(handlers.StatusHandler(r.userSvc))))
-	r.bot.Handle("/refer", loggerMw(authMw.Wrap(handlers.ReferHandler(r.cfg, r.userSvc, r.refSvc))))
-	r.bot.Handle("/redeem", loggerMw(authMw.Wrap(handlers.RedeemHandler(r.userSvc, r.refSvc))))
+	r.bot.Handle("/link", loggerMw(authMw.Wrap(handlers.LinkHandler(r.userSvc))))
 
 	r.bot.Handle("/stats", loggerMw(authMw.Wrap(handlers.StatsHandler(r.cfg, r.statsSvc))))
-	r.bot.Handle("/vip", loggerMw(authMw.Wrap(handlers.VIPHandler(r.cfg, r.userSvc))))
+	r.bot.Handle("/plan", loggerMw(authMw.Wrap(handlers.PlanHandler(r.cfg, r.userSvc))))
 	r.bot.Handle("/ban", loggerMw(authMw.Wrap(handlers.BanHandler(r.cfg, r.userSvc))))
+	r.bot.Handle("/unban", loggerMw(authMw.Wrap(handlers.UnbanHandler(r.cfg, r.userSvc))))
 	r.bot.Handle("/broadcast", loggerMw(authMw.Wrap(handlers.BroadcastHandler(r.cfg, r.userSvc))))
 
 	r.bot.Handle(tele.OnCallback, loggerMw(authMw.Wrap(handlers.CallbackHandler(r.userSvc, r.dlSvc, r.rateSvc))))

@@ -12,10 +12,8 @@ type StatsService struct {
 
 type GlobalStats struct {
 	TotalUsers     int
-	VIPUsers       int
+	PremiumUsers   int
 	TotalDownloads int
-	SuccessRate    float64
-	TodayDownloads int
 	TodayUsers     int
 }
 
@@ -27,16 +25,13 @@ func (s *StatsService) GetGlobal(ctx context.Context) (*GlobalStats, error) {
 	var stats GlobalStats
 
 	err := s.db.QueryRow(ctx, `
-		SELECT 
-			COUNT(DISTINCT u.id) as total_users,
-			COUNT(DISTINCT u.id) FILTER (WHERE u.tier = 'premium') as vip_users,
-			COUNT(e.id) FILTER (WHERE e.event_type = 'download') as total_downloads,
-			COALESCE(AVG(CASE WHEN e.status = 'success' THEN 1.0 ELSE 0.0 END) * 100, 0) as success_rate,
-			COUNT(e.id) FILTER (WHERE e.event_type = 'download' AND e.created_at > NOW() - INTERVAL '1 day') as today_downloads,
-			COUNT(DISTINCT u.id) FILTER (WHERE u.created_at > NOW() - INTERVAL '1 day') as today_users
-		FROM public.users u
-		LEFT JOIN public.events e ON u.id = e.user_id
-	`).Scan(&stats.TotalUsers, &stats.VIPUsers, &stats.TotalDownloads, &stats.SuccessRate, &stats.TodayDownloads, &stats.TodayUsers)
+		SELECT
+			COUNT(*) as total_users,
+			COUNT(*) FILTER (WHERE plan IN ('premium', 'vip')) as premium_users,
+			COALESCE(SUM(total_downloads), 0) as total_downloads,
+			COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '1 day') as today_users
+		FROM public.telegram_users
+	`).Scan(&stats.TotalUsers, &stats.PremiumUsers, &stats.TotalDownloads, &stats.TodayUsers)
 
 	return &stats, err
 }

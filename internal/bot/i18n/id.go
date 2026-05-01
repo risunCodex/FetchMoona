@@ -9,41 +9,39 @@ var idTranslations = map[string]string{
 
 	// Start
 	"welcome":        "👋 Selamat datang di DownAria Bot!",
-	"status_account": "📊 Status Akun: %s",
+	"status_account": "📊 Plan Akun: %s",
 	"send_url":       "Kirim URL untuk download media dari:\n• YouTube\n• Instagram\n• TikTok\n• Twitter/X\n• Dan platform lainnya",
 	"use_help":       "Gunakan /help untuk melihat semua perintah.",
 
-	// Tiers
-	"tier_free":          "FREE",
-	"tier_premium":       "PREMIUM ⭐",
-	"tier_premium_plus":  "PREMIUM PLUS ⭐⭐",
-	"limit_free":         "10/hari",
-	"limit_premium":      "100/hari",
-	"limit_premium_plus": "500/hari",
+	// Plans
+	"plan_free":     "FREE",
+	"plan_premium":  "PREMIUM ⭐",
+	"plan_vip":      "VIP ⭐⭐",
+	"limit_free":    "10/hari",
+	"limit_premium": "100/hari",
+	"limit_vip":     "500/hari",
 
 	// Help
 	"help_title":         "📖 Daftar Perintah:",
 	"help_main":          "🎯 Perintah Utama:",
-	"help_referral":      "🎁 Referral & Premium:",
 	"help_admin":         "👑 Admin (khusus):",
 	"help_usage":         "💡 Cara Pakai:",
 	"help_example":       "Contoh:",
 	"help_cmd_start":     "Mulai bot",
 	"help_cmd_help":      "Tampilkan bantuan",
 	"help_cmd_status":    "Cek status akun & limit",
-	"help_cmd_refer":     "Dapatkan link referral",
-	"help_cmd_redeem":    "Tukar kode referral",
+	"help_cmd_link":      "Hubungkan akun DownAria-mu",
 	"help_cmd_stats":     "Statistik bot",
-	"help_cmd_vip":       "Berikan Premium",
+	"help_cmd_plan":      "Atur plan user",
 	"help_cmd_ban":       "Ban user",
+	"help_cmd_unban":     "Unban user",
 	"help_cmd_broadcast": "Kirim pesan ke semua",
 
 	// Status
 	"status_title":  "👤 Status Akun",
-	"status_tier":   "🎖️ Tier: %s",
+	"status_plan":   "🎖️ Plan: %s",
 	"status_limit":  "📊 Limit: %s",
 	"status_stats":  "📈 Statistik:",
-	"status_today":  "• Hari ini: %d download",
 	"status_total":  "• Total: %d download",
 	"status_member": "• Member sejak: %s",
 	"expires_at":    "⏰ Berlaku hingga: %s",
@@ -65,51 +63,33 @@ var idTranslations = map[string]string{
 	"file_too_large":    "❌ File terlalu besar untuk dikirim lewat bot Telegram.\nUkuran: %s\nBatas: %s",
 	"fallback_link":     "Buka link asli sebagai alternatif:\n%s",
 
-	// History
-	"history_title": "📜 Riwayat Download (10 terakhir)",
-	"history_empty": "Belum ada riwayat download.",
-
-	// Referral
-	"referral_title":   "🎁 Kode Referral Kamu",
-	"referral_code":    "📋 Kode: %s",
-	"referral_link":    "🔗 Link: %s",
-	"referral_stats":   "📊 Statistik:",
-	"referral_used":    "• Digunakan: %d kali",
-	"referral_limit":   "• Limit: %d",
-	"referral_rewards": "🎁 Reward:",
-	"referral_reward1": "• 1 teman = 1 hari Premium",
-	"referral_reward2": "• 5 teman = 1 minggu Premium",
-	"referral_reward3": "• 10 teman = 1 bulan Premium",
-	"referral_share":   "Bagikan link ke teman untuk mendapat Premium gratis!",
-	"referral_failed":  "❌ Gagal membuat kode referral",
-
-	// Redeem
-	"redeem_format":           "❌ Format salah. Gunakan: /redeem <kode>\n\nContoh: /redeem REF12345678",
-	"redeem_success":          "✅ Kode berhasil ditukar!\n\n🎉 Selamat! Akun kamu telah diupgrade.\n\nGunakan /status untuk cek tier baru kamu.",
-	"redeem_failed":           "❌ %s",
-	"referral_code_invalid":   "❌ Kode referral tidak valid atau sudah kadaluarsa.",
-	"referral_code_exhausted": "❌ Kode ini sudah mencapai batas penggunaan.",
-	"referral_already_used":   "❌ Kamu sudah pernah menggunakan kode ini.",
+	// Link
+	"link_format":  "❌ Format: /link <token>\n\nDapatkan token dari konsol DownAria → Profil.",
+	"link_success": "✅ Akun Telegram-mu berhasil dihubungkan ke akun DownAria!",
+	"link_failed":  "❌ Token tidak valid atau sudah kedaluwarsa. Buat token baru dari konsol DownAria.",
 
 	// Admin
 	"admin_only":        "❌ Perintah ini hanya untuk admin",
 	"stats_title":       "📊 Statistik Bot",
 	"stats_users":       "👥 Total Users: %d",
-	"stats_premium":     "🎖️ Premium Users: %d",
+	"stats_premium":     "🎖️ Premium/VIP Users: %d",
 	"stats_downloads":   "📥 Total Downloads: %d",
-	"stats_success":     "✅ Success Rate: %.1f%%",
 	"stats_today":       "📈 Hari Ini:",
-	"stats_today_dl":    "• Downloads: %d",
 	"stats_today_users": "• New Users: %d",
 	"stats_failed":      "❌ Gagal mengambil statistik",
 
-	"vip_format":  "❌ Format: /vip <telegram_id> <days>\n\nContoh: /vip 123456789 30",
-	"vip_success": "✅ User %d telah diupgrade ke Premium untuk %d hari",
-	"vip_failed":  "❌ Gagal update user",
+	"plan_cmd_format":  "❌ Format: /plan <telegram_id> <free|premium|vip> [hari]\n\nContoh: /plan 123456789 premium 30",
+	"plan_cmd_invalid": "❌ Plan tidak valid. Gunakan: free, premium, atau vip",
+	"plan_cmd_success": "✅ Plan user %d diubah ke %s",
+	"plan_cmd_failed":  "❌ Gagal update plan user",
 
 	"ban_format":  "❌ Format: /ban <telegram_id>",
 	"ban_success": "✅ User %d telah dibanned",
 	"ban_failed":  "❌ Gagal ban user",
+
+	"unban_format":  "❌ Format: /unban <telegram_id>",
+	"unban_success": "✅ User %d telah di-unban",
+	"unban_failed":  "❌ Gagal unban user",
 
 	"broadcast_format": "❌ Format: /broadcast <pesan>",
 	"broadcast_start":  "📢 Broadcast dimulai...",

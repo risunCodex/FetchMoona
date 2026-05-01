@@ -6,7 +6,6 @@ import (
 
 	"fetchmoona/internal/bot/ctxkey"
 	"fetchmoona/internal/bot/i18n"
-	"fetchmoona/internal/bot/models"
 	"fetchmoona/internal/bot/services"
 
 	tele "gopkg.in/telebot.v4"
@@ -19,29 +18,28 @@ func StatusHandler(userSvc *services.UserService) tele.HandlerFunc {
 		if !ok {
 			return nil
 		}
-		total, today, _ := userSvc.GetStats(context.Background(), user.ID)
+		total, _, _ := userSvc.GetStats(context.Background(), user.ID)
 
-		tier := i18n.T(lang, "tier_free")
+		plan := i18n.T(lang, "plan_free")
 		limit := i18n.T(lang, "limit_free")
 		if userSvc.IsVIP(user) {
-			if user.Tier == models.TierPremiumPlus {
-				tier = i18n.T(lang, "tier_premium_plus")
-				limit = i18n.T(lang, "limit_premium_plus")
+			if user.Plan == "vip" {
+				plan = i18n.T(lang, "plan_vip")
+				limit = i18n.T(lang, "limit_vip")
 			} else {
-				tier = i18n.T(lang, "tier_premium")
+				plan = i18n.T(lang, "plan_premium")
 				limit = i18n.T(lang, "limit_premium")
 			}
-			if user.TierExpiresAt != nil {
-				tier += "\n" + i18n.T(lang, "expires_at", user.TierExpiresAt.Format("02 Jan 2006"))
+			if user.PlanExpiresAt != nil {
+				plan += "\n" + i18n.T(lang, "expires_at", user.PlanExpiresAt.Format("02 Jan 2006"))
 			}
 		}
 
-		msg := fmt.Sprintf("%s\n\n%s\n%s\n\n%s\n%s\n%s\n%s",
+		msg := fmt.Sprintf("%s\n\n%s\n%s\n\n%s\n%s\n%s",
 			i18n.T(lang, "status_title"),
-			i18n.T(lang, "status_tier", tier),
+			i18n.T(lang, "status_plan", plan),
 			i18n.T(lang, "status_limit", limit),
 			i18n.T(lang, "status_stats"),
-			i18n.T(lang, "status_today", today),
 			i18n.T(lang, "status_total", total),
 			i18n.T(lang, "status_member", user.CreatedAt.Format("02 Jan 2006")),
 		)

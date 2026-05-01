@@ -17,15 +17,13 @@ func HelpHandler(c tele.Context) error {
 /start - %s
 /help - %s
 /status - %s
-
-%s
-/refer - %s
-/redeem <code> - %s
+/link <token> - %s
 
 %s
 /stats - %s
-/vip <id> <days> - %s
+/plan <id> <free|premium|vip> [days] - %s
 /ban <id> - %s
+/unban <id> - %s
 /broadcast <msg> - %s
 
 %s
@@ -38,13 +36,12 @@ https://tiktok.com/@user/video/...`,
 		i18n.T(lang, "help_cmd_start"),
 		i18n.T(lang, "help_cmd_help"),
 		i18n.T(lang, "help_cmd_status"),
-		i18n.T(lang, "help_referral"),
-		i18n.T(lang, "help_cmd_refer"),
-		i18n.T(lang, "help_cmd_redeem"),
+		i18n.T(lang, "help_cmd_link"),
 		i18n.T(lang, "help_admin"),
 		i18n.T(lang, "help_cmd_stats"),
-		i18n.T(lang, "help_cmd_vip"),
+		i18n.T(lang, "help_cmd_plan"),
 		i18n.T(lang, "help_cmd_ban"),
+		i18n.T(lang, "help_cmd_unban"),
 		i18n.T(lang, "help_cmd_broadcast"),
 		i18n.T(lang, "help_usage"),
 		i18n.T(lang, "help_example"),

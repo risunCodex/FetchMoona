@@ -52,8 +52,8 @@ func NewRateLimitService(cfg *config.Config, usageSvc usage.UsageService) *RateL
 	return service
 }
 
-func (s *RateLimitService) Check(ctx context.Context, telegramID int64, tier string) (bool, int, error) {
-	limit, windowSeconds := s.resolveBotLimit(ctx, tier)
+func (s *RateLimitService) Check(ctx context.Context, telegramID int64, plan string) (bool, int, error) {
+	limit, windowSeconds := s.resolveBotLimit(ctx, plan)
 
 	key := fmt.Sprintf("bot:ratelimit:%d:%d", telegramID, windowSeconds)
 	if s.upstashURL == "" || s.upstashToken == "" {
@@ -145,13 +145,13 @@ func (s *RateLimitService) FreeWaitDuration() time.Duration {
 	return time.Duration(s.waitSeconds) * time.Second
 }
 
-func (s *RateLimitService) resolveBotLimit(ctx context.Context, tier string) (int, int) {
-	role := roleFromTier(tier)
+func (s *RateLimitService) resolveBotLimit(ctx context.Context, plan string) (int, int) {
+	role := roleFromPlan(plan)
 	defaultLimit := 10
 	switch role {
 	case "premium":
 		defaultLimit = 100
-	case "premium_plus", "admin":
+	case "vip", "admin":
 		defaultLimit = 500
 	}
 	defaultWindow := 24 * 60 * 60
@@ -163,9 +163,6 @@ func (s *RateLimitService) resolveBotLimit(ctx context.Context, tier string) (in
 		return defaultLimit, defaultWindow
 	}
 	for _, rule := range rules {
-		if strings.ToLower(strings.TrimSpace(rule.Channel)) != "bot" {
-			continue
-		}
 		if strings.TrimSpace(rule.RoutePattern) != "/bot/download" {
 			continue
 		}
@@ -180,14 +177,14 @@ func (s *RateLimitService) resolveBotLimit(ctx context.Context, tier string) (in
 	return defaultLimit, defaultWindow
 }
 
-func roleFromTier(tier string) string {
-	switch strings.ToLower(strings.TrimSpace(tier)) {
+func roleFromPlan(plan string) string {
+	switch strings.ToLower(strings.TrimSpace(plan)) {
 	case models.RoleAdmin:
 		return "admin"
-	case models.TierPremium:
+	case models.PlanPremium:
 		return "premium"
-	case models.TierPremiumPlus:
-		return "premium_plus"
+	case models.PlanVIP:
+		return "vip"
 	default:
 		return "free"
 	}

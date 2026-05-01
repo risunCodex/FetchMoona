@@ -3,28 +3,25 @@ package models
 import "time"
 
 const (
-	RoleUser  = "user"
 	RoleAdmin = "admin"
 
-	TierFree        = "free"
-	TierPremium     = "premium"
-	TierPremiumPlus = "premium_plus"
+	PlanFree    = "free"
+	PlanPremium = "premium"
+	PlanVIP     = "vip"
 )
 
-// User represents a bot user (maps to database users table)
 type User struct {
-	ID                   string     `db:"id"` // UUID
-	TelegramID           int64      `db:"telegram_id"`
-	TelegramUsername     *string    `db:"telegram_username"`
-	Role                 string     `db:"role"`
-	Tier                 string     `db:"tier"`
-	TierExpiresAt        *time.Time `db:"tier_expires_at"`
-	BotBlocked           bool       `db:"bot_blocked"`
-	LastBotInteractionAt *time.Time `db:"last_bot_interaction_at"`
-	CreatedAt            time.Time  `db:"created_at"`
+	ID             string     `db:"id"`
+	TelegramID     int64      `db:"telegram_id"`
+	Username       *string    `db:"username"`
+	Plan           string     `db:"plan"`
+	PlanExpiresAt  *time.Time `db:"plan_expires_at"`
+	IsBanned       bool       `db:"is_banned"`
+	TotalDownloads int        `db:"total_downloads"`
+	LinkedUserID   *string    `db:"linked_user_id"`
+	CreatedAt      time.Time  `db:"created_at"`
 }
 
-// DownloadRequest represents a download request
 type DownloadRequest struct {
 	URL     string
 	Quality string

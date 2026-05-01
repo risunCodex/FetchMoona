@@ -415,7 +415,7 @@ func mapRoleTierToRateLimitRole(roleRaw, tierRaw string) string {
 func (s *Service) loadRateLimitRules(ctx context.Context) ([]RateLimitRule, error) {
 	rows, err := s.pool.Query(ctx, `
 SELECT
-	COALESCE(channel, 'api'),
+	'api',
 	id::text,
 	COALESCE(route_pattern, ''),
 	COALESCE(role_name, ''),
@@ -492,58 +492,8 @@ func (s *Service) loadAPIKeyRequired(ctx context.Context) (bool, error) {
 	return required, nil
 }
 
-func (s *Service) RecordUsage(ctx context.Context, event Event) error {
-	if !s.Enabled() {
-		return nil
-	}
-
-	if strings.TrimSpace(event.Action) == "" {
-		return nil
-	}
-
-	createdAt := event.CreatedAt
-	if createdAt.IsZero() {
-		createdAt = time.Now().UTC()
-		event.CreatedAt = createdAt
-	}
-	day := createdAt.Format("2006-01-02")
-	platform := strings.TrimSpace(firstNonEmpty(event.PlatformResolved, event.PlatformRequested, "unknown"))
-	accessType := accessTypeForEvent(event)
-	extractions, downloads := statCountersForAction(event.Action)
-	err := WriteEvent(ctx, s.pool, event)
-	if err != nil {
-		return err
-	}
-
-	_, err = s.pool.Exec(ctx, `
-INSERT INTO public.daily_stats (
-	date, platform, access_type, extractions, downloads, errors,
-	bytes_total, avg_duration_ms, updated_at
-) VALUES (
-	$1, NULLIF($2,''), NULLIF($3,''), $4, $5, $6, $7, $8, now()
-)
-ON CONFLICT (date, platform, access_type) DO UPDATE
-SET extractions = public.daily_stats.extractions + EXCLUDED.extractions,
-	downloads = public.daily_stats.downloads + EXCLUDED.downloads,
-	errors = public.daily_stats.errors + EXCLUDED.errors,
-	bytes_total = public.daily_stats.bytes_total + EXCLUDED.bytes_total,
-	avg_duration_ms = CASE
-		WHEN public.daily_stats.avg_duration_ms <= 0 THEN EXCLUDED.avg_duration_ms
-		WHEN EXCLUDED.avg_duration_ms <= 0 THEN public.daily_stats.avg_duration_ms
-		ELSE ((public.daily_stats.avg_duration_ms * GREATEST(public.daily_stats.extractions + public.daily_stats.downloads + public.daily_stats.errors, 1)) + EXCLUDED.avg_duration_ms) /
-			GREATEST(public.daily_stats.extractions + public.daily_stats.downloads + public.daily_stats.errors + EXCLUDED.extractions + EXCLUDED.downloads + EXCLUDED.errors, 1)
-	END,
-	updated_at = now()`,
-		day,
-		platform,
-		strings.TrimSpace(event.Channel)+":"+accessType,
-		extractions,
-		downloads,
-		boolToInt(!event.Success),
-		maxInt64(event.BytesOut, 0),
-		normalizeNullableInt(event.DurationMS),
-	)
-	return err
+func (s *Service) RecordUsage(_ context.Context, _ Event) error {
+	return nil
 }
 
 func (s *Service) ensureSchema(ctx context.Context) error {
@@ -553,7 +503,7 @@ func (s *Service) ensureSchema(ctx context.Context) error {
 		return nil
 	}
 
-	required := []string{"api_keys", "system_config", "rate_limit_rules", "events", "daily_stats"}
+	required := []string{"api_keys", "system_config", "rate_limit_rules", "users"}
 	for _, table := range required {
 		var exists bool
 		err := s.pool.QueryRow(ctx, `
@@ -574,64 +524,4 @@ func (s *Service) ensureSchema(ctx context.Context) error {
 	return nil
 }
 
-func boolToInt(value bool) int64 {
-	if value {
-		return 1
-	}
-	return 0
-}
 
-func maxInt64(value, min int64) int64 {
-	if value < min {
-		return min
-	}
-	return value
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, value := range values {
-		if trimmed := strings.TrimSpace(value); trimmed != "" {
-			return trimmed
-		}
-	}
-	return ""
-}
-
-func accessTypeForEvent(event Event) string {
-	switch strings.TrimSpace(event.ActorType) {
-	case "api_key":
-		return "api_key"
-	case "user":
-		return "user"
-	default:
-		return "guest"
-	}
-}
-
-func statsStatusForEvent(event Event) string {
-	if event.Success {
-		return "success"
-	}
-	if event.HTTPStatus == 401 || event.HTTPStatus == 403 || event.HTTPStatus == 429 {
-		return "blocked"
-	}
-	return "error"
-}
-
-func statCountersForAction(action string) (int64, int64) {
-	action = strings.TrimSpace(action)
-	if strings.Contains(action, "extract") {
-		return 1, 0
-	}
-	if strings.Contains(action, "download") || strings.Contains(action, "merge") || strings.Contains(action, "convert") || strings.Contains(action, "artifact") || strings.Contains(action, "proxy") {
-		return 0, 1
-	}
-	return 0, 0
-}
-
-func normalizeNullableInt(value int64) int64 {
-	if value <= 0 {
-		return 0
-	}
-	return value
-}

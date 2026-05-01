@@ -7,7 +7,6 @@ import (
 	botconfig "fetchmoona/internal/bot/config"
 	"fetchmoona/internal/bot/ctxkey"
 	"fetchmoona/internal/bot/i18n"
-	"fetchmoona/internal/bot/models"
 	"fetchmoona/internal/bot/services"
 
 	tele "gopkg.in/telebot.v4"
@@ -57,14 +56,13 @@ func (a *Auth) Wrap(handler tele.HandlerFunc) tele.HandlerFunc {
 			if err := a.userSvc.EnsureAdminProfile(context.Background(), telegramID); err != nil {
 				slog.Error("bot_auth_ensure_admin_failed", "telegram_id", telegramID, "username", username, "error", err)
 			} else {
-				user.Role = models.RoleAdmin
-				user.Tier = models.TierPremiumPlus
-				user.TierExpiresAt = nil
-				user.BotBlocked = false
+				user.Plan = "vip"
+				user.PlanExpiresAt = nil
+				user.IsBanned = false
 			}
 		}
 
-		if user.BotBlocked {
+		if user.IsBanned {
 			_, err = c.Bot().Send(&tele.Chat{ID: chatID}, i18n.T(lang, "error_banned"))
 			return err
 		}

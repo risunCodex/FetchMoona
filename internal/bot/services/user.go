@@ -38,51 +38,93 @@ func nullableString(s string) *string {
 func (s *UserService) GetOrCreate(ctx context.Context, telegramID int64, username string) (*models.User, error) {
 	var user models.User
 	userID := uuid.New().String()
-	email := fmt.Sprintf("tg_%d@telegram.bot", telegramID)
-
-	_, _ = s.db.Exec(ctx, `
-		UPDATE public.users 
-		SET tier = $2 
-		WHERE telegram_id = $1 
-		AND tier = $3 
-		AND tier_expires_at IS NOT NULL 
-		AND tier_expires_at < NOW()
-	`, telegramID, models.TierFree, models.TierPremium)
 
 	err := s.db.QueryRow(ctx, `
-		INSERT INTO public.users (id, email, telegram_id, telegram_username, role, tier, last_bot_interaction_at)
-		VALUES ($1, $2, $3, $4, $5, $6, NOW())
-		ON CONFLICT (telegram_id) DO UPDATE SET 
-			telegram_username = EXCLUDED.telegram_username,
-			last_bot_interaction_at = NOW()
-		RETURNING id, telegram_id, telegram_username, role, tier, tier_expires_at, bot_blocked, created_at
-	`, userID, email, telegramID, nullableString(username), models.RoleUser, models.TierFree).Scan(
-		&user.ID, &user.TelegramID, &user.TelegramUsername, &user.Role, &user.Tier, &user.TierExpiresAt, &user.BotBlocked, &user.CreatedAt,
+		INSERT INTO public.telegram_users (id, telegram_id, username)
+		VALUES ($1, $2, $3)
+		ON CONFLICT (telegram_id) DO UPDATE SET
+			username = EXCLUDED.username,
+			updated_at = NOW()
+		RETURNING id, telegram_id, username, plan, plan_expires_at, is_banned, total_downloads, linked_user_id, created_at
+	`, userID, telegramID, nullableString(username)).Scan(
+		&user.ID, &user.TelegramID, &user.Username,
+		&user.Plan, &user.PlanExpiresAt, &user.IsBanned,
+		&user.TotalDownloads, &user.LinkedUserID, &user.CreatedAt,
 	)
 	return &user, err
 }
 
 func (s *UserService) EnsureAdminProfile(ctx context.Context, telegramID int64) error {
 	_, err := s.db.Exec(ctx, `
-		UPDATE public.users
-		SET role = $2,
-		    tier = $3,
-		    tier_expires_at = NULL,
-		    bot_blocked = false,
-		    last_bot_interaction_at = NOW()
+		UPDATE public.telegram_users
+		SET plan = $2,
+		    plan_expires_at = NULL,
+		    is_banned = false,
+		    updated_at = NOW()
 		WHERE telegram_id = $1
-	`, telegramID, models.RoleAdmin, models.TierPremiumPlus)
+	`, telegramID, models.PlanVIP)
 	return err
 }
 
 func (s *UserService) GetStats(ctx context.Context, userID string) (total, today int, err error) {
 	err = s.db.QueryRow(ctx, `
-		SELECT 
-			COUNT(*) FILTER (WHERE status = 'success' AND event_type = 'download') as total,
-			COUNT(*) FILTER (WHERE status = 'success' AND event_type = 'download' AND created_at > NOW() - INTERVAL '1 day') as today
-		FROM public.events WHERE user_id = $1
+		SELECT
+			total_downloads,
+			0
+		FROM public.telegram_users WHERE id = $1
 	`, userID).Scan(&total, &today)
 	return
+}
+
+func (s *UserService) IncrementDownloads(ctx context.Context, telegramID int64) error {
+	_, err := s.db.Exec(ctx, `
+		UPDATE public.telegram_users
+		SET total_downloads = total_downloads + 1, updated_at = NOW()
+		WHERE telegram_id = $1
+	`, telegramID)
+	return err
+}
+
+func (s *UserService) LinkAccount(ctx context.Context, telegramID int64, token string) error {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var linkedUserID string
+	err = tx.QueryRow(ctx, `
+		UPDATE public.telegram_link_tokens
+		SET used = true
+		WHERE token = $1
+		  AND used = false
+		  AND expires_at > NOW()
+		RETURNING user_id
+	`, token).Scan(&linkedUserID)
+	if err != nil {
+		return fmt.Errorf("invalid or expired token")
+	}
+
+	_, err = tx.Exec(ctx, `
+		UPDATE public.telegram_users
+		SET linked_user_id = $2, updated_at = NOW()
+		WHERE telegram_id = $1
+	`, telegramID, linkedUserID)
+	if err != nil {
+		return err
+	}
+
+	return tx.Commit(ctx)
+}
+
+func (s *UserService) IsVIP(user *models.User) bool {
+	if user.Plan != models.PlanPremium && user.Plan != models.PlanVIP {
+		return false
+	}
+	if user.PlanExpiresAt != nil && user.PlanExpiresAt.Before(time.Now()) {
+		return false
+	}
+	return true
 }
 
 func (s *UserService) SaveDownloadChoice(ctx context.Context, telegramID int64, token string, choice DownloadChoice, ttl time.Duration) error {
@@ -97,16 +139,6 @@ func (s *UserService) GetDownloadChoice(ctx context.Context, telegramID int64, t
 		return nil, fmt.Errorf("bot session store is not configured")
 	}
 	return s.sessions.GetDownloadChoice(ctx, telegramID, token)
-}
-
-func (s *UserService) IsVIP(user *models.User) bool {
-	if user.Tier != models.TierPremium && user.Tier != models.TierPremiumPlus {
-		return false
-	}
-	if user.TierExpiresAt != nil && user.TierExpiresAt.Before(time.Now()) {
-		return false
-	}
-	return true
 }
 
 func (s *UserService) Exec(ctx context.Context, query string, args ...interface{}) (interface{}, error) {
