@@ -27,14 +27,16 @@ const (
 )
 
 type State struct {
-	Mode             Mode
-	DisabledServices map[Service]bool
-	UpdatedAt        time.Time
+	Mode              Mode
+	DisabledServices  map[Service]bool
+	DisabledPlatforms map[string]bool
+	UpdatedAt         time.Time
 }
 
 type ServiceReader interface {
 	Current(ctx context.Context) State
 	IsBlocked(ctx context.Context, service Service) bool
+	IsPlatformBlocked(ctx context.Context, platform string) bool
 }
 
 type DBService struct {
@@ -53,13 +55,13 @@ func NewDBService(pool *pgxpool.Pool, refreshTTL time.Duration) *DBService {
 	return &DBService{
 		pool:       pool,
 		refreshTTL: refreshTTL,
-		cached:     State{Mode: ModeAvailable, DisabledServices: map[Service]bool{}},
+		cached:     State{Mode: ModeAvailable, DisabledServices: map[Service]bool{}, DisabledPlatforms: map[string]bool{}},
 	}
 }
 
 func (s *DBService) Current(ctx context.Context) State {
 	if s == nil || s.pool == nil {
-		return State{Mode: ModeAvailable, DisabledServices: map[Service]bool{}}
+		return State{Mode: ModeAvailable, DisabledServices: map[Service]bool{}, DisabledPlatforms: map[string]bool{}}
 	}
 
 	s.mu.RLock()
@@ -90,8 +92,17 @@ func (s *DBService) IsBlocked(ctx context.Context, service Service) bool {
 	}
 }
 
+func (s *DBService) IsPlatformBlocked(ctx context.Context, platform string) bool {
+	normalized := strings.TrimSpace(strings.ToLower(platform))
+	if normalized == "" {
+		return false
+	}
+	state := s.Current(ctx)
+	return state.DisabledPlatforms[normalized]
+}
+
 func (s *DBService) readFromDB(ctx context.Context) State {
-	state := State{Mode: ModeAvailable, DisabledServices: map[Service]bool{}}
+	state := State{Mode: ModeAvailable, DisabledServices: map[Service]bool{}, DisabledPlatforms: map[string]bool{}}
 	if s.pool == nil {
 		return state
 	}
@@ -133,13 +144,41 @@ func (s *DBService) readFromDB(ctx context.Context) State {
 		}
 	}
 
+	platformRows, err := s.pool.Query(ctx, `
+		SELECT name, enabled
+		FROM public.platforms`)
+	if err == nil {
+		defer platformRows.Close()
+		for platformRows.Next() {
+			var name string
+			var enabled bool
+			if scanErr := platformRows.Scan(&name, &enabled); scanErr != nil {
+				continue
+			}
+			if !enabled {
+				normalized := strings.TrimSpace(strings.ToLower(name))
+				if normalized != "" {
+					state.DisabledPlatforms[normalized] = true
+				}
+			}
+		}
+	}
+
 	return state
 }
 
 func cloneState(input State) State {
-	out := State{Mode: input.Mode, UpdatedAt: input.UpdatedAt, DisabledServices: map[Service]bool{}}
+	out := State{
+		Mode:              input.Mode,
+		UpdatedAt:         input.UpdatedAt,
+		DisabledServices:  map[Service]bool{},
+		DisabledPlatforms: map[string]bool{},
+	}
 	for key, value := range input.DisabledServices {
 		out.DisabledServices[key] = value
+	}
+	for key, value := range input.DisabledPlatforms {
+		out.DisabledPlatforms[key] = value
 	}
 	return out
 }

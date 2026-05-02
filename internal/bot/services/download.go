@@ -27,10 +27,57 @@ type DownloadService struct {
 	client *http.Client
 }
 
+type ResponseError struct {
+	Kind    string `json:"kind"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
 type ExtractResponse struct {
-	Success bool   `json:"success"`
-	Data    *Media `json:"data"`
-	Error   string `json:"error"`
+	Success bool          `json:"success"`
+	Data    *Media        `json:"data"`
+	Error   ResponseError `json:"error"`
+}
+
+func (e *ResponseError) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*e = ResponseError{}
+		return nil
+	}
+
+	var str string
+	if err := json.Unmarshal(data, &str); err == nil {
+		*e = ResponseError{Message: strings.TrimSpace(str)}
+		return nil
+	}
+
+	type alias ResponseError
+	var parsed alias
+	if err := json.Unmarshal(data, &parsed); err == nil {
+		*e = ResponseError{
+			Kind:    strings.TrimSpace(parsed.Kind),
+			Code:    strings.TrimSpace(parsed.Code),
+			Message: strings.TrimSpace(parsed.Message),
+		}
+		return nil
+	}
+
+	*e = ResponseError{}
+	return nil
+}
+
+func (e ResponseError) String() string {
+	switch {
+	case strings.TrimSpace(e.Message) != "":
+		return strings.TrimSpace(e.Message)
+	case strings.TrimSpace(e.Code) != "":
+		return strings.TrimSpace(e.Code)
+	case strings.TrimSpace(e.Kind) != "":
+		return strings.TrimSpace(e.Kind)
+	default:
+		return "extract request failed"
+	}
 }
 
 type flexibleText string
@@ -158,7 +205,7 @@ func (s *DownloadService) Extract(ctx context.Context, rawURL string) (*Media, e
 	}
 
 	if !result.Success {
-		return nil, errors.New(result.Error)
+		return nil, errors.New(result.Error.String())
 	}
 
 	if result.Data != nil && len(result.Data.Formats) == 0 {

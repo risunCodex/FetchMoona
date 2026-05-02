@@ -424,6 +424,7 @@ func newServer(cfg config.Config, d *deps) (*http.Server, error) {
 		ArtifactStore:              d.artifactStore,
 		OutboundClient:             d.httpClient,
 		Usage:                      d.usageSvc,
+		Availability:               d.availabilitySvc,
 		MediaLimiter:               mediaLimiter,
 		JobLimiter:                 jobLimiter,
 		ReadyFn:                    func() bool { return true },

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"fetchmoona/internal/api/middleware"
+	"fetchmoona/internal/availability"
 	"fetchmoona/internal/extract"
 	"fetchmoona/internal/requestctx"
 	"fetchmoona/internal/storage"
@@ -20,6 +21,10 @@ import (
 )
 
 type stubExtractService struct{ result *extract.Result }
+
+type stubAvailabilityService struct {
+	blockedPlatforms map[string]bool
+}
 
 type recordingUsageService struct {
 	events   []usage.Event
@@ -53,6 +58,18 @@ func (s *recordingUsageService) ResolveRateLimitRole(ctx context.Context, actorT
 
 func (s stubExtractService) Extract(ctx context.Context, rawURL string, opts extract.ExtractOptions) (*extract.Result, error) {
 	return s.result, nil
+}
+
+func (s stubAvailabilityService) Current(ctx context.Context) availability.State {
+	return availability.State{}
+}
+
+func (s stubAvailabilityService) IsBlocked(ctx context.Context, service availability.Service) bool {
+	return false
+}
+
+func (s stubAvailabilityService) IsPlatformBlocked(ctx context.Context, platform string) bool {
+	return s.blockedPlatforms[strings.TrimSpace(strings.ToLower(platform))]
 }
 
 func TestExtractRouteSuccessEnvelope(t *testing.T) {
@@ -171,6 +188,75 @@ func TestExtractRouteMissingServiceErrorEnvelope(t *testing.T) {
 	}
 	if payload.Success || payload.Error.Code != "extract_service_unavailable" {
 		t.Fatalf("bad error payload: %#v", payload)
+	}
+}
+
+func TestWebExtractRouteBlocksDisabledPlatformByPolicy(t *testing.T) {
+	svc := stubExtractService{result: &extract.Result{
+		SourceURL:   "https://www.facebook.com/share/p/123",
+		Platform:    "facebook",
+		ContentType: "video",
+		Media: []extract.MediaItem{{
+			Type: "video",
+			Sources: []extract.MediaSource{{
+				URL:           "https://cdn.example.com/a.mp4",
+				FileSizeBytes: 1,
+				HasVideo:      true,
+				HasAudio:      true,
+				IsProgressive: true,
+			}},
+		}},
+	}}
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/web/extract", strings.NewReader(`{"url":"https://www.facebook.com/share/p/123"}`))
+	w := httptest.NewRecorder()
+
+	NewMux(nil, svc, nil, nil, nil, RouterOptions{
+		Availability: stubAvailabilityService{blockedPlatforms: map[string]bool{"facebook": true}},
+	}).ServeHTTP(w, r)
+
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+	var payload struct {
+		Success bool `json:"success"`
+		Error   struct {
+			Code string `json:"code"`
+			Kind string `json:"kind"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Success || payload.Error.Code != "platform_disabled" || payload.Error.Kind != "maintenance" {
+		t.Fatalf("bad error payload: %#v", payload)
+	}
+}
+
+func TestAPIExtractRouteIgnoresWebPlatformPolicy(t *testing.T) {
+	svc := stubExtractService{result: &extract.Result{
+		SourceURL:   "https://www.facebook.com/share/p/123",
+		Platform:    "facebook",
+		ContentType: "video",
+		Media: []extract.MediaItem{{
+			Type: "video",
+			Sources: []extract.MediaSource{{
+				URL:           "https://cdn.example.com/a.mp4",
+				FileSizeBytes: 1,
+				HasVideo:      true,
+				HasAudio:      true,
+				IsProgressive: true,
+			}},
+		}},
+	}}
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/extract", strings.NewReader(`{"url":"https://www.facebook.com/share/p/123"}`))
+	w := httptest.NewRecorder()
+
+	NewMux(nil, svc, nil, nil, nil, RouterOptions{
+		Availability: stubAvailabilityService{blockedPlatforms: map[string]bool{"facebook": true}},
+	}).ServeHTTP(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
 	}
 }
 

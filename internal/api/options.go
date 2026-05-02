@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"fetchmoona/internal/api/middleware"
+	"fetchmoona/internal/availability"
 	"fetchmoona/internal/extract"
 	"fetchmoona/internal/media"
 	"fetchmoona/internal/outbound"
@@ -45,6 +46,7 @@ type RouterOptions struct {
 	OutboundClient             *outbound.Client
 	Stats                      StatsStore
 	Usage                      usage.UsageService
+	Availability               availability.ServiceReader
 	ReadyFn                    func() bool
 	MediaLimiter               *middleware.RateLimiter
 	JobLimiter                 *middleware.RateLimiter

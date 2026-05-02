@@ -57,6 +57,65 @@ func TestExtractUsesConfiguredBotUserAgent(t *testing.T) {
 	}
 }
 
+func TestExtractReturnsBackendObjectErrorMessage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"success": false,
+			"error": map[string]any{
+				"kind":    "auth_required",
+				"code":    "auth_required",
+				"message": "content requires authentication",
+			},
+		})
+	}))
+	defer server.Close()
+
+	svc := NewDownloadService(&config.Config{
+		FetchmoonaURL:   server.URL,
+		DownloadTimeout: 5 * time.Second,
+		MaxFileSize:     30 * 1024 * 1024,
+	})
+
+	media, err := svc.Extract(context.Background(), "https://example.com/private-post")
+	if err == nil {
+		t.Fatal("Extract() error = nil, want auth error")
+	}
+	if media != nil {
+		t.Fatalf("Extract() media = %#v, want nil", media)
+	}
+	if err.Error() != "content requires authentication" {
+		t.Fatalf("Extract() error = %q", err.Error())
+	}
+}
+
+func TestExtractKeepsBackwardCompatibleStringErrors(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadGateway)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"success": false,
+			"error":   "upstream extraction failed",
+		})
+	}))
+	defer server.Close()
+
+	svc := NewDownloadService(&config.Config{
+		FetchmoonaURL:   server.URL,
+		DownloadTimeout: 5 * time.Second,
+		MaxFileSize:     30 * 1024 * 1024,
+	})
+
+	_, err := svc.Extract(context.Background(), "https://example.com/post")
+	if err == nil {
+		t.Fatal("Extract() error = nil, want string error")
+	}
+	if err.Error() != "upstream extraction failed" {
+		t.Fatalf("Extract() error = %q", err.Error())
+	}
+}
+
 func TestPrepareDownloadBlocksOversizeFromRemoteSize(t *testing.T) {
 	var getCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

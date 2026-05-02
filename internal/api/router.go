@@ -131,6 +131,9 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 				writeError(w, r, err)
 				return
 			}
+			if blockIfPlatformDisabled(w, r, options, result.Platform) {
+				return
+			}
 			if capture := usageCaptureFromContext(r.Context()); capture != nil {
 				capture.resolvedPlatform = strings.TrimSpace(result.Platform)
 			}
@@ -389,6 +392,42 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.WriteHeader(status)
 	payload, _ := json.Marshal(value)
 	_, _ = w.Write(append(payload, '\n'))
+}
+
+func blockIfPlatformDisabled(w http.ResponseWriter, r *http.Request, options RouterOptions, platform string) bool {
+	if !isWebPlatformPolicyRequest(r) || options.Availability == nil {
+		return false
+	}
+	normalized := strings.TrimSpace(strings.ToLower(platform))
+	if normalized == "" || !options.Availability.IsPlatformBlocked(r.Context(), normalized) {
+		return false
+	}
+	writePlatformBlocked(w, normalized)
+	return true
+}
+
+func isWebPlatformPolicyRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	return strings.HasPrefix(strings.TrimSpace(r.URL.Path), "/api/v1/web/")
+}
+
+func writePlatformBlocked(w http.ResponseWriter, platform string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusServiceUnavailable)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"success":          false,
+		"response_time_ms": 0,
+		"error": map[string]any{
+			"kind":    "maintenance",
+			"code":    "platform_disabled",
+			"message": "Platform temporarily unavailable by policy",
+			"detail": map[string]any{
+				"platform": platform,
+			},
+		},
+	})
 }
 
 func responseTimeMS(r *http.Request) int64 {
