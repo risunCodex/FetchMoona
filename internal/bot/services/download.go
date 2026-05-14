@@ -521,10 +521,26 @@ func buildFileName(media *Media, selected Format, resp *http.Response) string {
 	}
 	base := sanitizeFileName(firstNonEmpty(media.Filename, media.Title, selected.Quality, "download"))
 	ext := fileExtension(selected, resp)
+	// Don't add extension if base already has a valid media extension
 	if ext != "" && !strings.HasSuffix(strings.ToLower(base), strings.ToLower(ext)) {
+		// Skip adding fallback .bin if base already has a known media extension
+		if ext == ".bin" && hasKnownMediaExtension(base) {
+			return base
+		}
 		return base + ext
 	}
 	return base
+}
+
+func hasKnownMediaExtension(filename string) bool {
+	ext := strings.ToLower(path.Ext(filename))
+	switch ext {
+	case ".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".flv",
+		".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".flac",
+		".jpg", ".jpeg", ".png", ".gif", ".webp":
+		return true
+	}
+	return false
 }
 
 func fileNameFromDisposition(resp *http.Response) string {
