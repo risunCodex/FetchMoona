@@ -53,7 +53,7 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 		return nil, extract.Wrap(extract.KindInternal, "tiktok request init failed", err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("User-Agent", defaultUserAgent)
+	req.Header.Set("User-Agent", extract.DefaultUserAgent)
 	if opts.UseAuth && strings.TrimSpace(opts.CookieHeader) != "" && netutil.SameHost(rawURL, apiURL) {
 		req.Header.Set("Cookie", opts.CookieHeader)
 	}
@@ -96,7 +96,7 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 	if videoURL == "" {
 		return nil, extract.WrapCode(extract.KindExtractionFailed, extract.ErrCodeNoMedia, extract.ErrMsgNoMediaFound, false, nil)
 	}
-	size := probe.SizeWithDoer(ctx, e.client, videoURL, map[string]string{"Referer": rawURL, "User-Agent": defaultUserAgent})
+	size := probe.SizeWithDoer(ctx, e.client, videoURL, map[string]string{"Referer": rawURL, "User-Agent": extract.DefaultUserAgent})
 	media := []extract.MediaItem{{Index: 0, Type: "video", ThumbnailURL: strings.TrimSpace(payload.Data.OriginCover), FileSizeBytes: size, Sources: []extract.MediaSource{{FormatID: "hd", Quality: "hd", URL: videoURL, Referer: rawURL, Origin: extract.SourceOrigin(rawURL), MIMEType: "video/mp4", Protocol: "https", Container: "mp4", DurationSeconds: float64(payload.Data.Duration), FileSizeBytes: size, HasAudio: true, HasVideo: true, IsProgressive: true}}}}
 	return extract.NewResultBuilder(rawURL, "tiktok", "native").
 		ContentType("video").
@@ -121,5 +121,3 @@ func decodedBody(resp *http.Response) io.Reader {
 	}
 	return reader
 }
-
-const defaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0 Safari/537.36"

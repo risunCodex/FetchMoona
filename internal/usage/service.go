@@ -444,7 +444,7 @@ ORDER BY created_at DESC`)
 		); err != nil {
 			return nil, err
 		}
-		rule.Channel = normalizeRateLimitChannel(rule.Channel)
+		rule.Channel = NormalizeRateLimitChannel(rule.Channel)
 		if strings.TrimSpace(rule.RoutePattern) == "" || rule.MaxRequests <= 0 || rule.WindowSeconds <= 0 || !rule.Active {
 			continue
 		}
@@ -456,7 +456,7 @@ ORDER BY created_at DESC`)
 	return rules, nil
 }
 
-func normalizeRateLimitChannel(channel string) string {
+func NormalizeRateLimitChannel(channel string) string {
 	switch strings.ToLower(strings.TrimSpace(channel)) {
 	case "web":
 		return "web"
@@ -525,5 +525,3 @@ func (s *Service) ensureSchema(ctx context.Context) error {
 
 	return nil
 }
-
-

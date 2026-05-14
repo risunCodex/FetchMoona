@@ -23,7 +23,7 @@ const (
 	instagramAppID     = "936619743392459"
 	instagramASBDID    = "129477"
 	instagramClaim     = "0"
-	instagramUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+	instagramUserAgent = extract.DefaultUserAgent
 	instagramMobileUA  = "Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; samsung; SM-G991B; o1s; exynos2100; en_US; 458229237)"
 	shortcodeAlphabet  = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 )
@@ -364,7 +364,7 @@ func parseGraphQLMedia(rawURL string, m graphQLMedia) *parsedResult {
 	} else {
 		appendNode(0, m.IsVideo, m.DisplayURL, m.DisplayResources, m.VideoURL, m.Dimensions.Width, m.Dimensions.Height)
 	}
-	return &parsedResult{id: m.ID, shortcode: firstNonEmpty(m.Shortcode, extractShortcode(rawURL)), authorName: strings.TrimSpace(m.Owner.FullName), authorHandle: strings.TrimSpace(m.Owner.Username), caption: caption, contentType: detectContentType(rawURL, items), views: m.VideoViewCount, likes: m.PreviewLike.Count, comments: m.CommentCount.Count, items: items}
+	return &parsedResult{id: m.ID, shortcode: extract.FirstNonEmpty(m.Shortcode, extractShortcode(rawURL)), authorName: strings.TrimSpace(m.Owner.FullName), authorHandle: strings.TrimSpace(m.Owner.Username), caption: caption, contentType: detectContentType(rawURL, items), views: m.VideoViewCount, likes: m.PreviewLike.Count, comments: m.CommentCount.Count, items: items}
 }
 
 func parseInternalMedia(rawURL string, item internalMediaItem) *parsedResult {
@@ -546,7 +546,7 @@ func instagramMessageError(message string) error {
 	case strings.Contains(lower, "private"):
 		return extract.WrapCode(extract.KindAuthRequired, "instagram_private", "instagram content is private", false, nil)
 	default:
-		return extract.WrapCode(extract.KindExtractionFailed, "instagram_extraction_failed", firstNonEmpty(message, "instagram extraction failed"), false, nil)
+		return extract.WrapCode(extract.KindExtractionFailed, "instagram_extraction_failed", extract.FirstNonEmpty(message, "instagram extraction failed"), false, nil)
 	}
 }
 
@@ -596,13 +596,4 @@ func cleanInstagramTitle(caption, handle string) string {
 		return "Instagram post"
 	}
 	return title
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, value := range values {
-		if strings.TrimSpace(value) != "" {
-			return strings.TrimSpace(value)
-		}
-	}
-	return ""
 }

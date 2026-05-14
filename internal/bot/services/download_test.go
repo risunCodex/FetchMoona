@@ -192,3 +192,10 @@ func TestPrepareDownloadDownloadsWhenSizeUnknownAndUsesUserAgent(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildFileNameKeepsKnownExtensionWhenContentTypeFallsBackToBin(t *testing.T) {
+	name := buildFileName(&Media{Filename: "clip.mp4"}, Format{URL: "https://example.com/download"}, &http.Response{Header: make(http.Header)})
+	if name != "clip.mp4" {
+		t.Fatalf("buildFileName() = %q, want %q", name, "clip.mp4")
+	}
+}

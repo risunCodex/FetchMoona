@@ -3,6 +3,7 @@ package extract
 import (
 	"crypto/sha1"
 	"encoding/hex"
+	"fetchmoona/internal/textutil"
 	"fmt"
 	"mime"
 	"net/url"
@@ -22,7 +23,31 @@ var (
 	extAllowedRe         = regexp.MustCompile(`^[a-z0-9]{2,8}$`)
 )
 
+const DefaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0 Safari/537.36"
+
 var windowsReservedNames = map[string]struct{}{"con": {}, "prn": {}, "aux": {}, "nul": {}, "com1": {}, "com2": {}, "com3": {}, "com4": {}, "com5": {}, "com6": {}, "com7": {}, "com8": {}, "com9": {}, "lpt1": {}, "lpt2": {}, "lpt3": {}, "lpt4": {}, "lpt5": {}, "lpt6": {}, "lpt7": {}, "lpt8": {}, "lpt9": {}}
+
+var knownMediaExtensions = map[string]struct{}{
+	".mp4":  {},
+	".m4v":  {},
+	".mov":  {},
+	".webm": {},
+	".mkv":  {},
+	".avi":  {},
+	".flv":  {},
+	".mp3":  {},
+	".m4a":  {},
+	".aac":  {},
+	".ogg":  {},
+	".opus": {},
+	".wav":  {},
+	".flac": {},
+	".jpg":  {},
+	".jpeg": {},
+	".png":  {},
+	".gif":  {},
+	".webp": {},
+}
 
 func applyFilename(result *Result) {
 	if result == nil {
@@ -369,6 +394,16 @@ func extensionFromContentType(contentType string) string {
 	}
 }
 
+func NormalizeContentType(primary, fallback string) string {
+	if value := strings.TrimSpace(primary); value != "" {
+		if idx := strings.Index(value, ";"); idx >= 0 {
+			return strings.TrimSpace(value[:idx])
+		}
+		return value
+	}
+	return strings.TrimSpace(fallback)
+}
+
 func normalizeContentType(current string, media []MediaItem) string {
 	current = strings.ToLower(strings.TrimSpace(current))
 	if current != "" && current != "post" {
@@ -418,12 +453,39 @@ func primaryMediaItems(items []MediaItem) []MediaItem {
 }
 
 func FirstNonEmpty(values ...string) string {
-	for _, value := range values {
-		if strings.TrimSpace(value) != "" {
-			return strings.TrimSpace(value)
-		}
+	return textutil.FirstNonEmpty(values...)
+}
+
+func MIMETypeFromFormat(format string) string {
+	normalized := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(format, ".")))
+	if normalized == "" {
+		return ""
+	}
+	switch normalized {
+	case "mp3":
+		return "audio/mpeg"
+	case "m4a", "aac":
+		return "audio/mp4"
+	case "opus", "ogg":
+		return "audio/ogg"
+	case "flac":
+		return "audio/flac"
+	case "wav":
+		return "audio/wav"
+	case "mkv":
+		return "video/x-matroska"
+	case "jpg", "jpeg":
+		return "image/jpeg"
+	}
+	if value := mime.TypeByExtension("." + normalized); value != "" {
+		return value
 	}
 	return ""
+}
+
+func HasKnownMediaExtension(filename string) bool {
+	_, ok := knownMediaExtensions[strings.ToLower(filepath.Ext(strings.TrimSpace(filename)))]
+	return ok
 }
 
 func SourceOrigin(rawURL string) string {

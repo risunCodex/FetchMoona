@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"context"
+	"fetchmoona/internal/usage"
 	"math"
 	"net/http"
 	"sort"
@@ -139,7 +140,7 @@ func (d *DBRateLimiter) reload(ctx context.Context) error {
 		if !rule.Active || strings.TrimSpace(rule.RoutePattern) == "" || rule.MaxRequests <= 0 || rule.WindowSeconds <= 0 {
 			continue
 		}
-		channel := normalizeRateLimitChannel(rule.Channel)
+		channel := usage.NormalizeRateLimitChannel(rule.Channel)
 		routePattern := strings.TrimSpace(rule.RoutePattern)
 		roleName := strings.ToLower(strings.TrimSpace(rule.RoleName))
 		ruleKey := composeRuleKey(channel, routePattern, roleName, rule.MaxRequests, rule.WindowSeconds)
@@ -213,7 +214,7 @@ func (d *DBRateLimiter) resolveEntry(channel, path, roleName string) *dbLimiterE
 	if d == nil {
 		return nil
 	}
-	channel = normalizeRateLimitChannel(channel)
+	channel = usage.NormalizeRateLimitChannel(channel)
 	path = strings.TrimSpace(path)
 	roleName = strings.ToLower(strings.TrimSpace(roleName))
 
@@ -221,7 +222,7 @@ func (d *DBRateLimiter) resolveEntry(channel, path, roleName string) *dbLimiterE
 	defer d.mu.RUnlock()
 	for i := range d.entries {
 		entry := &d.entries[i]
-		if normalizeRateLimitChannel(entry.channel) != channel {
+		if usage.NormalizeRateLimitChannel(entry.channel) != channel {
 			continue
 		}
 		if !pathMatchesRoutePattern(path, entry.routePattern) {
@@ -302,17 +303,6 @@ func DBRateLimit(limiter *DBRateLimiter) Middleware {
 
 func composeRuleKey(channel, routePattern, roleName string, maxRequests, windowSeconds int) string {
 	return channel + "\x00" + routePattern + "\x00" + roleName + "\x00" + strconv.Itoa(maxRequests) + "\x00" + strconv.Itoa(windowSeconds)
-}
-
-func normalizeRateLimitChannel(channel string) string {
-	switch strings.ToLower(strings.TrimSpace(channel)) {
-	case "web":
-		return "web"
-	case "bot":
-		return "bot"
-	default:
-		return "api"
-	}
 }
 
 func channelFromRequest(r *http.Request) string {

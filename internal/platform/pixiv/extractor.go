@@ -51,7 +51,7 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 		return nil, extract.Wrap(extract.KindInvalidInput, extract.ErrMsgInvalidURL, nil)
 	}
 	apiURL := fmt.Sprintf("https://www.pixiv.net/ajax/illust/%s", id)
-	headers := map[string]string{"Referer": "https://www.pixiv.net/", "User-Agent": defaultUserAgent}
+	headers := map[string]string{"Referer": "https://www.pixiv.net/", "User-Agent": extract.DefaultUserAgent}
 	if opts.UseAuth && opts.CookieHeader != "" {
 		headers["Cookie"] = opts.CookieHeader
 	}
@@ -115,15 +115,10 @@ func extractArtworkID(rawURL string) string {
 	return ""
 }
 func mimeTypeFromPixivURL(rawURL string) string {
-	ext := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(filepathExt(rawURL)), "."))
-	switch ext {
-	case "png":
-		return "image/png"
-	case "webp":
-		return "image/webp"
-	default:
-		return "image/jpeg"
+	if value := extract.MIMETypeFromFormat(filepathExt(rawURL)); value != "" {
+		return value
 	}
+	return "image/jpeg"
 }
 func containerFromPixivURL(rawURL string) string {
 	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(filepathExt(rawURL))), ".")
@@ -146,5 +141,3 @@ func maxInt(a, b int) int {
 	}
 	return b
 }
-
-const defaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0 Safari/537.36"

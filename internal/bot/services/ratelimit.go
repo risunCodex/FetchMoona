@@ -145,6 +145,24 @@ func (s *RateLimitService) FreeWaitDuration() time.Duration {
 	return time.Duration(s.waitSeconds) * time.Second
 }
 
+func (s *RateLimitService) DelayForPlan(ctx context.Context, plan string) error {
+	if s == nil || !strings.EqualFold(plan, "free") {
+		return nil
+	}
+	wait := s.FreeWaitDuration()
+	if wait <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 func (s *RateLimitService) resolveBotLimit(ctx context.Context, plan string) (int, int) {
 	role := roleFromPlan(plan)
 	defaultLimit := 10

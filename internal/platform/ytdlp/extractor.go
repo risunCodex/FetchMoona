@@ -305,16 +305,7 @@ func sourceReferer(dump *Dump) string {
 	if dump == nil {
 		return ""
 	}
-	return extractFirstNonEmpty(strings.TrimSpace(dump.WebpageURL), strings.TrimSpace(dump.OriginalURL))
-}
-
-func extractFirstNonEmpty(values ...string) string {
-	for _, value := range values {
-		if strings.TrimSpace(value) != "" {
-			return strings.TrimSpace(value)
-		}
-	}
-	return ""
+	return extract.FirstNonEmpty(strings.TrimSpace(dump.WebpageURL), strings.TrimSpace(dump.OriginalURL))
 }
 
 func maxInt64(left, right int64) int64 {

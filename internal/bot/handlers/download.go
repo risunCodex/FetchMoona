@@ -13,6 +13,7 @@ import (
 	"fetchmoona/internal/bot/ctxkey"
 	"fetchmoona/internal/bot/i18n"
 	"fetchmoona/internal/bot/services"
+	"fetchmoona/internal/extract"
 
 	tele "gopkg.in/telebot.v4"
 )
@@ -35,18 +36,18 @@ func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 		if !ok {
 			return nil
 		}
-		if services.IsTelegramServiceBlocked(context.Background(), userSvc.DB()) {
+		workCtx, workCancel := context.WithTimeout(context.Background(), 6*time.Minute)
+		defer workCancel()
+		if services.IsTelegramServiceBlocked(workCtx, userSvc.DB()) {
 			return c.Send("Telegram service is temporarily in maintenance mode.")
 		}
 
-		allowed, _, err := rateSvc.Check(context.Background(), user.TelegramID, user.Plan)
+		allowed, _, err := rateSvc.Check(workCtx, user.TelegramID, user.Plan)
 		if err == nil && !allowed {
 			return c.Send(i18n.T(lang, "limit_reached"))
 		}
-		if strings.EqualFold(user.Plan, "free") {
-			if wait := rateSvc.FreeWaitDuration(); wait > 0 {
-				time.Sleep(wait)
-			}
+		if err := rateSvc.DelayForPlan(workCtx, user.Plan); err != nil {
+			return err
 		}
 
 		msg, err := c.Bot().Send(c.Chat(), i18n.T(lang, "extracting"))
@@ -55,13 +56,13 @@ func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 		}
 		_, _ = c.Bot().Edit(msg, progressText(i18n.T(lang, "extracting_source"), 2, 8))
 
-		extractCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		extractCtx, cancel := context.WithTimeout(workCtx, 30*time.Second)
 		defer cancel()
 
 		media, err := dlSvc.Extract(extractCtx, url)
 		if err != nil {
 			_, _ = c.Bot().Edit(msg, i18n.T(lang, "download_failed", err.Error()))
-			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, "unknown", url, 0, false, map[string]any{
+			_ = dlSvc.RecordDownload(workCtx, userSvc, user.ID, "unknown", url, 0, false, map[string]any{
 				"telegram_id": user.TelegramID,
 				"plan":        user.Plan,
 			})
@@ -73,7 +74,7 @@ func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 			_ = c.Delete()
 			_ = sendOversizeFallbackCard(c, media, markup)
 			_ = c.Bot().Delete(msg)
-			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, url, 0, false, map[string]any{
+			_ = dlSvc.RecordDownload(workCtx, userSvc, user.ID, media.Platform, url, 0, false, map[string]any{
 				"telegram_id": user.TelegramID,
 				"plan":        user.Plan,
 				"is_album":    dlSvc.SupportsAlbum(media),
@@ -83,7 +84,7 @@ func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 
 		if len(media.Formats) == 0 && !dlSvc.SupportsAlbum(media) {
 			_, _ = c.Bot().Edit(msg, i18n.T(lang, "no_formats"))
-			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, url, 0, false, map[string]any{
+			_ = dlSvc.RecordDownload(workCtx, userSvc, user.ID, media.Platform, url, 0, false, map[string]any{
 				"telegram_id": user.TelegramID,
 				"plan":        user.Plan,
 			})
@@ -96,7 +97,7 @@ func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 		if strings.TrimSpace(primary.URL) == "" {
 			primary, _ = choosePrimaryFormat(media)
 		}
-		prepareCtx, prepareCancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		prepareCtx, prepareCancel := context.WithTimeout(workCtx, 5*time.Minute)
 		defer prepareCancel()
 
 		if dlSvc.SupportsAlbum(media) {
@@ -105,7 +106,7 @@ func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 				_ = c.Delete()
 				_ = sendOversizeFallbackCard(c, media, markup)
 				_ = c.Bot().Delete(msg)
-				_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, url, 0, false, map[string]any{
+				_ = dlSvc.RecordDownload(workCtx, userSvc, user.ID, media.Platform, url, 0, false, map[string]any{
 					"telegram_id": user.TelegramID,
 					"plan":        user.Plan,
 					"is_album":    true,
@@ -116,7 +117,7 @@ func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 			album, err := dlSvc.PrepareAlbum(prepareCtx, media, primary.Quality, url)
 			if err != nil {
 				_, _ = c.Bot().Edit(msg, i18n.T(lang, "download_failed", err.Error()))
-				_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, url, 0, false, map[string]any{
+				_ = dlSvc.RecordDownload(workCtx, userSvc, user.ID, media.Platform, url, 0, false, map[string]any{
 					"telegram_id": user.TelegramID,
 					"plan":        user.Plan,
 					"is_album":    true,
@@ -131,7 +132,7 @@ func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 				_ = c.Delete()
 				_ = sendOversizeFallbackCard(c, media, markup)
 				_ = c.Bot().Delete(msg)
-				_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, url, 0, false, map[string]any{
+				_ = dlSvc.RecordDownload(workCtx, userSvc, user.ID, media.Platform, url, 0, false, map[string]any{
 					"telegram_id": user.TelegramID,
 					"plan":        user.Plan,
 					"is_album":    true,
@@ -143,7 +144,7 @@ func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 			_ = c.Delete()
 			success, sendErr := sendPreparedAlbum(c, media, album, finalMarkup)
 			_ = c.Bot().Delete(msg)
-			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, url, album.TotalBytes, success, map[string]any{
+			_ = dlSvc.RecordDownload(workCtx, userSvc, user.ID, media.Platform, url, album.TotalBytes, success, map[string]any{
 				"telegram_id": user.TelegramID,
 				"plan":        user.Plan,
 				"is_album":    true,
@@ -159,7 +160,7 @@ func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 			_ = c.Delete()
 			_ = sendOversizeFallbackCard(c, media, markup)
 			_ = c.Bot().Delete(msg)
-			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, url, 0, false, map[string]any{
+			_ = dlSvc.RecordDownload(workCtx, userSvc, user.ID, media.Platform, url, 0, false, map[string]any{
 				"telegram_id": user.TelegramID,
 				"plan":        user.Plan,
 			})
@@ -169,7 +170,7 @@ func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 		prepared, err := dlSvc.PrepareDownload(prepareCtx, media, primary, url)
 		if err != nil {
 			_, _ = c.Bot().Edit(msg, i18n.T(lang, "download_failed", err.Error()))
-			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, url, 0, false, map[string]any{
+			_ = dlSvc.RecordDownload(workCtx, userSvc, user.ID, media.Platform, url, 0, false, map[string]any{
 				"telegram_id": user.TelegramID,
 				"plan":        user.Plan,
 			})
@@ -183,7 +184,7 @@ func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 			_ = c.Delete()
 			_ = sendOversizeFallbackCard(c, media, markup)
 			_ = c.Bot().Delete(msg)
-			_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, url, 0, false, map[string]any{
+			_ = dlSvc.RecordDownload(workCtx, userSvc, user.ID, media.Platform, url, 0, false, map[string]any{
 				"telegram_id": user.TelegramID,
 				"plan":        user.Plan,
 			})
@@ -195,7 +196,7 @@ func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 		_ = c.Delete()
 		success, sendErr := sendPreparedMedia(c, media, prepared, finalMarkup)
 		_ = c.Bot().Delete(msg)
-		_ = dlSvc.RecordDownload(context.Background(), userSvc, user.ID, media.Platform, url, prepared.SizeBytes, success, map[string]any{
+		_ = dlSvc.RecordDownload(workCtx, userSvc, user.ID, media.Platform, url, prepared.SizeBytes, success, map[string]any{
 			"telegram_id": user.TelegramID,
 			"plan":        user.Plan,
 			"quality":     primary.Quality,
@@ -520,7 +521,7 @@ func buildOversizeCaption(media *services.Media) string {
 		if strings.TrimSpace(media.Title) != "" {
 			title = strings.TrimSpace(media.Title)
 		}
-		author = firstNonEmptyString(string(media.Username), string(media.Author), string(media.Uploader), string(media.Channel))
+		author = extract.FirstNonEmpty(string(media.Username), string(media.Author), string(media.Uploader), string(media.Channel))
 	}
 	title = htmlEscape(title)
 	warning := "⚠️ Direct download not available. Continue download at Downaria."

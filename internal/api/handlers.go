@@ -29,7 +29,7 @@ func handleSmartDownload(ctx context.Context, req MediaRequest, extractSvc Extra
 			Filename:     req.Filename,
 			Format:       req.Format,
 			AudioOnly:    req.AudioOnly,
-			UserAgent:    extract.FirstNonEmpty(req.UserAgent, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"),
+			UserAgent:    extract.FirstNonEmpty(req.UserAgent, extract.DefaultUserAgent),
 			CookieHeader: netutil.CookieForSameHost(req.Auth.Cookie, req.URL, req.URL),
 		})
 		if err != nil {
@@ -54,7 +54,7 @@ func handleSmartDownload(ctx context.Context, req MediaRequest, extractSvc Extra
 		URL:          req.URL,
 		Filename:     req.Filename,
 		Platform:     req.Platform,
-		UserAgent:    extract.FirstNonEmpty(req.UserAgent, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"),
+		UserAgent:    extract.FirstNonEmpty(req.UserAgent, extract.DefaultUserAgent),
 		CookieHeader: netutil.CookieForSameHost(req.Auth.Cookie, req.URL, req.URL),
 		Referer:      req.Referer,
 		Origin:       req.Origin,
@@ -99,7 +99,7 @@ func handleExtractedAudioDownload(ctx context.Context, req MediaRequest, extract
 			URL:          source.URL,
 			Filename:     filename,
 			Platform:     result.Platform,
-			UserAgent:    extract.FirstNonEmpty(req.UserAgent, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"),
+			UserAgent:    extract.FirstNonEmpty(req.UserAgent, extract.DefaultUserAgent),
 			CookieHeader: netutil.CookieForSameHost(req.Auth.Cookie, req.URL, source.URL),
 			Referer:      source.Referer,
 			Origin:       source.Origin,
@@ -114,7 +114,7 @@ func handleExtractedAudioDownload(ctx context.Context, req MediaRequest, extract
 		Filename:     filename,
 		Format:       req.Format,
 		AudioOnly:    true,
-		UserAgent:    extract.FirstNonEmpty(req.UserAgent, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"),
+		UserAgent:    extract.FirstNonEmpty(req.UserAgent, extract.DefaultUserAgent),
 		CookieHeader: netutil.CookieForSameHost(req.Auth.Cookie, req.URL, source.URL),
 	})
 	if err != nil {
@@ -363,7 +363,7 @@ func doProxyRequest(w http.ResponseWriter, r *http.Request, options RouterOption
 	if req.UserAgent != "" {
 		upstreamReq.Header.Set("User-Agent", req.UserAgent)
 	} else {
-		upstreamReq.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+		upstreamReq.Header.Set("User-Agent", extract.DefaultUserAgent)
 	}
 
 	if req.CookieHeader != "" {

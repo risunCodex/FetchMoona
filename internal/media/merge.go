@@ -12,7 +12,6 @@ import (
 	runtime "fetchmoona/internal/runtime"
 	"fetchmoona/internal/storage"
 	"log/slog"
-	"mime"
 	"os"
 	"path/filepath"
 	"strings"
@@ -530,11 +529,8 @@ func markSelectionSourcesExcluded(selection *Selection, excluded map[string]stru
 }
 
 func mergeContentTypeFromFormat(format string) string {
-	if value := mime.TypeByExtension("." + format); value != "" {
+	if value := extract.MIMETypeFromFormat(format); value != "" {
 		return value
-	}
-	if format == "mkv" {
-		return "video/x-matroska"
 	}
 	return "video/mp4"
 }

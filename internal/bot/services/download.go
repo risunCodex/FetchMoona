@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fetchmoona/internal/extract"
 	"fmt"
 	"io"
 	"mime"
@@ -188,8 +189,14 @@ func NewHTTPClient(userAgent string, timeout time.Duration) *http.Client {
 }
 
 func (s *DownloadService) Extract(ctx context.Context, rawURL string) (*Media, error) {
-	body, _ := json.Marshal(map[string]string{"url": rawURL})
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.FetchmoonaURL+"/extract", bytes.NewReader(body))
+	body, err := json.Marshal(map[string]string{"url": rawURL})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.FetchmoonaURL+"/extract", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
 	req.Header.Set("Content-Type", "application/json")
 	s.applyBackendHeaders(req)
 
@@ -246,7 +253,7 @@ func (s *DownloadService) PrepareDownload(ctx context.Context, media *Media, sel
 				Quality:     selected.Quality,
 				SizeBytes:   finalSize,
 				LimitBytes:  decision.LimitBytes,
-				FallbackURL: firstNonEmpty(fallbackURL, media.SourceURL()),
+				FallbackURL: extract.FirstNonEmpty(fallbackURL, media.SourceURL()),
 			}, nil
 		}
 	}
@@ -393,7 +400,7 @@ func (s *DownloadService) PrepareAlbum(ctx context.Context, media *Media, qualit
 	if len(items) == 0 {
 		return nil, errors.New("no album items available")
 	}
-	return &PreparedAlbum{Items: items, TotalBytes: total, LimitBytes: s.cfg.MaxFileSize, FallbackURL: firstNonEmpty(fallbackURL, media.SourceURL())}, nil
+	return &PreparedAlbum{Items: items, TotalBytes: total, LimitBytes: s.cfg.MaxFileSize, FallbackURL: extract.FirstNonEmpty(fallbackURL, media.SourceURL())}, nil
 }
 
 func (s *DownloadService) downloadToTemp(ctx context.Context, media *Media, selected Format, fallbackURL string) (*PreparedDownload, error) {
@@ -444,13 +451,13 @@ func (s *DownloadService) downloadToTemp(ctx context.Context, media *Media, sele
 	return &PreparedDownload{
 		FilePath:    tmpFile.Name(),
 		FileName:    fileName,
-		ContentType: normalizedContentType(resp.Header.Get("Content-Type"), selected.MIMEType),
+		ContentType: extract.NormalizeContentType(resp.Header.Get("Content-Type"), selected.MIMEType),
 		Title:       media.Title,
 		Platform:    media.Platform,
 		SourceURL:   selected.URL,
 		Quality:     selected.Quality,
 		SizeBytes:   info.Size(),
-		FallbackURL: firstNonEmpty(fallbackURL, media.SourceURL()),
+		FallbackURL: extract.FirstNonEmpty(fallbackURL, media.SourceURL()),
 		LimitBytes:  s.cfg.MaxFileSize,
 		Estimated:   false,
 	}, nil
@@ -519,28 +526,17 @@ func buildFileName(media *Media, selected Format, resp *http.Response) string {
 	if name := fileNameFromDisposition(resp); name != "" {
 		return name
 	}
-	base := sanitizeFileName(firstNonEmpty(media.Filename, media.Title, selected.Quality, "download"))
+	base := extract.SanitizeFilename(extract.FirstNonEmpty(media.Filename, media.Title, selected.Quality, "download"), "download")
 	ext := fileExtension(selected, resp)
 	// Don't add extension if base already has a valid media extension
 	if ext != "" && !strings.HasSuffix(strings.ToLower(base), strings.ToLower(ext)) {
 		// Skip adding fallback .bin if base already has a known media extension
-		if ext == ".bin" && hasKnownMediaExtension(base) {
+		if ext == ".bin" && extract.HasKnownMediaExtension(base) {
 			return base
 		}
 		return base + ext
 	}
 	return base
-}
-
-func hasKnownMediaExtension(filename string) bool {
-	ext := strings.ToLower(path.Ext(filename))
-	switch ext {
-	case ".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".flv",
-		".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".flac",
-		".jpg", ".jpeg", ".png", ".gif", ".webp":
-		return true
-	}
-	return false
 }
 
 func fileNameFromDisposition(resp *http.Response) string {
@@ -555,7 +551,7 @@ func fileNameFromDisposition(resp *http.Response) string {
 	if err != nil {
 		return ""
 	}
-	return sanitizeFileName(firstNonEmpty(params["filename*"], params["filename"]))
+	return extract.SanitizeFilename(extract.FirstNonEmpty(params["filename*"], params["filename"]), "download")
 }
 
 func fileExtension(selected Format, resp *http.Response) string {
@@ -564,9 +560,9 @@ func fileExtension(selected Format, resp *http.Response) string {
 			return ext
 		}
 	}
-	contentType := normalizedContentType("", selected.MIMEType)
+	contentType := extract.NormalizeContentType("", selected.MIMEType)
 	if resp != nil {
-		contentType = normalizedContentType(resp.Header.Get("Content-Type"), contentType)
+		contentType = extract.NormalizeContentType(resp.Header.Get("Content-Type"), contentType)
 	}
 	if exts, _ := mime.ExtensionsByType(contentType); len(exts) > 0 {
 		return exts[0]
@@ -580,39 +576,6 @@ func parseURLPath(rawURL string) string {
 		return ""
 	}
 	return parsed.Path
-}
-
-func sanitizeFileName(value string) string {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return "download"
-	}
-	replacer := strings.NewReplacer("<", "_", ">", "_", ":", "_", "\"", "_", "/", "_", "\\", "_", "|", "_", "?", "_", "*", "_")
-	value = replacer.Replace(value)
-	value = strings.Trim(value, ". ")
-	if value == "" {
-		return "download"
-	}
-	return value
-}
-
-func normalizedContentType(primary, fallback string) string {
-	if value := strings.TrimSpace(primary); value != "" {
-		if idx := strings.Index(value, ";"); idx >= 0 {
-			return strings.TrimSpace(value[:idx])
-		}
-		return value
-	}
-	return strings.TrimSpace(fallback)
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, value := range values {
-		if trimmed := strings.TrimSpace(value); trimmed != "" {
-			return trimmed
-		}
-	}
-	return ""
 }
 
 func chooseFormatForQuality(formats []Format, quality string) (Format, bool) {

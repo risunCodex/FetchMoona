@@ -9,7 +9,6 @@ import (
 	runtime "fetchmoona/internal/runtime"
 	"fmt"
 	"log/slog"
-	"mime"
 	"os"
 	"strings"
 )
@@ -192,27 +191,10 @@ func sanitizeConvertOutputName(name string, format string) string {
 }
 
 func convertContentTypeFromFormat(format string) string {
-	if value := mime.TypeByExtension("." + format); value != "" {
+	if value := extract.MIMETypeFromFormat(format); value != "" {
 		return value
 	}
-	switch format {
-	case "mp3":
-		return "audio/mpeg"
-	case "m4a", "aac":
-		return "audio/mp4"
-	case "opus", "ogg":
-		return "audio/ogg"
-	case "flac":
-		return "audio/flac"
-	case "wav":
-		return "audio/wav"
-	case "webm":
-		return "video/webm"
-	case "mkv":
-		return "video/x-matroska"
-	default:
-		return "video/mp4"
-	}
+	return "video/mp4"
 }
 
 func ffmpegMuxerForFormat(format string) string {
