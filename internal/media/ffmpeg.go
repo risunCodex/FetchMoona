@@ -43,7 +43,7 @@ func (s *Merger) verifyMediaArtifact(ctx context.Context, path string, expectVid
 	if strings.TrimSpace(path) == "" || s.ffprobePath == "" {
 		return nil
 	}
-	executor := NewExecutor(ctx, s.ffprobePath, "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", path)
+	executor := NewExecutor(ctx, s.ffprobePath, "-v", "error", "-show_entries", "stream=codec_type,codec_name", "-of", "json", path)
 	executor.SetEnv(runtime.MinimalEnv())
 	output, err := executor.CombinedOutput()
 	if err != nil {
@@ -63,9 +63,15 @@ func (s *Merger) verifyMediaArtifact(ctx context.Context, path string, expectVid
 func validateProbeStreams(probe ffprobeResult, expectVideo bool, expectAudio bool) error {
 	var hasVideo, hasAudio bool
 	for _, stream := range probe.Streams {
-		switch strings.TrimSpace(stream.CodecType) {
+		codecType := strings.TrimSpace(stream.CodecType)
+		codecName := strings.ToLower(strings.TrimSpace(stream.CodecName))
+		switch codecType {
 		case "video":
-			hasVideo = true
+			// Exclude cover art/thumbnail codecs - these are not real video streams.
+			// Common cover art codecs: mjpeg, png, bmp, gif, webp, etc.
+			if !isCoverArtCodec(codecName) {
+				hasVideo = true
+			}
 		case "audio":
 			hasAudio = true
 		}
@@ -79,12 +85,23 @@ func validateProbeStreams(probe ffprobeResult, expectVideo bool, expectAudio boo
 	return nil
 }
 
+// isCoverArtCodec returns true if the codec is typically used for cover art/thumbnails
+// rather than actual video content.
+func isCoverArtCodec(codecName string) bool {
+	switch codecName {
+	case "mjpeg", "png", "bmp", "gif", "webp", "tiff", "jpeg2000", "jpegls":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Merger) validateRequestedQuality(ctx context.Context, path string, requestedQuality string) error {
 	targetHeight := parseTargetHeight(requestedQuality)
 	if targetHeight <= 0 || strings.TrimSpace(path) == "" || s.ffprobePath == "" {
 		return nil
 	}
-	executor := NewExecutor(ctx, s.ffprobePath, "-v", "error", "-show_entries", "stream=codec_type,width,height", "-of", "json", path)
+	executor := NewExecutor(ctx, s.ffprobePath, "-v", "error", "-show_entries", "stream=codec_type,codec_name,width,height", "-of", "json", path)
 	executor.SetEnv(runtime.MinimalEnv())
 	output, err := executor.CombinedOutput()
 	if err != nil {
@@ -96,7 +113,10 @@ func (s *Merger) validateRequestedQuality(ctx context.Context, path string, requ
 	}
 	actualHeight := 0
 	for _, stream := range probe.Streams {
-		if strings.TrimSpace(stream.CodecType) == "video" && stream.Height > actualHeight {
+		codecType := strings.TrimSpace(stream.CodecType)
+		codecName := strings.ToLower(strings.TrimSpace(stream.CodecName))
+		// Only consider real video streams, not cover art
+		if codecType == "video" && !isCoverArtCodec(codecName) && stream.Height > actualHeight {
 			actualHeight = stream.Height
 		}
 	}

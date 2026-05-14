@@ -77,6 +77,7 @@ type convertProbeResult struct {
 type ffprobeResult struct {
 	Streams []struct {
 		CodecType string `json:"codec_type"`
+		CodecName string `json:"codec_name"`
 		Width     int    `json:"width,omitempty"`
 		Height    int    `json:"height,omitempty"`
 	} `json:"streams"`

@@ -369,16 +369,27 @@ func (m *JobManager) ActiveJobs() []*Job {
 func (m *JobManager) cleanupStuckJobs(maxDuration time.Duration) {
 	m.mu.Lock()
 	var stuck []string
+	cancelsToCall := make(map[string]context.CancelFunc)
 	cutoff := time.Now().UTC().Add(-maxDuration)
 	for id, startedAt := range m.active {
 		if startedAt.Before(cutoff) {
 			stuck = append(stuck, id)
+			// Collect cancel functions to call after releasing the lock
+			if cancel, ok := m.cancels[id]; ok {
+				cancelsToCall[id] = cancel
+			}
 		}
 	}
 	for _, id := range stuck {
 		delete(m.active, id)
+		delete(m.cancels, id)
 	}
 	m.mu.Unlock()
+
+	// Cancel the worker goroutines outside the lock to avoid deadlocks
+	for _, cancel := range cancelsToCall {
+		cancel()
+	}
 
 	for _, id := range stuck {
 		if job, err := m.read(id); err == nil {

@@ -573,8 +573,11 @@ func withRequestBodyMetadata(r *http.Request) *http.Request {
 
 	metadata := &requestBodyMetadata{}
 	if r.Body != nil {
-		raw, err := io.ReadAll(io.LimitReader(r.Body, maxUsageMetadataBodyBytes+1))
-		if err == nil {
+		// Read the entire body to preserve it for downstream handlers.
+		// We only parse metadata from the first maxUsageMetadataBodyBytes,
+		// but we must restore the complete body.
+		raw, err := io.ReadAll(r.Body)
+		if err == nil && len(raw) <= maxUsageMetadataBodyBytes {
 			parseUsageMetadata(raw, metadata)
 		}
 		_ = r.Body.Close()

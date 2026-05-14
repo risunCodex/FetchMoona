@@ -487,7 +487,9 @@ func (s *Service) loadAPIKeyRequired(ctx context.Context) (bool, error) {
 	}
 	required, err := strconv.ParseBool(strings.TrimSpace(raw))
 	if err != nil {
-		return false, nil
+		// Fail-closed: if the value exists but can't be parsed, treat as required.
+		// This prevents accidental fail-open from misconfigured settings.
+		return true, nil
 	}
 	return required, nil
 }

@@ -404,15 +404,28 @@ func doProxyRequest(w http.ResponseWriter, r *http.Request, options RouterOption
 		return
 	}
 
-	if options.Security.ProxyMaxBytes > 0 {
-		if contentLength := resp.ContentLength; contentLength > options.Security.ProxyMaxBytes {
+	maxBytes := options.Security.ProxyMaxBytes
+	if maxBytes > 0 {
+		// If Content-Length is known and exceeds limit, reject immediately
+		if contentLength := resp.ContentLength; contentLength > maxBytes {
 			writeError(w, r, extract.WrapCode(extract.KindInvalidInput, "proxy_response_too_large", "proxied response exceeds allowed size", false, nil))
 			return
 		}
 	}
 
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+
+	// For chunked responses without Content-Length, enforce limit during streaming
+	if maxBytes > 0 {
+		limited := &limitedResponseWriter{w: w, remaining: maxBytes}
+		_, _ = io.Copy(limited, resp.Body)
+		if limited.exceeded {
+			// Response was truncated - client will see incomplete data.
+			// This is intentional to prevent memory/bandwidth abuse.
+		}
+	} else {
+		_, _ = io.Copy(w, resp.Body)
+	}
 }
 
 func streamMedia(w http.ResponseWriter, r *http.Request, options RouterOptions, targetURL, filename, userAgent, cookieHeader, referer, origin string) {
@@ -460,4 +473,29 @@ func copyHeader(dst, src http.Header, key string) {
 	if val := src.Get(key); val != "" {
 		dst.Set(key, val)
 	}
+}
+
+// limitedResponseWriter wraps an http.ResponseWriter and stops writing after
+// a certain number of bytes. Used to enforce ProxyMaxBytes for chunked responses.
+type limitedResponseWriter struct {
+	w         http.ResponseWriter
+	remaining int64
+	exceeded  bool
+}
+
+func (l *limitedResponseWriter) Write(p []byte) (int, error) {
+	if l.remaining <= 0 {
+		l.exceeded = true
+		return 0, io.EOF
+	}
+	if int64(len(p)) > l.remaining {
+		p = p[:l.remaining]
+		l.exceeded = true
+	}
+	n, err := l.w.Write(p)
+	l.remaining -= int64(n)
+	if l.exceeded && err == nil {
+		err = io.EOF
+	}
+	return n, err
 }

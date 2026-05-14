@@ -144,14 +144,21 @@ func buildConvertFFmpegArgs(req ConvertRequest, format, outputPath string) []str
 		args = append(args, "-headers", fmt.Sprintf("Cookie: %s\r\n", cookie))
 	}
 	args = append(args, "-i", req.URL)
-	if req.AudioOnly || format == "mp3" || format == "m4a" || format == "aac" || format == "opus" {
+	if req.AudioOnly || isAudioFormat(format) {
 		args = append(args, "-vn")
 		switch format {
 		case "m4a", "aac":
 			args = append(args, "-c:a", "aac", "-b:a", "192k")
 		case "opus":
 			args = append(args, "-c:a", "libopus", "-b:a", "128k")
+		case "ogg":
+			args = append(args, "-c:a", "libvorbis", "-q:a", "6")
+		case "flac":
+			args = append(args, "-c:a", "flac")
+		case "wav":
+			args = append(args, "-c:a", "pcm_s16le")
 		default:
+			// Default to MP3 for mp3 format or any other audio-only request
 			args = append(args, "-c:a", "libmp3lame", "-q:a", "0")
 		}
 	} else {
@@ -193,8 +200,12 @@ func convertContentTypeFromFormat(format string) string {
 		return "audio/mpeg"
 	case "m4a", "aac":
 		return "audio/mp4"
-	case "opus":
+	case "opus", "ogg":
 		return "audio/ogg"
+	case "flac":
+		return "audio/flac"
+	case "wav":
+		return "audio/wav"
 	case "webm":
 		return "video/webm"
 	case "mkv":
