@@ -6,9 +6,15 @@ import (
 	"time"
 
 	"fetchmoona/internal/bot/models"
+	"fetchmoona/internal/usage"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+const (
+	queryTimeoutRead  = 5 * time.Second
+	queryTimeoutWrite = 3 * time.Second
 )
 
 type UserService struct {
@@ -22,6 +28,7 @@ type DownloadChoice struct {
 	DirectURL string `json:"direct_url,omitempty"`
 	Platform  string `json:"platform,omitempty"`
 	Title     string `json:"title,omitempty"`
+	MediaJSON []byte `json:"media_json,omitempty"`
 }
 
 func NewUserService(pool *pgxpool.Pool, sessions BotSessionStore) *UserService {
@@ -36,6 +43,9 @@ func nullableString(s string) *string {
 }
 
 func (s *UserService) GetOrCreate(ctx context.Context, telegramID int64, username string) (*models.User, error) {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeoutWrite)
+	defer cancel()
+
 	var user models.User
 	userID := uuid.New().String()
 
@@ -55,6 +65,9 @@ func (s *UserService) GetOrCreate(ctx context.Context, telegramID int64, usernam
 }
 
 func (s *UserService) EnsureAdminProfile(ctx context.Context, telegramID int64) error {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeoutWrite)
+	defer cancel()
+
 	_, err := s.db.Exec(ctx, `
 		UPDATE public.telegram_users
 		SET plan = $2,
@@ -67,6 +80,9 @@ func (s *UserService) EnsureAdminProfile(ctx context.Context, telegramID int64) 
 }
 
 func (s *UserService) GetStats(ctx context.Context, userID string) (total, today int, err error) {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeoutRead)
+	defer cancel()
+
 	err = s.db.QueryRow(ctx, `
 		SELECT
 			total_downloads,
@@ -77,6 +93,9 @@ func (s *UserService) GetStats(ctx context.Context, userID string) (total, today
 }
 
 func (s *UserService) IncrementDownloads(ctx context.Context, telegramID int64) error {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeoutWrite)
+	defer cancel()
+
 	_, err := s.db.Exec(ctx, `
 		UPDATE public.telegram_users
 		SET total_downloads = total_downloads + 1, updated_at = NOW()
@@ -86,6 +105,9 @@ func (s *UserService) IncrementDownloads(ctx context.Context, telegramID int64) 
 }
 
 func (s *UserService) LinkAccount(ctx context.Context, telegramID int64, token string) error {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeoutWrite)
+	defer cancel()
+
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -151,4 +173,11 @@ func (s *UserService) Query(ctx context.Context, query string, args ...interface
 
 func (s *UserService) DB() *pgxpool.Pool {
 	return s.db
+}
+
+func IsTelegramServiceBlocked(ctx context.Context, db *pgxpool.Pool) bool {
+	if db == nil {
+		return false
+	}
+	return usage.NewAvailService(db, 15*time.Second).IsBlocked(ctx, usage.ServiceTelegram)
 }

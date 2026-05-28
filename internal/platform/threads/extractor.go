@@ -14,7 +14,7 @@ import (
 
 	"fetchmoona/internal/extract"
 	"fetchmoona/internal/outbound"
-	"fetchmoona/internal/platform/probe"
+	"fetchmoona/internal/httputil"
 )
 
 var (
@@ -50,16 +50,16 @@ var fetchProfiles = []map[string]string{
 }
 
 // Extractor extracts media from Threads posts.
-type Extractor struct{ client probe.Getter }
+type Extractor struct{ client httputil.Getter }
 type mediaCandidate struct {
 	url   string
 	score int
 }
 
 // NewExtractor creates a new Threads extractor with the given HTTP client.
-func NewExtractor(client probe.Getter) *Extractor {
+func NewExtractor(client httputil.Getter) *Extractor {
 	if client == nil {
-		client = probe.GetterFunc(defaultGet)
+		client = httputil.GetterFunc(defaultGet)
 	}
 	return &Extractor{client: client}
 }
@@ -141,13 +141,13 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 	idx := 0
 	for _, mediaURL := range videos {
 		container, mimeType := extract.ContainerAndMIMEFromURL(mediaURL)
-		size := probe.SizeWithGetter(ctx, e.client, mediaURL, bestHeaders)
+		size := httputil.SizeWithGetter(ctx, e.client, mediaURL, bestHeaders)
 		items = append(items, extract.MediaItem{Index: idx, Type: "video", ThumbnailURL: thumbnail, FileSizeBytes: size, Sources: []extract.MediaSource{{Quality: videoQuality(mediaURL), URL: mediaURL, Referer: resolvedURL, Origin: extract.SourceOrigin(resolvedURL), MIMEType: mimeType, Protocol: protocolFromURL(mediaURL), Container: container, FileSizeBytes: size, HasAudio: container == "mp4", HasVideo: true, IsProgressive: strings.HasSuffix(strings.ToLower(strings.Split(mediaURL, "?")[0]), ".mp4")}}})
 		idx++
 	}
 	for _, mediaURL := range images {
 		container, mimeType := extract.ContainerAndMIMEFromURL(mediaURL)
-		size := probe.SizeWithGetter(ctx, e.client, mediaURL, bestHeaders)
+		size := httputil.SizeWithGetter(ctx, e.client, mediaURL, bestHeaders)
 		items = append(items, extract.MediaItem{Index: idx, Type: "image", ThumbnailURL: mediaURL, FileSizeBytes: size, Sources: []extract.MediaSource{{Quality: "original", URL: mediaURL, Referer: resolvedURL, Origin: extract.SourceOrigin(resolvedURL), MIMEType: mimeType, Protocol: protocolFromURL(mediaURL), Container: container, FileSizeBytes: size}}})
 		idx++
 	}

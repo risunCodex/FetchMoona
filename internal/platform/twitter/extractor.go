@@ -10,8 +10,7 @@ import (
 	"strings"
 
 	"fetchmoona/internal/extract"
-	"fetchmoona/internal/netutil"
-	"fetchmoona/internal/platform/probe"
+	"fetchmoona/internal/httputil"
 )
 
 const DefaultSyndicationBaseURL = "https://cdn.syndication.twimg.com/tweet-result"
@@ -19,7 +18,7 @@ const DefaultSyndicationBaseURL = "https://cdn.syndication.twimg.com/tweet-resul
 var statusPattern = regexp.MustCompile(`/status/(\d+)`)
 
 type Client struct {
-	httpClient probe.Getter
+	httpClient httputil.Getter
 	baseURL    string
 }
 
@@ -32,7 +31,7 @@ type tweetData struct {
 // Extractor extracts media from Twitter/X posts.
 type Extractor struct{ client *Client }
 
-func NewClient(httpClient probe.Getter, baseURL string) *Client {
+func NewClient(httpClient httputil.Getter, baseURL string) *Client {
 	if strings.TrimSpace(baseURL) == "" {
 		baseURL = DefaultSyndicationBaseURL
 	}
@@ -75,7 +74,7 @@ func (c *Client) FetchTweet(ctx context.Context, statusID string, opts extract.E
 	}
 	apiURL := fmt.Sprintf("%s?id=%s&token=0", strings.TrimRight(c.baseURL, "/"), url.QueryEscape(statusID))
 	headers := map[string]string{"Accept": "application/json", "Referer": "https://platform.twitter.com/"}
-	if opts.UseAuth && opts.CookieHeader != "" && netutil.SameHost("https://twitter.com/i/status/"+statusID, apiURL) {
+	if opts.UseAuth && opts.CookieHeader != "" && httputil.SameHost("https://twitter.com/i/status/"+statusID, apiURL) {
 		headers["Cookie"] = opts.CookieHeader
 	}
 	resp, err := c.httpClient.Get(ctx, apiURL, headers)
@@ -97,7 +96,7 @@ func (c *Client) enrichSizes(ctx context.Context, data *tweetData, referer strin
 	for i := range data.Media {
 		for j := range data.Media[i].Sources {
 			source := &data.Media[i].Sources[j]
-			size := probe.SizeWithGetter(ctx, c.httpClient, source.URL, map[string]string{"Referer": referer})
+			size := httputil.SizeWithGetter(ctx, c.httpClient, source.URL, map[string]string{"Referer": referer})
 			source.FileSizeBytes = size
 			data.Media[i].FileSizeBytes += size
 		}

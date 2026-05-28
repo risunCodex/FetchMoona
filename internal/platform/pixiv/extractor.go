@@ -11,19 +11,19 @@ import (
 
 	"fetchmoona/internal/extract"
 	"fetchmoona/internal/outbound"
-	"fetchmoona/internal/platform/probe"
+	"fetchmoona/internal/httputil"
 )
 
 var artworkIDRegex = regexp.MustCompile(`artworks/(\d+)`)
 
 // Extractor extracts media from Pixiv artworks.
-type Extractor struct{ client probe.Getter }
+type Extractor struct{ client httputil.Getter }
 
 // NewExtractor creates a new Pixiv extractor with the given HTTP client.
-func NewExtractor(client probe.Getter) *Extractor {
+func NewExtractor(client httputil.Getter) *Extractor {
 	if client == nil {
 		c := outbound.NewDefaultHTTPClient()
-		client = probe.GetterFunc(func(ctx context.Context, rawURL string, headers map[string]string) (*http.Response, error) {
+		client = httputil.GetterFunc(func(ctx context.Context, rawURL string, headers map[string]string) (*http.Response, error) {
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 			if err != nil {
 				return nil, err
@@ -96,7 +96,7 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 		if payload.Body.PageCount > 1 {
 			pageURL = strings.Replace(pageURL, "_p0", fmt.Sprintf("_p%d", i), 1)
 		}
-		size := probe.SizeWithGetter(ctx, e.client, pageURL, headers)
+		size := httputil.SizeWithGetter(ctx, e.client, pageURL, headers)
 		totalSize += size
 		items = append(items, extract.MediaItem{Index: i, Type: "image", ThumbnailURL: pageURL, FileSizeBytes: size, Sources: []extract.MediaSource{{Quality: "original", URL: pageURL, Referer: "https://www.pixiv.net/", Origin: "https://www.pixiv.net", MIMEType: mimeTypeFromPixivURL(pageURL), Protocol: "https", Container: containerFromPixivURL(pageURL), FileSizeBytes: size}}})
 	}

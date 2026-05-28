@@ -7,13 +7,16 @@ import (
 	"encoding/json"
 	"fetchmoona/internal/api/middleware"
 	"fetchmoona/internal/extract"
-	"fetchmoona/internal/netutil"
+	"fetchmoona/internal/httputil"
+	"fetchmoona/internal/media"
+	"fetchmoona/internal/outbound"
 	"fetchmoona/internal/storage"
 	"fetchmoona/internal/usage"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -35,6 +38,83 @@ type requestBodyMetadata struct {
 
 type usageCapture struct {
 	resolvedPlatform string
+}
+
+type CacheStatsProvider interface{ Stats() extract.CacheStats }
+
+type HealthOptions struct {
+	Dependencies map[string]string
+	Cache        CacheStatsProvider
+	TempDir      string
+	ActiveCount  func() int
+	ActiveJobs   func() []*storage.Job
+}
+
+type SecurityOptions struct {
+	Guard          URLGuard
+	MaxOutputBytes int64
+	ProxyMaxBytes  int64
+}
+
+// StatsStore is the minimal interface consumed by the router and handlers.
+type StatsStore interface {
+	recordVisit(visitorKey string)
+	recordExtraction(amount int64)
+	recordDownload(amount int64)
+	snapshot() statsResponse
+}
+
+type RouterOptions struct {
+	Health                     HealthOptions
+	Security                   SecurityOptions
+	Jobs                       JobService
+	ArtifactStore              ArtifactStore
+	OutboundClient             *outbound.Client
+	Stats                      StatsStore
+	Usage                      usage.UsageService
+	Availability               usage.ServiceReader
+	ReadyFn                    func() bool
+	MediaLimiter               *middleware.RateLimiter
+	JobLimiter                 *middleware.RateLimiter
+	WebSharedSecret            string
+	WebSignatureMaxAge         time.Duration
+	ProxyResponseHeaderTimeout time.Duration
+}
+
+type ExtractService interface {
+	Extract(ctx context.Context, rawURL string, opts extract.ExtractOptions) (*extract.Result, error)
+}
+
+type DownloadService interface {
+	Download(ctx context.Context, req media.DownloadRequest, update func(storage.JobUpdate)) (*media.DownloadResult, error)
+}
+
+type ConvertService interface {
+	Convert(ctx context.Context, req media.ConvertRequest) (*media.ConvertResult, error)
+}
+
+type MergeService interface {
+	Merge(ctx context.Context, req media.MergeRequest, update func(storage.JobUpdate)) (*media.MergeResult, error)
+}
+
+type JobService interface {
+	Create(ctx context.Context, jobType string, priority storage.Priority, runner storage.JobRunner) (*storage.Job, error)
+	Get(id string) (*storage.Job, error)
+	Artifact(id string) (*storage.Job, *storage.Artifact, error)
+	Cancel(ctx context.Context, id string) error
+	ActiveCount() int
+	ActiveJobs() []*storage.Job
+	FindRunningJob(dedupKey string) (string, bool)
+	RegisterDedup(dedupKey, jobID string)
+}
+
+type ArtifactStore interface {
+	SaveFile(srcPath, filename, contentType string, size int64) (*storage.Artifact, error)
+}
+
+type URLGuard interface {
+	Validate(ctx context.Context, rawURL string) (*url.URL, error)
+	ValidateForPlatform(ctx context.Context, rawURL, platform string) (*url.URL, error)
 }
 
 func NewRouter(logger *slog.Logger, service ExtractService, downloadSvc DownloadService, convertSvc ConvertService, mergeSvc MergeService, options RouterOptions) http.Handler {
@@ -157,12 +237,12 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 			}
 			if shouldRespondAsync(r, req, options) {
 				jobReq := JobRequest{Type: "download", MediaRequest: req}
-				job, err := createAsyncJob(options, service, downloadSvc, convertSvc, mergeSvc, jobReq)
+				job, dedup, err := createAsyncJob(r.Context(), options, service, downloadSvc, convertSvc, mergeSvc, jobReq, jobPriorityFromContext(r.Context()))
 				if err != nil {
 					writeError(w, r, err)
 					return
 				}
-				writeSuccess(w, r, http.StatusAccepted, map[string]any{"mode": "async", "job": buildJobResponse(job, prefix)})
+				writeSuccess(w, r, http.StatusAccepted, map[string]any{"mode": "async", "job": buildJobResponse(job, prefix, dedup)})
 				return
 			}
 
@@ -241,12 +321,12 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 				writeError(w, r, err)
 				return
 			}
-			job, err := createAsyncJob(options, service, downloadSvc, convertSvc, mergeSvc, jobReq)
+			job, dedup, err := createAsyncJob(r.Context(), options, service, downloadSvc, convertSvc, mergeSvc, jobReq, jobPriorityFromContext(r.Context()))
 			if err != nil {
 				writeError(w, r, err)
 				return
 			}
-			writeSuccess(w, r, http.StatusAccepted, buildJobResponse(job, prefix))
+			writeSuccess(w, r, http.StatusAccepted, buildJobResponse(job, prefix, dedup))
 		})))))
 		mux.Handle("GET "+prefix+"/jobs/{id}", jobRateLimit(withUsage(actionLabel+"_jobs_get", noPlatform, withAction(actionLabel+"_jobs_get", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if err := requireService(options.Jobs != nil, "job_service_unavailable", "job service is not configured"); err != nil {
@@ -258,7 +338,7 @@ func NewMux(logger *slog.Logger, service ExtractService, downloadSvc DownloadSer
 				writeError(w, r, extract.WrapCode(extract.KindInvalidInput, "job_not_found", "job not found", false, err))
 				return
 			}
-			writeSuccess(w, r, http.StatusOK, buildJobResponse(job, prefix))
+			writeSuccess(w, r, http.StatusOK, buildJobResponse(job, prefix, false))
 		})))))
 		mux.Handle("DELETE "+prefix+"/jobs/{id}", jobRateLimit(withUsage(actionLabel+"_jobs_delete", noPlatform, withAction(actionLabel+"_jobs_delete", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if err := requireService(options.Jobs != nil, "job_service_unavailable", "job service is not configured"); err != nil {
@@ -362,6 +442,7 @@ type jobResponseData struct {
 	Error           *storage.JobError `json:"error,omitempty"`
 	StatusURL       string            `json:"status_url"`
 	ArtifactURL     string            `json:"artifact_url"`
+	Deduplicated    bool              `json:"deduplicated,omitempty"`
 }
 
 func writeSuccess(w http.ResponseWriter, r *http.Request, status int, data any) {
@@ -486,7 +567,7 @@ func emitUsageEvent(r *http.Request, options RouterOptions, success bool, status
 	if duration < 0 {
 		duration = 0
 	}
-	ipHash := hashValue(netutil.ClientIP(r))
+	ipHash := hashValue(httputil.ClientIP(r))
 	uaHash := hashValue(r.UserAgent())
 	if channel == middleware.ChannelAPI {
 		bytesOut = 0

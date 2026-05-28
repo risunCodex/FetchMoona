@@ -5,12 +5,12 @@ import (
 	"net/http"
 	"strings"
 
-	"fetchmoona/internal/availability"
 	"fetchmoona/internal/requestctx"
+	"fetchmoona/internal/usage"
 )
 
 type AvailabilityMiddlewareOptions struct {
-	Service availability.ServiceReader
+	Service usage.ServiceReader
 }
 
 func ServiceAvailability(options AvailabilityMiddlewareOptions) Middleware {
@@ -39,19 +39,19 @@ func ServiceAvailability(options AvailabilityMiddlewareOptions) Middleware {
 	}
 }
 
-func detectService(r *http.Request) availability.Service {
+func detectService(r *http.Request) usage.ServiceKind {
 	path := strings.TrimSpace(r.URL.Path)
 	ctx := r.Context()
 	if strings.HasPrefix(path, "/api/v1/web/") {
-		return availability.ServiceDownaria
+		return usage.ServiceDownaria
 	}
 	if requestctx.ActorType(ctx) == requestctx.ActorAPIKey {
-		return availability.ServiceAPIKey
+		return usage.ServiceAPIKey
 	}
 	return ""
 }
 
-func writeMaintenanceBlocked(w http.ResponseWriter, service availability.Service) {
+func writeMaintenanceBlocked(w http.ResponseWriter, service usage.ServiceKind) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusServiceUnavailable)
 	_ = json.NewEncoder(w).Encode(map[string]any{

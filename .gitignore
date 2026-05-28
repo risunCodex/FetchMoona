@@ -1,5 +1,6 @@
 .env
 .env.local
+.env.production
 .fetchmoona-runtime/
 *.exe
 fetchmoona

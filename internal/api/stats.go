@@ -1,7 +1,10 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -10,8 +13,10 @@ import (
 	"time"
 
 	"fetchmoona/internal/extract"
-	"fetchmoona/internal/netutil"
+	"fetchmoona/internal/httputil"
 	runtime "fetchmoona/internal/runtime"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type statsEvent string
@@ -294,7 +299,7 @@ func handleStatsLog(statsStore StatsStore) http.HandlerFunc {
 		}
 		switch statsEvent(strings.TrimSpace(body.Event)) {
 		case statsEventVisit:
-			statsStore.recordVisit(netutil.ClientIP(r))
+			statsStore.recordVisit(httputil.ClientIP(r))
 		case statsEventExtraction:
 			statsStore.recordExtraction(body.Amount)
 		case statsEventDownload:
@@ -305,4 +310,182 @@ func handleStatsLog(statsStore StatsStore) http.HandlerFunc {
 		}
 		writeSuccess(w, r, http.StatusOK, map[string]any{"ok": true})
 	}
+}
+
+// HybridStatsStore wraps statsStore with a DB flush layer.
+// Events are buffered in-memory and flushed to Postgres every 10 seconds.
+// On DB failure the pending delta is re-buffered so no counts are lost.
+type HybridStatsStore struct {
+	*statsStore
+
+	db     *pgxpool.Pool
+	logger *slog.Logger
+
+	mu        sync.Mutex
+	pending   map[string]int64 // "<date>:<metric>" or "total:<metric>" -> delta
+	closeOnce sync.Once
+
+	stop chan struct{}
+	done chan struct{}
+}
+
+// NewHybridStatsStore creates a HybridStatsStore and starts the background flush worker.
+func NewHybridStatsStore(db *pgxpool.Pool, logger *slog.Logger) *HybridStatsStore {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	h := &HybridStatsStore{
+		statsStore: newStatsStore(),
+		db:         db,
+		logger:     logger,
+		pending:    make(map[string]int64),
+		stop:       make(chan struct{}),
+		done:       make(chan struct{}),
+	}
+	go h.flushWorker()
+	return h
+}
+
+func (h *HybridStatsStore) buffer(date, metric string, delta int64) {
+	h.mu.Lock()
+	h.pending[date+":"+metric] += delta
+	h.mu.Unlock()
+}
+
+func (h *HybridStatsStore) recordVisit(visitorKey string) {
+	key := strings.TrimSpace(visitorKey)
+	if key == "" {
+		key = "anonymous"
+	}
+	h.statsStore.mu.Lock()
+	before := h.statsStore.visitorsTotal
+	h.statsStore.mu.Unlock()
+
+	h.statsStore.recordVisit(visitorKey)
+
+	h.statsStore.mu.Lock()
+	after := h.statsStore.visitorsTotal
+	date := h.statsStore.currentDate
+	h.statsStore.mu.Unlock()
+
+	if after > before {
+		h.buffer(date, "visitors_today", 1)
+		h.buffer("total", "visitors_total", 1)
+	}
+}
+
+func (h *HybridStatsStore) recordExtraction(amount int64) {
+	if amount <= 0 {
+		amount = 1
+	}
+	h.statsStore.recordExtraction(amount)
+	h.statsStore.mu.Lock()
+	date := h.statsStore.currentDate
+	h.statsStore.mu.Unlock()
+	h.buffer(date, "extractions_today", amount)
+	h.buffer("total", "extractions_total", amount)
+}
+
+func (h *HybridStatsStore) recordDownload(amount int64) {
+	if amount <= 0 {
+		amount = 1
+	}
+	h.statsStore.recordDownload(amount)
+	h.statsStore.mu.Lock()
+	date := h.statsStore.currentDate
+	h.statsStore.mu.Unlock()
+	h.buffer(date, "downloads_today", amount)
+	h.buffer("total", "downloads_total", amount)
+}
+
+func (h *HybridStatsStore) flushWorker() {
+	defer close(h.done)
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			h.flush()
+		case <-h.stop:
+			h.flush()
+			return
+		}
+	}
+}
+
+func (h *HybridStatsStore) flush() {
+	h.mu.Lock()
+	if len(h.pending) == 0 {
+		h.mu.Unlock()
+		return
+	}
+	snapshot := h.pending
+	h.pending = make(map[string]int64)
+	h.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := h.upsertBatch(ctx, snapshot); err != nil {
+		h.logger.Warn("stats_flush_failed", "error", err, "metrics", len(snapshot))
+		h.mu.Lock()
+		for k, v := range snapshot {
+			h.pending[k] += v
+		}
+		h.mu.Unlock()
+	}
+}
+
+// upsertBatch writes all pending deltas in a single multi-value INSERT statement.
+// A single INSERT ... VALUES (...), (...), ... ON CONFLICT is atomic without an
+// explicit transaction and reduces N round-trips to 1.
+func (h *HybridStatsStore) upsertBatch(ctx context.Context, batch map[string]int64) error {
+	// Pre-allocate for the common case.
+	args := make([]any, 0, len(batch)*3)
+	var qb strings.Builder
+	qb.WriteString("INSERT INTO public.system_stats (date, metric, value) VALUES ")
+
+	idx := 0
+	for key, delta := range batch {
+		if delta == 0 {
+			continue
+		}
+		sep := strings.IndexByte(key, ':')
+		if sep < 0 {
+			continue
+		}
+		dateStr := key[:sep]
+		metric := key[sep+1:]
+
+		date := dateStr
+		if dateStr == "total" {
+			date = "0001-01-01"
+		}
+
+		if idx > 0 {
+			qb.WriteByte(',')
+		}
+		p := idx*3 + 1
+		fmt.Fprintf(&qb, "($%d,$%d,$%d)", p, p+1, p+2)
+		args = append(args, date, metric, delta)
+		idx++
+	}
+
+	// Nothing to upsert (all deltas were zero or keys were malformed).
+	if idx == 0 {
+		return nil
+	}
+
+	qb.WriteString(" ON CONFLICT (date, metric) DO UPDATE SET value = system_stats.value + excluded.value")
+
+	_, err := h.db.Exec(ctx, qb.String(), args...)
+	return err
+}
+
+// Close flushes remaining data and stops the background worker.
+func (h *HybridStatsStore) Close() {
+	h.closeOnce.Do(func() {
+		close(h.stop)
+		<-h.done
+	})
 }

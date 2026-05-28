@@ -1,4 +1,4 @@
-package availability
+package usage
 
 import (
 	"context"
@@ -18,55 +18,55 @@ const (
 	ModeHalfMaintenance Mode = "half_maintenance"
 )
 
-type Service string
+type ServiceKind string
 
 const (
-	ServiceAPIKey   Service = "apikey"
-	ServiceTelegram Service = "telegram"
-	ServiceDownaria Service = "downaria"
+	ServiceAPIKey   ServiceKind = "apikey"
+	ServiceTelegram ServiceKind = "telegram"
+	ServiceDownaria ServiceKind = "downaria"
 )
 
-type State struct {
+type AvailState struct {
 	Mode              Mode
-	DisabledServices  map[Service]bool
+	DisabledServices  map[ServiceKind]bool
 	DisabledPlatforms map[string]bool
 	UpdatedAt         time.Time
 }
 
 type ServiceReader interface {
-	Current(ctx context.Context) State
-	IsBlocked(ctx context.Context, service Service) bool
+	Current(ctx context.Context) AvailState
+	IsBlocked(ctx context.Context, service ServiceKind) bool
 	IsPlatformBlocked(ctx context.Context, platform string) bool
 }
 
-type DBService struct {
+type AvailService struct {
 	pool       *pgxpool.Pool
 	refreshTTL time.Duration
 
 	mu       sync.RWMutex
-	cached   State
+	cached   AvailState
 	cachedAt time.Time
 }
 
-func NewDBService(pool *pgxpool.Pool, refreshTTL time.Duration) *DBService {
+func NewAvailService(pool *pgxpool.Pool, refreshTTL time.Duration) *AvailService {
 	if refreshTTL <= 0 {
 		refreshTTL = 15 * time.Second
 	}
-	return &DBService{
+	return &AvailService{
 		pool:       pool,
 		refreshTTL: refreshTTL,
-		cached:     State{Mode: ModeAvailable, DisabledServices: map[Service]bool{}, DisabledPlatforms: map[string]bool{}},
+		cached:     AvailState{Mode: ModeAvailable, DisabledServices: map[ServiceKind]bool{}, DisabledPlatforms: map[string]bool{}},
 	}
 }
 
-func (s *DBService) Current(ctx context.Context) State {
+func (s *AvailService) Current(ctx context.Context) AvailState {
 	if s == nil || s.pool == nil {
-		return State{Mode: ModeAvailable, DisabledServices: map[Service]bool{}, DisabledPlatforms: map[string]bool{}}
+		return AvailState{Mode: ModeAvailable, DisabledServices: map[ServiceKind]bool{}, DisabledPlatforms: map[string]bool{}}
 	}
 
 	s.mu.RLock()
 	if time.Since(s.cachedAt) < s.refreshTTL {
-		state := cloneState(s.cached)
+		state := cloneAvailState(s.cached)
 		s.mu.RUnlock()
 		return state
 	}
@@ -77,10 +77,10 @@ func (s *DBService) Current(ctx context.Context) State {
 	s.cached = state
 	s.cachedAt = time.Now()
 	s.mu.Unlock()
-	return cloneState(state)
+	return cloneAvailState(state)
 }
 
-func (s *DBService) IsBlocked(ctx context.Context, service Service) bool {
+func (s *AvailService) IsBlocked(ctx context.Context, service ServiceKind) bool {
 	state := s.Current(ctx)
 	switch state.Mode {
 	case ModeMaintenance:
@@ -92,7 +92,7 @@ func (s *DBService) IsBlocked(ctx context.Context, service Service) bool {
 	}
 }
 
-func (s *DBService) IsPlatformBlocked(ctx context.Context, platform string) bool {
+func (s *AvailService) IsPlatformBlocked(ctx context.Context, platform string) bool {
 	normalized := strings.TrimSpace(strings.ToLower(platform))
 	if normalized == "" {
 		return false
@@ -101,8 +101,8 @@ func (s *DBService) IsPlatformBlocked(ctx context.Context, platform string) bool
 	return state.DisabledPlatforms[normalized]
 }
 
-func (s *DBService) readFromDB(ctx context.Context) State {
-	state := State{Mode: ModeAvailable, DisabledServices: map[Service]bool{}, DisabledPlatforms: map[string]bool{}}
+func (s *AvailService) readFromDB(ctx context.Context) AvailState {
+	state := AvailState{Mode: ModeAvailable, DisabledServices: map[ServiceKind]bool{}, DisabledPlatforms: map[string]bool{}}
 	if s.pool == nil {
 		return state
 	}
@@ -135,7 +135,7 @@ func (s *DBService) readFromDB(ctx context.Context) State {
 			var list []string
 			if err := json.Unmarshal(raw, &list); err == nil {
 				for _, item := range list {
-					svc := Service(strings.TrimSpace(strings.ToLower(item)))
+					svc := ServiceKind(strings.TrimSpace(strings.ToLower(item)))
 					if svc == ServiceAPIKey || svc == ServiceTelegram || svc == ServiceDownaria {
 						state.DisabledServices[svc] = true
 					}
@@ -167,11 +167,11 @@ func (s *DBService) readFromDB(ctx context.Context) State {
 	return state
 }
 
-func cloneState(input State) State {
-	out := State{
+func cloneAvailState(input AvailState) AvailState {
+	out := AvailState{
 		Mode:              input.Mode,
 		UpdatedAt:         input.UpdatedAt,
-		DisabledServices:  map[Service]bool{},
+		DisabledServices:  map[ServiceKind]bool{},
 		DisabledPlatforms: map[string]bool{},
 	}
 	for key, value := range input.DisabledServices {

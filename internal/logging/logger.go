@@ -2,7 +2,6 @@ package logging
 
 import (
 	"context"
-	"fetchmoona/internal/textutil"
 	"fmt"
 	"io"
 	"log/slog"
@@ -416,7 +415,7 @@ func (p *prettyPrinter) downloadLine(fields map[string]string) string {
 		}
 	}
 	if stage != "direct_preflight_failed_fallback" && stage != "grab_upstream_status" && stage != "ytdlp_direct_attempt" && stage != "grab_start" {
-		if rawURL := textutil.FirstNonEmpty(fields["source_url"], fields["url"]); rawURL != "" {
+		if rawURL := firstNonEmpty(fields["source_url"], fields["url"]); rawURL != "" {
 			parts = append(parts, p.plain(compactURL(rawURL)))
 		}
 	}
@@ -517,4 +516,13 @@ func isTerminalWriter(output io.Writer) bool {
 		return false
 	}
 	return (info.Mode() & os.ModeCharDevice) != 0
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }

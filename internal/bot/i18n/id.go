@@ -4,8 +4,9 @@ var idTranslations = map[string]string{
 	// Common
 	"error_generic":    "❌ Terjadi kesalahan. Coba lagi nanti.",
 	"error_banned":     "❌ Akun Anda telah diblokir dari menggunakan bot ini.",
-	"maintenance_mode": "🔧 Bot sedang dalam pemeliharaan. Coba lagi nanti.",
+	"maintenance_mode": "Layanan Telegram sedang dalam mode pemeliharaan.",
 	"limit_reached": "❌ Limit harian tercapai. Upgrade ke Premium untuk limit lebih tinggi!",
+	"server_busy":   "⏳ Server sedang sibuk, coba lagi sebentar.",
 	"processing":    "⏳ Processing...",
 
 	// Start
@@ -63,6 +64,7 @@ var idTranslations = map[string]string{
 	"send_file_failed":  "❌ Gagal mengirim file.",
 	"file_too_large":    "❌ File terlalu besar untuk dikirim lewat bot Telegram.\nUkuran: %s\nBatas: %s",
 	"fallback_link":     "Buka link asli sebagai alternatif:\n%s",
+	"oversize_fallback": "⚠️ Download langsung tidak tersedia. Lanjutkan download di Downaria.",
 
 	// Link
 	"link_format":  "❌ Format: /link <token>\n\nDapatkan token dari konsol DownAria → Profil.",

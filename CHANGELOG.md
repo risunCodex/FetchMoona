@@ -5,6 +5,59 @@ All notable changes to Fetchmoona will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0] - 2026-05-28
+
+### Added
+- **Priority-based job queue** with admin > vip > premium > free ordering, configurable max concurrent (default 10), max waiting (default 50), and 2-minute wait timeout.
+- **Job deduplication** — identical URLs reuse running jobs instead of creating duplicates; normalized URL key strips tracking params.
+- **Circuit breaker** per-platform in `internal/platform/breaker.go` — 5 consecutive failures opens circuit, 30s cooldown, half-open probe; wraps extractors via `GuardedExtractor`.
+- **Bot worker pool** (`BOT_MAX_CONCURRENT_DOWNLOADS`, default 5) — bounded concurrent bot downloads via buffered channel semaphore.
+- **Bot retry with exponential backoff** — extract and download operations retry up to 3 times with jitter on transient errors only.
+- **Bot hybrid session store** — Redis-primary with in-memory LRU fallback (10,000 entries); automatic degradation and recovery via health checks.
+- **Graceful shutdown** — HTTP server drains connections, bot handlers drain via WaitGroup (30s timeout), job manager stops accepting new jobs and waits for active ones.
+- **Shared database pool factory** in `internal/database/pool.go` with configurable `MaxConns` (10), `MinConns` (2), `MaxConnLifetime` (1h), `MaxConnIdleTime` (30m).
+- **Per-query context timeouts** — all DB reads 5s, writes 3s.
+- **Parallel album downloads** — bot album items download concurrently (max 3) instead of sequentially.
+- **Extract caching for callbacks** — bot caches extracted `*Media` JSON in session store so quality button clicks skip re-extraction.
+- **Rate limit rule caching** — bot caches DB rate limit rules for 30s to avoid per-request queries.
+- **Parallel album cleanup** — file removal runs in parallel goroutines.
+- **HTTP connection pooling** for bot downloads — dedicated transport with `MaxIdleConns=100`, `MaxIdleConnsPerHost=10`, `MaxConnsPerHost=20`.
+- **Batch stats upsert** — single multi-value INSERT replaces N individual INSERTs in a loop.
+- **Unit tests** for `workerpool.go`, `retry.go`, `jobqueue.go`, `guarded.go`, and `breaker.go`.
+
+### Changed
+- **Unified Redis client** — bot uses a single go-redis client for both session store and rate limiting; removed Upstash REST API dependency.
+- **Bot session store** now returns in-memory store when `BOT_REDIS_URL` is unset (bot starts in degraded mode instead of failing).
+- **Worker pool release timing** — bot releases worker pool slot after download completes, before Telegram upload; 2x more concurrent users.
+- **Free-user delay** moved from before extract to after extract — user sees "Extracting..." immediately.
+- **Progress messages** no longer block the pipeline — if Telegram send fails, download continues without progress updates.
+- **Probe optimization** — `probeRemoteSize` (HEAD request) skipped when extract already returned file size.
+- **File splits** — `services/download.go` split into `download.go` (501 lines) + `models.go` (152 lines); handlers split into `download.go`, `callback.go`, `helpers.go`, `constants.go`.
+- **Quality scoring** unified — single `services.QualityScore()` replaces duplicate implementations.
+- **Extract timeout** standardized to 30s across download and callback handlers.
+- **Maintenance mode strings** use i18n keys instead of raw English.
+- **Dead code removed** — `RecordDownload` no-op calls, unused `ConfigService` methods, unused middleware context helpers.
+- **Consolidated magic timeouts** into `handlers/constants.go` (`workTimeout`, `extractTimeout`, `prepareTimeout`, `downloadChoiceTTL`).
+- **Extract retry helper** (`retryWithProgress`) and **oversize fallback helper** (`sendOversizeAndCleanup`) reduce handler duplication.
+
+### Removed
+- `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` env vars (replaced by unified `BOT_REDIS_URL`).
+- `RecordDownload` dead no-op method and all call sites.
+- Unused `ConfigService.MustGet()`, `GetOrDefault()`, `Reload()` methods.
+- Unused `ResponseStatusFromContext()`, `ResponseBytesFromContext()` middleware helpers.
+- Duplicate `qualityScore()` in handlers (now uses `services.QualityScore()`).
+
+### Fixed
+- Inconsistent extract timeout (30s in download handler vs 45s in callback handler).
+- Raw English maintenance mode strings not using i18n keys.
+- `.env.example` missing `REDIS_URL` and `BOT_MAX_CONCURRENT_DOWNLOADS`.
+- AGENTS.md referenced non-existent `docs/` directory.
+
+### Tested
+- Verified with `go test ./...`, `go vet ./...`, and `go build ./cmd/fetchmoona`.
+
+---
+
 ## [2.3.0] - 2026-04-30
 
 ### Fixed

@@ -18,7 +18,7 @@ func TestJobManagerCompletesAndStoresError(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer manager.Close()
-	job, err := manager.Create("download", func(ctx context.Context, update func(JobUpdate)) (*Artifact, JobMetadata, *JobError) {
+	job, err := manager.Create(context.Background(), "download", PriorityFree, func(ctx context.Context, update func(JobUpdate)) (*Artifact, JobMetadata, *JobError) {
 		return nil, JobMetadata{SelectedFormats: []string{"720p"}}, &JobError{Code: "boom", Message: "failed"}
 	})
 	if err != nil {
@@ -42,7 +42,7 @@ func TestJobManagerCancelStopsRunningJob(t *testing.T) {
 	defer manager.Close()
 
 	started := make(chan struct{})
-	job, err := manager.Create("download", func(ctx context.Context, update func(JobUpdate)) (*Artifact, JobMetadata, *JobError) {
+	job, err := manager.Create(context.Background(), "download", PriorityFree, func(ctx context.Context, update func(JobUpdate)) (*Artifact, JobMetadata, *JobError) {
 		close(started)
 		<-ctx.Done()
 		return nil, JobMetadata{}, &JobError{Code: "cancelled", Message: ctx.Err().Error()}

@@ -3,7 +3,6 @@ package extract
 import (
 	"crypto/sha1"
 	"encoding/hex"
-	"fetchmoona/internal/textutil"
 	"fmt"
 	"mime"
 	"net/url"
@@ -453,7 +452,12 @@ func primaryMediaItems(items []MediaItem) []MediaItem {
 }
 
 func FirstNonEmpty(values ...string) string {
-	return textutil.FirstNonEmpty(values...)
+	for _, v := range values {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 func MIMETypeFromFormat(format string) string {

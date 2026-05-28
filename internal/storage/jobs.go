@@ -2,13 +2,17 @@ package storage
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	runtime "fetchmoona/internal/runtime"
@@ -54,17 +58,21 @@ type JobMetadata struct {
 }
 
 type JobManager struct {
-	dir        string
-	artifacts  *ArtifactStore
-	jobTimeout time.Duration
-	instanceID string
-	mu         sync.Mutex
-	fileMu     sync.Mutex
-	active     map[string]time.Time
-	cancels    map[string]context.CancelFunc
-	semaphore  chan struct{}
-	done       chan struct{}
-	closeOnce  sync.Once
+	dir          string
+	artifacts    *ArtifactStore
+	jobTimeout   time.Duration
+	instanceID   string
+	mu           sync.Mutex
+	fileMu       sync.RWMutex
+	active       map[string]time.Time
+	cancels      map[string]context.CancelFunc
+	queue        *JobQueue
+	done         chan struct{}
+	closeOnce    sync.Once
+	shuttingDown atomic.Bool
+	dedupMu      sync.Mutex
+	dedup        map[string]string
+	dedupByJob   map[string]string
 }
 
 type JobUpdate struct {
@@ -99,8 +107,10 @@ func NewJobManager(dir string, artifactStore *ArtifactStore, jobTimeout time.Dur
 		instanceID: instanceID,
 		active:     map[string]time.Time{},
 		cancels:    map[string]context.CancelFunc{},
-		semaphore:  make(chan struct{}, maxConcurrent),
+		queue:      NewJobQueue(JobQueueConfig{MaxConcurrent: maxConcurrent}),
 		done:       make(chan struct{}),
+		dedup:      map[string]string{},
+		dedupByJob: map[string]string{},
 	}
 	go func() {
 		t := time.NewTicker(5 * time.Minute)
@@ -125,9 +135,43 @@ func (m *JobManager) Close() error {
 	return nil
 }
 
-func (m *JobManager) Create(jobType string, runner JobRunner) (*Job, error) {
+// Shutdown signals the job manager to stop accepting new jobs and waits for
+// active jobs to finish. The provided context controls the maximum wait time.
+func (m *JobManager) Shutdown(ctx context.Context) error {
+	if m == nil {
+		return nil
+	}
+	m.shuttingDown.Store(true)
+	slog.Info("job_manager_shutdown_started", "active_jobs", m.ActiveCount())
+	done := make(chan struct{})
+	go func() {
+		for {
+			if m.ActiveCount() == 0 {
+				close(done)
+				return
+			}
+			select {
+			case <-ctx.Done():
+				close(done)
+				return
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+	}()
+	<-done
+	if ctx.Err() != nil {
+		return fmt.Errorf("job manager shutdown: %d jobs still active", m.ActiveCount())
+	}
+	slog.Info("job_manager_shutdown_complete")
+	return nil
+}
+
+func (m *JobManager) Create(ctx context.Context, jobType string, priority Priority, runner JobRunner) (*Job, error) {
 	if m == nil {
 		return nil, fmt.Errorf("job manager is nil")
+	}
+	if m.shuttingDown.Load() {
+		return nil, fmt.Errorf("job manager is shutting down")
 	}
 	id, err := randomHexID("job_")
 	if err != nil {
@@ -141,20 +185,26 @@ func (m *JobManager) Create(jobType string, runner JobRunner) (*Job, error) {
 	m.active[id] = time.Now().UTC()
 	m.mu.Unlock()
 
-	select {
-	case m.semaphore <- struct{}{}:
-	default:
+	if err := m.queue.Submit(ctx, priority); err != nil {
 		m.mu.Lock()
 		delete(m.active, id)
 		m.mu.Unlock()
-		return nil, fmt.Errorf("too many concurrent jobs")
+		return nil, fmt.Errorf("too many concurrent jobs: %w", err)
 	}
 	go m.run(job, runner)
 	return job, nil
 }
 
 func (m *JobManager) run(job *Job, runner JobRunner) {
-	defer func() { <-m.semaphore }()
+	defer m.queue.Release()
+	defer func() {
+		m.dedupMu.Lock()
+		if key, ok := m.dedupByJob[job.ID]; ok {
+			delete(m.dedup, key)
+			delete(m.dedupByJob, job.ID)
+		}
+		m.dedupMu.Unlock()
+	}()
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			m.mu.Lock()
@@ -366,6 +416,68 @@ func (m *JobManager) ActiveJobs() []*Job {
 	return jobs
 }
 
+func (m *JobManager) FindRunningJob(dedupKey string) (string, bool) {
+	if m == nil {
+		return "", false
+	}
+	m.dedupMu.Lock()
+	defer m.dedupMu.Unlock()
+	jobID, ok := m.dedup[dedupKey]
+	if !ok {
+		return "", false
+	}
+	m.mu.Lock()
+	_, active := m.active[jobID]
+	m.mu.Unlock()
+	if !active {
+		delete(m.dedup, dedupKey)
+		delete(m.dedupByJob, jobID)
+		return "", false
+	}
+	return jobID, true
+}
+
+func (m *JobManager) RegisterDedup(dedupKey, jobID string) {
+	if m == nil {
+		return
+	}
+	m.dedupMu.Lock()
+	defer m.dedupMu.Unlock()
+	m.dedup[dedupKey] = jobID
+	m.dedupByJob[jobID] = dedupKey
+}
+
+func NormalizeURL(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return strings.TrimSpace(rawURL)
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	u.Fragment = ""
+	trackingParams := map[string]bool{
+		"utm_source": true, "utm_medium": true, "utm_campaign": true,
+		"utm_term": true, "utm_content": true, "utm_id": true,
+		"fbclid": true, "gclid": true, "dclid": true, "gbraid": true,
+		"wbraid": true, "msclkid": true, "twclid": true, "igshid": true,
+		"mc_cid": true, "mc_eid": true, "ref": true, "_ga": true,
+	}
+	q := u.Query()
+	changed := false
+	for k := range q {
+		if trackingParams[k] || strings.HasPrefix(k, "utm_") {
+			q.Del(k)
+			changed = true
+		}
+	}
+	if changed {
+		u.RawQuery = q.Encode()
+	} else {
+		u.RawQuery = q.Encode()
+	}
+	return u.String()
+}
+
 func (m *JobManager) cleanupStuckJobs(maxDuration time.Duration) {
 	m.mu.Lock()
 	var stuck []string
@@ -520,8 +632,8 @@ func (m *JobManager) save(job *Job) error {
 }
 
 func (m *JobManager) read(id string) (*Job, error) {
-	m.fileMu.Lock()
-	defer m.fileMu.Unlock()
+	m.fileMu.RLock()
+	defer m.fileMu.RUnlock()
 	data, err := os.ReadFile(filepath.Join(m.dir, id+".json"))
 	if err != nil {
 		return nil, err
@@ -544,4 +656,31 @@ func stageForType(jobType string) string {
 	default:
 		return StatePending
 	}
+}
+
+func writeJSONFile(path string, value any) error {
+	data, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmpPath := path + ".tmp"
+	if err := os.WriteFile(tmpPath, data, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, path)
+}
+
+func randomHexID(prefix string) (string, error) {
+	buf := make([]byte, 8)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("generate id: %w", err)
+	}
+	if prefix == "" {
+		return hex.EncodeToString(buf), nil
+	}
+	return prefix + hex.EncodeToString(buf), nil
 }

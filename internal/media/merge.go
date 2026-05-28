@@ -6,7 +6,7 @@ import (
 	"encoding/hex"
 	"fetchmoona/internal/extract"
 	logging "fetchmoona/internal/logging"
-	"fetchmoona/internal/netutil"
+	"fetchmoona/internal/httputil"
 	"fetchmoona/internal/platform/ytdlp"
 	"fetchmoona/internal/requestctx"
 	runtime "fetchmoona/internal/runtime"
@@ -182,8 +182,8 @@ func (s *Merger) Merge(ctx context.Context, req MergeRequest, update func(storag
 	format := normalizeMergeFormat(req.Format)
 	filename := sanitizeMergeOutputName(req.Filename, format)
 	videoResult, audioResult, err := s.downloader.DownloadPair(ctx,
-		DownloadRequest{URL: req.VideoURL, Filename: "video-source", UserAgent: req.UserAgent, CookieHeader: netutil.CookieForSameHost(req.CookieHeader, req.VideoURL, req.AudioURL)},
-		DownloadRequest{URL: req.AudioURL, Filename: "audio-source", UserAgent: req.UserAgent, CookieHeader: netutil.CookieForSameHost(req.CookieHeader, req.AudioURL, req.VideoURL)},
+		DownloadRequest{URL: req.VideoURL, Filename: "video-source", UserAgent: req.UserAgent, CookieHeader: httputil.CookieForSameHost(req.CookieHeader, req.VideoURL, req.AudioURL)},
+		DownloadRequest{URL: req.AudioURL, Filename: "audio-source", UserAgent: req.UserAgent, CookieHeader: httputil.CookieForSameHost(req.CookieHeader, req.AudioURL, req.VideoURL)},
 	)
 	if err != nil {
 		return nil, err

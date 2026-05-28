@@ -20,6 +20,11 @@ var ErrCoreSchemaUnavailable = errors.New("core database schema unavailable")
 
 const apiKeyRequiredSettingKey = "fetchmoona.api_key_required"
 
+const (
+	queryTimeoutRead  = 5 * time.Second
+	queryTimeoutWrite = 3 * time.Second
+)
+
 type Event struct {
 	RequestID         string
 	Channel           string
@@ -109,29 +114,13 @@ type RateLimitRule struct {
 	Active        bool
 }
 
-func NewService(ctx context.Context, dsn string) (UsageService, error) {
-	dsn = strings.TrimSpace(dsn)
-	if dsn == "" {
+func NewService(ctx context.Context, pool *pgxpool.Pool) (UsageService, error) {
+	if pool == nil {
 		return &nullService{}, nil
-	}
-
-	config, err := pgxpool.ParseConfig(dsn)
-	if err != nil {
-		return nil, fmt.Errorf("parse usage dsn: %w", err)
-	}
-
-	// Disable prepared statement caching for compatibility with Supabase's transaction-mode pooler.
-	// Prepared statements (SQLSTATE 42P05) are not supported in transaction mode.
-	config.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
-
-	pool, err := pgxpool.NewWithConfig(ctx, config)
-	if err != nil {
-		return nil, fmt.Errorf("create usage pool: %w", err)
 	}
 
 	svc := &Service{pool: pool, userRoles: make(map[string]cachedUserRole), stop: make(chan struct{})}
 	if err := svc.ensureSchema(ctx); err != nil {
-		pool.Close()
 		if errors.Is(err, ErrCoreSchemaUnavailable) {
 			return &nullService{}, nil
 		}
@@ -143,13 +132,12 @@ func NewService(ctx context.Context, dsn string) (UsageService, error) {
 }
 
 func (s *Service) Close() {
-	if s == nil || s.pool == nil {
+	if s == nil {
 		return
 	}
 	s.stopped.Do(func() {
 		close(s.stop)
 	})
-	s.pool.Close()
 }
 
 func (s *Service) Enabled() bool {
@@ -177,8 +165,11 @@ func (s *Service) ValidateAPIKey(ctx context.Context, rawKey string) (apiKeyID, 
 	hash := sha256.Sum256([]byte(key))
 	keyHash := hex.EncodeToString(hash[:])
 
+	readCtx, readCancel := context.WithTimeout(ctx, queryTimeoutRead)
+	defer readCancel()
+
 	row := s.pool.QueryRow(
-		ctx,
+		readCtx,
 		`SELECT id::text, COALESCE(user_id::text, '')
 		 FROM public.api_keys
 		 WHERE key_hash = $1
@@ -193,7 +184,10 @@ func (s *Service) ValidateAPIKey(ctx context.Context, rawKey string) (apiKeyID, 
 		return "", "", ErrInvalidAPIKey
 	}
 
-	_, _ = s.pool.Exec(ctx, `UPDATE public.api_keys SET last_used_at = now() WHERE id::text = $1`, apiKeyID)
+	writeCtx, writeCancel := context.WithTimeout(ctx, queryTimeoutWrite)
+	defer writeCancel()
+
+	_, _ = s.pool.Exec(writeCtx, `UPDATE public.api_keys SET last_used_at = now() WHERE id::text = $1`, apiKeyID)
 	return apiKeyID, ownerUserID, nil
 }
 
@@ -351,6 +345,9 @@ func (s *Service) cleanupExpiredRoles() {
 }
 
 func (s *Service) loadUserRateLimitRole(ctx context.Context, userID string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeoutRead)
+	defer cancel()
+
 	var roleRaw string
 	var tierRaw string
 	err := s.pool.QueryRow(
@@ -372,6 +369,9 @@ func (s *Service) loadUserRateLimitRole(ctx context.Context, userID string) (str
 }
 
 func (s *Service) loadAPIKeyRateLimitRole(ctx context.Context, apiKeyID string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeoutRead)
+	defer cancel()
+
 	var roleRaw string
 	var tierRaw string
 	err := s.pool.QueryRow(
@@ -413,6 +413,9 @@ func mapRoleTierToRateLimitRole(roleRaw, tierRaw string) string {
 }
 
 func (s *Service) loadRateLimitRules(ctx context.Context) ([]RateLimitRule, error) {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeoutRead)
+	defer cancel()
+
 	rows, err := s.pool.Query(ctx, `
 SELECT
 	'api',
@@ -477,6 +480,9 @@ func cloneRateLimitRules(input []RateLimitRule) []RateLimitRule {
 }
 
 func (s *Service) loadAPIKeyRequired(ctx context.Context) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeoutRead)
+	defer cancel()
+
 	var raw string
 	err := s.pool.QueryRow(ctx, `SELECT value #>> '{}' FROM public.system_config WHERE key = $1`, apiKeyRequiredSettingKey).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {

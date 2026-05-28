@@ -14,30 +14,32 @@ import (
 
 	botconfig "fetchmoona/internal/bot/config"
 	"fetchmoona/internal/bot/handlers"
-	"fetchmoona/internal/bot/middleware"
 	"fetchmoona/internal/bot/services"
-	"fetchmoona/internal/availability"
+	"fetchmoona/internal/database"
 	"fetchmoona/internal/usage"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 	tele "gopkg.in/telebot.v4"
 )
 
 var ErrPermanentStartFailure = errors.New("permanent bot startup failure")
 
 type Runtime struct {
-	cfg      *botconfig.Config
-	pool     *pgxpool.Pool
-	bot      *tele.Bot
-	userSvc  *services.UserService
-	session  services.BotSessionStore
-	dlSvc    *services.DownloadService
-	rateSvc  *services.RateLimitService
-	usageSvc usage.UsageService
-	statsSvc *services.StatsService
-	availSvc *availability.DBService
-	stopOnce sync.Once
+	cfg         *botconfig.Config
+	pool        *pgxpool.Pool
+	redisClient *redis.Client
+	bot         *tele.Bot
+	userSvc     *services.UserService
+	session     services.BotSessionStore
+	dlSvc       *services.DownloadService
+	rateSvc     *services.RateLimitService
+	workerPool  *services.BotWorkerPool
+	usageSvc    usage.UsageService
+	statsSvc    *services.StatsService
+	availSvc    *usage.AvailService
+	stopOnce    sync.Once
+	handlerWg   sync.WaitGroup
 }
 
 func Run(ctx context.Context, cfg *botconfig.Config) error {
@@ -55,43 +57,45 @@ func NewRuntime(ctx context.Context, cfg *botconfig.Config) (*Runtime, error) {
 		return nil, fmt.Errorf("%w: %v", ErrPermanentStartFailure, err)
 	}
 
-	dbConfig, err := pgxpool.ParseConfig(cfg.DatabaseURL)
+	pool, err := database.NewPool(ctx, cfg.DatabaseURL, database.PoolConfig{})
 	if err != nil {
-		return nil, fmt.Errorf("parse bot dsn: %w", err)
+		return nil, fmt.Errorf("%w: %v", ErrPermanentStartFailure, err)
 	}
 
-	// Disable prepared statement caching for compatibility with transaction-mode poolers.
-	dbConfig.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
-
-	pool, err := pgxpool.NewWithConfig(ctx, dbConfig)
-	if err != nil {
-		return nil, err
+	var redisClient *redis.Client
+	if strings.TrimSpace(cfg.BotRedisURL) != "" {
+		rc, redisErr := services.NewRedisClient(cfg.BotRedisURL)
+		if redisErr != nil {
+			slog.Warn("Failed to create shared Redis client, falling back to in-memory", "error", redisErr)
+		} else {
+			redisClient = rc
+		}
+	} else {
+		slog.Info("BOT_REDIS_URL not set, using in-memory fallback for bot services")
 	}
 
-	sessionStore, err := services.NewRedisBotSessionStore(cfg)
-	if err != nil {
-		pool.Close()
-		return nil, err
-	}
+	sessionStore := services.NewHybridBotSessionStoreWithClient(redisClient, nil, slog.Default())
 
 	rt := &Runtime{
-		cfg:      cfg,
-		pool:     pool,
-		session:  sessionStore,
-		userSvc:  services.NewUserService(pool, sessionStore),
-		dlSvc:    services.NewDownloadService(cfg),
-		statsSvc: services.NewStatsService(pool),
+		cfg:         cfg,
+		pool:        pool,
+		redisClient: redisClient,
+		session:     sessionStore,
+		userSvc:     services.NewUserService(pool, sessionStore),
+		dlSvc:       services.NewDownloadService(cfg),
+		workerPool:  services.NewBotWorkerPool(cfg.MaxConcurrentDownloads),
+		statsSvc:    services.NewStatsService(pool),
 	}
-	usageSvc, usageErr := usage.NewService(ctx, cfg.DatabaseURL)
+	usageSvc, usageErr := usage.NewService(ctx, pool)
 	if usageErr != nil {
 		pool.Close()
 		_ = sessionStore.Close()
 		return nil, usageErr
 	}
 	rt.usageSvc = usageSvc
-	rt.rateSvc = services.NewRateLimitService(cfg, usageSvc)
+	rt.rateSvc = services.NewRateLimitService(redisClient, usageSvc)
 	if usageSvc.Enabled() {
-		rt.availSvc = availability.NewDBService(usageSvc.Pool(), 15*time.Second)
+		rt.availSvc = usage.NewAvailService(usageSvc.Pool(), 15*time.Second)
 	}
 
 	b, err := tele.NewBot(tele.Settings{
@@ -108,7 +112,6 @@ func NewRuntime(ctx context.Context, cfg *botconfig.Config) (*Runtime, error) {
 		},
 	})
 	if err != nil {
-		usageSvc.Close()
 		pool.Close()
 		if isPermanentTelegramStartupError(err) {
 			return nil, fmt.Errorf("%w: %v", ErrPermanentStartFailure, err)
@@ -122,11 +125,11 @@ func NewRuntime(ctx context.Context, cfg *botconfig.Config) (*Runtime, error) {
 }
 
 func (r *Runtime) registerHandlers() {
-	authMw := middleware.NewAuth(r.cfg, r.userSvc)
+	authMw := handlers.NewAuth(r.cfg, r.userSvc)
 	if r.availSvc != nil {
 		authMw = authMw.WithAvailability(r.availSvc)
 	}
-	loggerMw := middleware.Logging
+	loggerMw := handlers.Logging
 
 	r.bot.Handle("/start", loggerMw(authMw.Wrap(handlers.StartHandler(r.userSvc))))
 	r.bot.Handle("/help", loggerMw(authMw.Wrap(handlers.HelpHandler)))
@@ -139,9 +142,9 @@ func (r *Runtime) registerHandlers() {
 	r.bot.Handle("/unban", loggerMw(authMw.Wrap(handlers.UnbanHandler(r.cfg, r.userSvc))))
 	r.bot.Handle("/broadcast", loggerMw(authMw.Wrap(handlers.BroadcastHandler(r.cfg, r.userSvc))))
 
-	r.bot.Handle(tele.OnCallback, loggerMw(authMw.Wrap(handlers.CallbackHandler(r.userSvc, r.dlSvc, r.rateSvc))))
-	r.bot.Handle(tele.OnQuery, loggerMw(handlers.InlineHandler(r.dlSvc)))
-	r.bot.Handle(tele.OnText, loggerMw(authMw.Wrap(handlers.DownloadHandler(r.userSvc, r.dlSvc, r.rateSvc))))
+	r.bot.Handle(tele.OnCallback, loggerMw(authMw.Wrap(r.handlerDrainWrap(handlers.CallbackHandler(r.userSvc, r.dlSvc, r.rateSvc, r.workerPool)))))
+	r.bot.Handle(tele.OnQuery, loggerMw(r.handlerDrainWrap(handlers.InlineHandler(r.dlSvc))))
+	r.bot.Handle(tele.OnText, loggerMw(authMw.Wrap(r.handlerDrainWrap(handlers.DownloadHandler(r.userSvc, r.dlSvc, r.rateSvc, r.workerPool)))))
 }
 
 func (r *Runtime) StartPolling(ctx context.Context) error {
@@ -230,7 +233,11 @@ func (r *Runtime) Stop() {
 }
 
 func (r *Runtime) Close() {
+	slog.Info("bot_shutdown_started")
 	r.Stop()
+	slog.Info("bot_draining_handlers")
+	r.WaitForDrain(30 * time.Second)
+	slog.Info("bot_drain_complete")
 	if r.usageSvc != nil {
 		r.usageSvc.Close()
 	}
@@ -239,6 +246,32 @@ func (r *Runtime) Close() {
 	}
 	if r.session != nil {
 		_ = r.session.Close()
+	}
+	if r.redisClient != nil {
+		_ = r.redisClient.Close()
+	}
+	slog.Info("bot_shutdown_complete")
+}
+
+func (r *Runtime) WaitForDrain(timeout time.Duration) error {
+	done := make(chan struct{})
+	go func() {
+		r.handlerWg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-time.After(timeout):
+		return fmt.Errorf("bot handler drain timed out after %s", timeout)
+	}
+}
+
+func (r *Runtime) handlerDrainWrap(next tele.HandlerFunc) tele.HandlerFunc {
+	return func(c tele.Context) error {
+		r.handlerWg.Add(1)
+		defer r.handlerWg.Done()
+		return next(c)
 	}
 }
 

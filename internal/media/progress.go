@@ -4,7 +4,7 @@ import (
 	"context"
 
 	"fetchmoona/internal/extract"
-	"fetchmoona/internal/netutil"
+	"fetchmoona/internal/httputil"
 	runtime "fetchmoona/internal/runtime"
 	"fetchmoona/internal/storage"
 	"os"
@@ -30,7 +30,7 @@ func (s *Merger) downloadCandidate(ctx context.Context, pageURL, outputBase stri
 		URL:          candidate.URL,
 		Filename:     filepath.Base(outputBase),
 		UserAgent:    req.UserAgent,
-		CookieHeader: netutil.CookieForSameHost(req.CookieHeader, pageURL, candidate.URL),
+		CookieHeader: httputil.CookieForSameHost(req.CookieHeader, pageURL, candidate.URL),
 		Referer:      candidate.Referer,
 		Origin:       candidate.Origin,
 		TempRoot:     filepath.Dir(outputBase),
@@ -46,7 +46,7 @@ func (s *Merger) preflightCandidate(ctx context.Context, candidate *Candidate, r
 	if candidate == nil || s.downloader == nil || !s.shouldUseDirectCandidate(candidate) {
 		return nil
 	}
-	_, err := s.downloader.Preflight(ctx, DownloadRequest{URL: candidate.URL, Filename: "preflight", UserAgent: req.UserAgent, CookieHeader: netutil.CookieForSameHost(req.CookieHeader, req.URL, candidate.URL), Referer: candidate.Referer, Origin: candidate.Origin})
+	_, err := s.downloader.Preflight(ctx, DownloadRequest{URL: candidate.URL, Filename: "preflight", UserAgent: req.UserAgent, CookieHeader: httputil.CookieForSameHost(req.CookieHeader, req.URL, candidate.URL), Referer: candidate.Referer, Origin: candidate.Origin})
 	return err
 }
 

@@ -1,6 +1,6 @@
 # Fetchmoona
 
-[![Version](https://img.shields.io/badge/version-2.3.0-blue)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.4.0-blue)](./CHANGELOG.md)
 [![Go](https://img.shields.io/badge/Go-1.21+-00ADD8?logo=go)](https://go.dev/)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](./LICENSE)
 
@@ -11,10 +11,13 @@ Fetchmoona is a Go service for extracting media metadata and producing downloada
 - native-first extraction for owned platforms like Twitter/X
 - universal extraction and source selection through `yt-dlp`
 - synchronous `download`, `convert`, and `merge` endpoints, with `/download` as the primary smart artifact endpoint
-- asynchronous jobs with persisted manifests and artifact fetch endpoints used as the follow-up path when `/download` returns `202`
+- asynchronous jobs with priority queue, deduplication, persisted manifests, and artifact fetch endpoints
 - split route security: `/api/v1/*` stays anonymous by default, but switches to DB-backed `X-API-Key` enforcement when `public.system_config['fetchmoona.api_key_required']` is true; `/api/v1/web/*` stays HMAC-protected for trusted DownAria web traffic
 - optional single-binary mode: the main `fetchmoona` process can also run the Telegram bot in the same container/process
+- per-platform circuit breaker protection for external API calls
+- hybrid Redis with automatic in-memory fallback for rate limiting, nonce store, and bot sessions
 - structured error model, health reporting, and runtime safeguards
+- graceful shutdown with connection draining
 - pretty terminal logging mode with startup banner for interactive runs
 - Unicode-safe filenames and attachment headers with ASCII fallback
 
@@ -22,15 +25,21 @@ Fetchmoona is a Go service for extracting media metadata and producing downloada
 
 ```text
 internal/
-├── api/
-├── auth/
-├── config/
-├── extract/
-├── logging/
-├── media/
-├── outbound/
-├── platform/
-└── storage/
+├── api/           # HTTP handlers, envelopes, health, async job routing
+├── bot/           # Telegram bot handlers, services, config, models, i18n
+├── botapp/        # Bot runtime wiring, webhook/polling, graceful shutdown
+├── config/        # Server config loading from env vars
+├── database/      # Shared pgxpool factory
+├── extract/       # Shared extract pipeline, normalization, cache
+├── httputil/      # HTTP client helpers, URL utilities, size probing
+├── logging/       # Structured logging setup
+├── media/         # Download, select, merge, convert orchestration
+├── outbound/      # SSRF guard and outbound HTTP client
+├── platform/      # Native/generic extractors with circuit breaker
+├── requestctx/    # Request-scoped context values
+├── runtime/       # Temp root, stats path, process env helpers
+├── storage/       # Jobs, artifacts, priority queue
+└── usage/         # DB-backed usage, API keys, rate limits, availability
 ```
 
 ## Run
@@ -83,10 +92,8 @@ go run ./cmd/fetchmoona
 - when `DATABASE_URL` is configured and the core backend tables are present, Fetchmoona also validates API keys from `public.api_keys`, loads DB-backed route limits from `public.rate_limit_rules`, and records usage analytics into `public.events` plus `public.daily_stats`
 - when the Telegram bot is enabled, it uses the same `DATABASE_URL` for bot user/referral/event tables
 - Telegram bot-only DB flows use `public.users`, `public.referral_codes`, `public.referral_redemptions`, and `public.events`
-- Telegram bot download-choice sessions are stored in Redis via `BOT_REDIS_URL`, not in `public.bot_sessions`
-- the Telegram bot uses webhook mode in production when `TELEGRAM_WEBHOOK_URL` is configured, and falls back to long polling elsewhere
-- webhook requests can be protected with `TELEGRAM_WEBHOOK_SECRET` via `X-Telegram-Bot-Api-Secret-Token`
-- `BOT_REDIS_URL` backs bot sessions and should include auth in the Redis URI when required
+- Telegram bot download-choice sessions are stored in Redis via `BOT_REDIS_URL` with automatic in-memory LRU fallback when Redis is unavailable
+- `BOT_REDIS_URL` backs bot sessions and rate limiting via a single shared go-redis client; `UPSTASH_REDIS_REST_URL`/`UPSTASH_REDIS_REST_TOKEN` are no longer used
 
 ## Database Ownership
 

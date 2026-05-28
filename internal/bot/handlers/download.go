@@ -4,13 +4,14 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"sort"
 	"strings"
 	"time"
 
-	"fetchmoona/internal/bot/ctxkey"
+	"fetchmoona/internal/bot/models"
 	"fetchmoona/internal/bot/i18n"
 	"fetchmoona/internal/bot/services"
 	"fetchmoona/internal/extract"
@@ -20,7 +21,7 @@ import (
 
 var urlRegex = regexp.MustCompile(`https?://[^\s]+`)
 
-func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadService, rateSvc *services.RateLimitService) tele.HandlerFunc {
+func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadService, rateSvc *services.RateLimitService, workerPool *services.BotWorkerPool) tele.HandlerFunc {
 	return func(c tele.Context) error {
 		if c.Message() == nil || c.Text() == "" {
 			return nil
@@ -32,123 +33,130 @@ func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 		}
 
 		lang := i18n.DetectLang(c.Sender())
-		user, ok := ctxkey.UserFromCtx(c)
+		user, ok := models.UserFromCtx(c)
 		if !ok {
 			return nil
 		}
-		workCtx, workCancel := context.WithTimeout(context.Background(), 6*time.Minute)
+		workCtx, workCancel := context.WithTimeout(context.Background(), workTimeout)
 		defer workCancel()
+
+		if err := workerPool.Acquire(workCtx); err != nil {
+			return c.Send(i18n.T(lang, "server_busy"))
+		}
+		poolReleased := false
+		releasePool := func() {
+			if !poolReleased {
+				poolReleased = true
+				workerPool.Release()
+			}
+		}
+		defer releasePool()
+
 		if services.IsTelegramServiceBlocked(workCtx, userSvc.DB()) {
-			return c.Send("Telegram service is temporarily in maintenance mode.")
+			return c.Send(i18n.T(lang, "maintenance_mode"))
 		}
 
 		allowed, _, err := rateSvc.Check(workCtx, user.TelegramID, user.Plan)
 		if err == nil && !allowed {
 			return c.Send(i18n.T(lang, "limit_reached"))
 		}
+
+		msg, _ := c.Bot().Send(c.Chat(), i18n.T(lang, "extracting"))
+		if msg != nil {
+			_, _ = c.Bot().Edit(msg, progressText(i18n.T(lang, "extracting_source"), 2, 8))
+		}
+
+		var media *services.Media
+		err = retryWithProgress(retryInput{
+			ctx: workCtx, bot: c.Bot(), msg: msg, lang: lang,
+			label: i18n.T(lang, "extracting_source"),
+			cfg:   services.DefaultRetryConfig(),
+			fn: func() error {
+				extractCtx, cancel := context.WithTimeout(workCtx, extractTimeout)
+				defer cancel()
+				var extractErr error
+				media, extractErr = dlSvc.Extract(extractCtx, url)
+				return extractErr
+			},
+		})
+		if err != nil {
+			if msg != nil {
+				_, _ = c.Bot().Edit(msg, i18n.T(lang, "download_failed", err.Error()))
+			}
+			return nil
+		}
+
 		if err := rateSvc.DelayForPlan(workCtx, user.Plan); err != nil {
 			return err
 		}
 
-		msg, err := c.Bot().Send(c.Chat(), i18n.T(lang, "extracting"))
-		if err != nil {
-			return err
-		}
-		_, _ = c.Bot().Edit(msg, progressText(i18n.T(lang, "extracting_source"), 2, 8))
-
-		extractCtx, cancel := context.WithTimeout(workCtx, 30*time.Second)
-		defer cancel()
-
-		media, err := dlSvc.Extract(extractCtx, url)
-		if err != nil {
-			_, _ = c.Bot().Edit(msg, i18n.T(lang, "download_failed", err.Error()))
-			_ = dlSvc.RecordDownload(workCtx, userSvc, user.ID, "unknown", url, 0, false, map[string]any{
-				"telegram_id": user.TelegramID,
-				"plan":        user.Plan,
-			})
-			return nil
-		}
-		webFallbackURL := dlSvc.BuildDownAriaFallbackURL(url)
 		if !dlSvc.SupportsTelegramDirect(media) {
-			markup := buildOversizeMarkup(lang, webFallbackURL, url)
-			_ = c.Delete()
-			_ = sendOversizeFallbackCard(c, media, markup)
-			_ = c.Bot().Delete(msg)
-			_ = dlSvc.RecordDownload(workCtx, userSvc, user.ID, media.Platform, url, 0, false, map[string]any{
-				"telegram_id": user.TelegramID,
-				"plan":        user.Plan,
-				"is_album":    dlSvc.SupportsAlbum(media),
-			})
+			releasePool()
+			sendOversizeAndCleanup(fallbackInput{c: c, dlSvc: dlSvc, lang: lang, media: media, url: url, msg: msg})
 			return nil
 		}
 
 		if len(media.Formats) == 0 && !dlSvc.SupportsAlbum(media) {
-			_, _ = c.Bot().Edit(msg, i18n.T(lang, "no_formats"))
-			_ = dlSvc.RecordDownload(workCtx, userSvc, user.ID, media.Platform, url, 0, false, map[string]any{
-				"telegram_id": user.TelegramID,
-				"plan":        user.Plan,
-			})
+			if msg != nil {
+				_, _ = c.Bot().Edit(msg, i18n.T(lang, "no_formats"))
+			}
 			return nil
 		}
-		_, _ = c.Bot().Edit(msg, progressText(i18n.T(lang, "resolving_media"), 5, 8))
+		if msg != nil {
+			_, _ = c.Bot().Edit(msg, progressText(i18n.T(lang, "resolving_media"), 5, 8))
+		}
 
+		webFallbackURL := dlSvc.BuildDownAriaFallbackURL(url)
 		availableQualities := dlSvc.AvailableQualities(media)
 		primary, alternates := choosePrimaryAndAlternates(media.Formats, availableQualities)
 		if strings.TrimSpace(primary.URL) == "" {
 			primary, _ = choosePrimaryFormat(media)
 		}
-		prepareCtx, prepareCancel := context.WithTimeout(workCtx, 5*time.Minute)
-		defer prepareCancel()
 
 		if dlSvc.SupportsAlbum(media) {
 			if albumExceedsKnownUploadLimit(dlSvc, media, primary.Quality) {
-				markup := buildOversizeMarkup(lang, webFallbackURL, url)
-				_ = c.Delete()
-				_ = sendOversizeFallbackCard(c, media, markup)
-				_ = c.Bot().Delete(msg)
-				_ = dlSvc.RecordDownload(workCtx, userSvc, user.ID, media.Platform, url, 0, false, map[string]any{
-					"telegram_id": user.TelegramID,
-					"plan":        user.Plan,
-					"is_album":    true,
-				})
+				releasePool()
+				sendOversizeAndCleanup(fallbackInput{c: c, dlSvc: dlSvc, lang: lang, media: media, url: url, msg: msg})
 				return nil
 			}
 
-			album, err := dlSvc.PrepareAlbum(prepareCtx, media, primary.Quality, url)
+			var album *services.PreparedAlbum
+			err = retryWithProgress(retryInput{
+				ctx: workCtx, bot: c.Bot(), msg: msg, lang: lang,
+				label: i18n.T(lang, "resolving_media"),
+				cfg:   services.DefaultRetryConfig(),
+				fn: func() error {
+					albumPrepareCtx, albumPrepareCancel := context.WithTimeout(workCtx, prepareTimeout)
+					defer albumPrepareCancel()
+					var albumErr error
+					album, albumErr = dlSvc.PrepareAlbum(albumPrepareCtx, media, primary.Quality, url)
+					return albumErr
+				},
+			})
 			if err != nil {
-				_, _ = c.Bot().Edit(msg, i18n.T(lang, "download_failed", err.Error()))
-				_ = dlSvc.RecordDownload(workCtx, userSvc, user.ID, media.Platform, url, 0, false, map[string]any{
-					"telegram_id": user.TelegramID,
-					"plan":        user.Plan,
-					"is_album":    true,
-				})
+				if msg != nil {
+					_, _ = c.Bot().Edit(msg, i18n.T(lang, "download_failed", err.Error()))
+				}
 				return nil
 			}
 			defer dlSvc.CleanupPreparedAlbum(album)
-			_, _ = c.Bot().Edit(msg, progressText(i18n.T(lang, "sending_hd"), 8, 8))
+			if msg != nil {
+				_, _ = c.Bot().Edit(msg, progressText(i18n.T(lang, "sending_hd"), 8, 8))
+			}
 
 			if album == nil || !dlSvc.EvaluateAlbumPolicy(album.TotalBytes, album.Items).AllowUpload {
-				markup := buildOversizeMarkup(lang, webFallbackURL, url)
-				_ = c.Delete()
-				_ = sendOversizeFallbackCard(c, media, markup)
-				_ = c.Bot().Delete(msg)
-				_ = dlSvc.RecordDownload(workCtx, userSvc, user.ID, media.Platform, url, 0, false, map[string]any{
-					"telegram_id": user.TelegramID,
-					"plan":        user.Plan,
-					"is_album":    true,
-				})
+				releasePool()
+				sendOversizeAndCleanup(fallbackInput{c: c, dlSvc: dlSvc, lang: lang, media: media, url: url, msg: msg})
 				return nil
 			}
 
 			var finalMarkup *tele.ReplyMarkup
+			releasePool()
 			_ = c.Delete()
-			success, sendErr := sendPreparedAlbum(c, media, album, finalMarkup)
-			_ = c.Bot().Delete(msg)
-			_ = dlSvc.RecordDownload(workCtx, userSvc, user.ID, media.Platform, url, album.TotalBytes, success, map[string]any{
-				"telegram_id": user.TelegramID,
-				"plan":        user.Plan,
-				"is_album":    true,
-			})
+			_, sendErr := sendPreparedAlbum(c, media, album, finalMarkup)
+			if msg != nil {
+				_ = c.Bot().Delete(msg)
+			}
 			if sendErr != nil {
 				return c.Send(i18n.T(lang, "send_file_failed"))
 			}
@@ -156,51 +164,49 @@ func DownloadHandler(userSvc *services.UserService, dlSvc *services.DownloadServ
 		}
 
 		if exceedsKnownUploadLimit(dlSvc, primary) {
-			markup := buildOversizeMarkup(lang, webFallbackURL, url)
-			_ = c.Delete()
-			_ = sendOversizeFallbackCard(c, media, markup)
-			_ = c.Bot().Delete(msg)
-			_ = dlSvc.RecordDownload(workCtx, userSvc, user.ID, media.Platform, url, 0, false, map[string]any{
-				"telegram_id": user.TelegramID,
-				"plan":        user.Plan,
-			})
+			releasePool()
+			sendOversizeAndCleanup(fallbackInput{c: c, dlSvc: dlSvc, lang: lang, media: media, url: url, msg: msg})
 			return nil
 		}
 
-		prepared, err := dlSvc.PrepareDownload(prepareCtx, media, primary, url)
+		var prepared *services.PreparedDownload
+		err = retryWithProgress(retryInput{
+			ctx: workCtx, bot: c.Bot(), msg: msg, lang: lang,
+			label: i18n.T(lang, "resolving_media"),
+			cfg:   services.DefaultRetryConfig(),
+			fn: func() error {
+				dlPrepareCtx, dlPrepareCancel := context.WithTimeout(workCtx, prepareTimeout)
+				defer dlPrepareCancel()
+				var dlErr error
+				prepared, dlErr = dlSvc.PrepareDownload(dlPrepareCtx, media, primary, url)
+				return dlErr
+			},
+		})
 		if err != nil {
-			_, _ = c.Bot().Edit(msg, i18n.T(lang, "download_failed", err.Error()))
-			_ = dlSvc.RecordDownload(workCtx, userSvc, user.ID, media.Platform, url, 0, false, map[string]any{
-				"telegram_id": user.TelegramID,
-				"plan":        user.Plan,
-			})
+			if msg != nil {
+				_, _ = c.Bot().Edit(msg, i18n.T(lang, "download_failed", err.Error()))
+			}
 			return nil
 		}
 		defer dlSvc.CleanupPreparedDownload(prepared)
-		_, _ = c.Bot().Edit(msg, progressText(i18n.T(lang, "sending_hd"), 8, 8))
+		if msg != nil {
+			_, _ = c.Bot().Edit(msg, progressText(i18n.T(lang, "sending_hd"), 8, 8))
+		}
 
 		if prepared == nil || !dlSvc.EvaluateSendPolicy(prepared.SizeBytes).AllowUpload {
-			markup := buildOversizeMarkup(lang, webFallbackURL, url)
-			_ = c.Delete()
-			_ = sendOversizeFallbackCard(c, media, markup)
-			_ = c.Bot().Delete(msg)
-			_ = dlSvc.RecordDownload(workCtx, userSvc, user.ID, media.Platform, url, 0, false, map[string]any{
-				"telegram_id": user.TelegramID,
-				"plan":        user.Plan,
-			})
+			releasePool()
+			sendOversizeAndCleanup(fallbackInput{c: c, dlSvc: dlSvc, lang: lang, media: media, url: url, msg: msg})
 			return nil
 		}
 
 		finalMarkup := buildResultMarkup(lang, userSvc, user.TelegramID, media, alternates, webFallbackURL, url)
 
+		releasePool()
 		_ = c.Delete()
-		success, sendErr := sendPreparedMedia(c, media, prepared, finalMarkup)
-		_ = c.Bot().Delete(msg)
-		_ = dlSvc.RecordDownload(workCtx, userSvc, user.ID, media.Platform, url, prepared.SizeBytes, success, map[string]any{
-			"telegram_id": user.TelegramID,
-			"plan":        user.Plan,
-			"quality":     primary.Quality,
-		})
+		_, sendErr := sendPreparedMedia(c, media, prepared, finalMarkup)
+		if msg != nil {
+			_ = c.Bot().Delete(msg)
+		}
 		if sendErr != nil {
 			return c.Send(i18n.T(lang, "send_file_failed"))
 		}
@@ -313,7 +319,7 @@ func chooseItemFormatForQuality(formats []services.Format, quality string) (serv
 	}
 	best := formats[0]
 	for _, format := range formats[1:] {
-		if qualityScore(format.Quality) > qualityScore(best.Quality) {
+		if services.QualityScore(format.Quality) > services.QualityScore(best.Quality) {
 			best = format
 		}
 	}
@@ -336,7 +342,7 @@ func choosePrimaryAndAlternates(formats []services.Format, allQualities []string
 		ordered = append(ordered, services.Format{Quality: allQualities[0]})
 	}
 	sort.SliceStable(ordered, func(i, j int) bool {
-		return qualityScore(ordered[i].Quality) > qualityScore(ordered[j].Quality)
+		return services.QualityScore(ordered[i].Quality) > services.QualityScore(ordered[j].Quality)
 	})
 	primary := ordered[0]
 	alternates := make([]services.Format, 0, len(ordered)-1)
@@ -375,7 +381,7 @@ func choosePrimaryFormat(media *services.Media) (services.Format, bool) {
 		if !ok {
 			continue
 		}
-		if !found || qualityScore(candidate.Quality) > qualityScore(best.Quality) {
+		if !found || services.QualityScore(candidate.Quality) > services.QualityScore(best.Quality) {
 			best = candidate
 			found = true
 		}
@@ -389,57 +395,37 @@ func chooseBestItemFormat(formats []services.Format) (services.Format, bool) {
 	}
 	best := formats[0]
 	for _, f := range formats[1:] {
-		if qualityScore(f.Quality) > qualityScore(best.Quality) {
+		if services.QualityScore(f.Quality) > services.QualityScore(best.Quality) {
 			best = f
 		}
 	}
 	return best, true
 }
 
-func qualityScore(quality string) int {
-	quality = strings.ToLower(strings.TrimSpace(quality))
-	if quality == "" {
-		return 0
-	}
-	if strings.Contains(quality, "audio") || strings.Contains(quality, "mp3") {
-		return -1
-	}
-	var score int
-	for _, r := range quality {
-		if r >= '0' && r <= '9' {
-			score = score*10 + int(r-'0')
-		}
-	}
-	if score > 0 {
-		return score
-	}
-	if strings.Contains(quality, "hd") {
-		return 720
-	}
-	if strings.Contains(quality, "sd") {
-		return 480
-	}
-	if strings.Contains(quality, "kbps") {
-		return 1
-	}
-	return 1
-}
+
 
 func buildResultMarkup(lang i18n.Lang, userSvc *services.UserService, telegramID int64, media *services.Media, formats []services.Format, webURL string, sourceURL string) *tele.ReplyMarkup {
 	markup := &tele.ReplyMarkup{}
 	rows := make([]tele.Row, 0, len(formats)+1)
+
+	var mediaJSON []byte
+	if media != nil {
+		mediaJSON, _ = json.Marshal(media)
+	}
+
 	for _, format := range formats {
 		token := newCallbackToken()
 		choice := services.DownloadChoice{
 			URL:       sourceURL,
 			Quality:   format.Quality,
 			DirectURL: format.URL,
+			MediaJSON: mediaJSON,
 		}
 		if media != nil {
 			choice.Platform = strings.TrimSpace(media.Platform)
 			choice.Title = strings.TrimSpace(media.Title)
 		}
-		if err := userSvc.SaveDownloadChoice(context.Background(), telegramID, token, choice, 30*time.Minute); err != nil {
+		if err := userSvc.SaveDownloadChoice(context.Background(), telegramID, token, choice, downloadChoiceTTL); err != nil {
 			continue
 		}
 		size := format.Size
@@ -489,7 +475,7 @@ func buildOversizeMarkup(lang i18n.Lang, webURL string, sourceURL string) *tele.
 	return buildOriginOnlyMarkup(lang, sourceURL)
 }
 
-func sendOversizeFallbackCard(c tele.Context, media *services.Media, markup *tele.ReplyMarkup) error {
+func sendOversizeFallbackCard(c tele.Context, lang i18n.Lang, media *services.Media, markup *tele.ReplyMarkup) error {
 	thumbnail := ""
 	if media != nil {
 		thumbnail = strings.TrimSpace(media.ThumbnailURL)
@@ -503,7 +489,7 @@ func sendOversizeFallbackCard(c tele.Context, media *services.Media, markup *tel
 		}
 	}
 
-	caption := buildOversizeCaption(media)
+	caption := buildOversizeCaption(lang, media)
 	if thumbnail != "" {
 		_, err := c.Bot().Send(c.Chat(), &tele.Photo{File: tele.FromURL(thumbnail), Caption: caption}, &tele.SendOptions{ParseMode: tele.ModeHTML}, markup)
 		if err == nil {
@@ -514,7 +500,7 @@ func sendOversizeFallbackCard(c tele.Context, media *services.Media, markup *tel
 	return err
 }
 
-func buildOversizeCaption(media *services.Media) string {
+func buildOversizeCaption(lang i18n.Lang, media *services.Media) string {
 	title := "Media"
 	author := ""
 	if media != nil {
@@ -524,7 +510,7 @@ func buildOversizeCaption(media *services.Media) string {
 		author = extract.FirstNonEmpty(string(media.Username), string(media.Author), string(media.Uploader), string(media.Channel))
 	}
 	title = htmlEscape(title)
-	warning := "⚠️ Direct download not available. Continue download at Downaria."
+	warning := i18n.T(lang, "oversize_fallback")
 	if strings.TrimSpace(author) == "" {
 		return fmt.Sprintf("<blockquote>%s</blockquote>\n%s", title, warning)
 	}

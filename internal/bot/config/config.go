@@ -21,10 +21,8 @@ type Config struct {
 	BotUserAgent string
 	Env          string
 
-	DatabaseURL       string
-	BotRedisURL       string
-	UpstashRedisURL   string
-	UpstashRedisToken string
+	DatabaseURL string
+	BotRedisURL string
 
 	DownAriaURL   string
 	FetchmoonaURL string
@@ -32,10 +30,11 @@ type Config struct {
 	WebhookURL    string
 	WebhookSecret string
 
-	MaxFileSize     int64
-	WebhookMaxBytes int64
-	DownloadTimeout time.Duration
-	SessionTTL      time.Duration
+	MaxFileSize            int64
+	WebhookMaxBytes        int64
+	MaxConcurrentDownloads int
+	DownloadTimeout        time.Duration
+	SessionTTL             time.Duration
 }
 
 type DeliveryMode string
@@ -54,17 +53,16 @@ func Load() (*Config, error) {
 		Env:               strings.TrimSpace(os.Getenv("ENV")),
 		DatabaseURL:       os.Getenv("DATABASE_URL"),
 		BotRedisURL:       strings.TrimSpace(os.Getenv("BOT_REDIS_URL")),
-		UpstashRedisURL:   strings.TrimSpace(os.Getenv("UPSTASH_REDIS_REST_URL")),
-		UpstashRedisToken: strings.TrimSpace(os.Getenv("UPSTASH_REDIS_REST_TOKEN")),
 		DownAriaURL:       strings.TrimSpace(getEnvOrDefault("DOWNARIA_WEB_URL", "https://downaria.vercel.app")),
 		FetchmoonaURL:     getEnvOrDefault("FETCHMOONA_API_URL", "http://localhost:8080/api/v1"),
 		FetchmoonaKey:     os.Getenv("FETCHMOONA_API_KEY"),
 		WebhookURL:        strings.TrimSpace(os.Getenv("TELEGRAM_WEBHOOK_URL")),
 		WebhookSecret:     strings.TrimSpace(os.Getenv("TELEGRAM_WEBHOOK_SECRET")),
 		MaxFileSize:       clampTelegramUploadLimit(getEnvInt64("BOT_MAX_FILE_SIZE_MB", 40) * 1024 * 1024),
-		WebhookMaxBytes:   getEnvInt64("TELEGRAM_WEBHOOK_MAX_BYTES", 5*1024*1024),
-		DownloadTimeout:   getEnvDuration("BOT_DOWNLOAD_TIMEOUT", 300*time.Second),
-		SessionTTL:        getEnvDuration("BOT_SESSION_TTL", 30*time.Minute),
+		WebhookMaxBytes:        getEnvInt64("TELEGRAM_WEBHOOK_MAX_BYTES", 5*1024*1024),
+		MaxConcurrentDownloads: getEnvInt("BOT_MAX_CONCURRENT_DOWNLOADS", 5),
+		DownloadTimeout:        getEnvDuration("BOT_DOWNLOAD_TIMEOUT", 300*time.Second),
+		SessionTTL:             getEnvDuration("BOT_SESSION_TTL", 30*time.Minute),
 	}
 
 	adminIDsStr := os.Getenv("TELEGRAM_ADMIN_IDS")
@@ -122,9 +120,7 @@ func (c *Config) ValidateBotRuntime() error {
 	if strings.TrimSpace(c.DatabaseURL) == "" {
 		return fmt.Errorf("DATABASE_URL is required for telegram bot runtime")
 	}
-	if strings.TrimSpace(c.BotRedisURL) == "" {
-		return fmt.Errorf("BOT_REDIS_URL is required for telegram bot session storage")
-	}
+	// BOT_REDIS_URL is optional; bot will use in-memory fallback if not set.
 	if c.DeliveryMode() == DeliveryModeWebhook {
 		if c.WebhookURL == "" {
 			return fmt.Errorf("TELEGRAM_WEBHOOK_URL is required for webhook bot runtime")
@@ -191,6 +187,15 @@ func normalizeUsername(username string) string {
 func getEnvInt64(key string, def int64) int64 {
 	if v := os.Getenv(key); v != "" {
 		if i, err := strconv.ParseInt(v, 10, 64); err == nil {
+			return i
+		}
+	}
+	return def
+}
+
+func getEnvInt(key string, def int) int {
+	if v := os.Getenv(key); v != "" {
+		if i, err := strconv.Atoi(v); err == nil {
 			return i
 		}
 	}

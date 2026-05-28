@@ -1,14 +1,14 @@
-package middleware
+package handlers
 
 import (
 	"context"
 	"log/slog"
 
 	botconfig "fetchmoona/internal/bot/config"
-	"fetchmoona/internal/bot/ctxkey"
 	"fetchmoona/internal/bot/i18n"
+	"fetchmoona/internal/bot/models"
 	"fetchmoona/internal/bot/services"
-	"fetchmoona/internal/availability"
+	"fetchmoona/internal/usage"
 
 	tele "gopkg.in/telebot.v4"
 )
@@ -17,7 +17,7 @@ type Auth struct {
 	cfg      *botconfig.Config
 	userSvc  *services.UserService
 	rateSvc  *services.RateLimitService
-	availSvc availability.ServiceReader
+	availSvc usage.ServiceReader
 }
 
 func NewAuth(cfg *botconfig.Config, userSvc *services.UserService) *Auth {
@@ -29,7 +29,7 @@ func (a *Auth) WithRateLimit(rateSvc *services.RateLimitService) *Auth {
 	return a
 }
 
-func (a *Auth) WithAvailability(svc availability.ServiceReader) *Auth {
+func (a *Auth) WithAvailability(svc usage.ServiceReader) *Auth {
 	a.availSvc = svc
 	return a
 }
@@ -55,7 +55,7 @@ func (a *Auth) Wrap(handler tele.HandlerFunc) tele.HandlerFunc {
 		isAdminUser := a.cfg != nil && a.cfg.IsAdmin(telegramID, username)
 		if !isAdminUser && a.availSvc != nil {
 			state := a.availSvc.Current(context.Background())
-			if state.Mode == availability.ModeMaintenance {
+			if state.Mode == usage.ModeMaintenance {
 				_, _ = c.Bot().Send(&tele.Chat{ID: chatID}, i18n.T(lang, "maintenance_mode"))
 				return nil
 			}
@@ -83,7 +83,7 @@ func (a *Auth) Wrap(handler tele.HandlerFunc) tele.HandlerFunc {
 			return err
 		}
 
-		ctxkey.WithUser(c, user)
+		models.WithUser(c, user)
 
 		return handler(c)
 	}

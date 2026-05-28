@@ -1,6 +1,6 @@
 # Fetchmoona Agent Guide
 
-This file is for coding agents working in this repository. (v2.3.0)
+This file is for coding agents working in this repository. (v2.4.0)
 It captures the project's build/test commands, API intent, and coding style.
 
 ## Project Summary
@@ -22,15 +22,21 @@ It captures the project's build/test commands, API intent, and coding style.
 - `cmd/fetchmoona/` can run backend-only or backend + Telegram bot in one process.
 - `cmd/bot/` - standalone helper entrypoint for debugging or intentionally separate bot deployments.
 - `internal/api/` - HTTP handlers, envelopes, validation, health, async job routing.
-- `internal/api/middleware/` - HTTP-only middleware such as auth, observability, CORS, and rate limiting.
+- `internal/api/middleware/` - HTTP-only middleware such as auth, observability, CORS, rate limiting, and DB-backed route limits.
+- `internal/bot/` - Telegram bot handlers, services, config, models, i18n, and session management.
+- `internal/botapp/` - bot runtime wiring, webhook/polling lifecycle, and graceful shutdown.
+- `internal/config/` - server config loading from env vars with validation.
+- `internal/database/` - shared pgxpool factory with connection pool configuration.
 - `internal/extract/` - shared extract pipeline, normalization, filename generation, cache.
+- `internal/httputil/` - HTTP client helpers, URL utilities, and remote size probing.
+- `internal/logging/` - structured logging setup.
 - `internal/media/` - download, select, merge, convert orchestration.
 - `internal/outbound/` - SSRF guard and outbound HTTP client behavior.
-- `internal/platform/` - native and generic extractor integrations.
+- `internal/platform/` - native and generic extractor integrations with circuit breaker protection.
 - `internal/requestctx/` - request-scoped context values shared across HTTP, extraction, media, and usage logging.
-- `internal/storage/` - jobs and artifact persistence.
 - `internal/runtime/` - temp root helpers, persistent stats path helpers, and process environment helpers.
-- `docs/` - API, models, examples, errors, config, authentication.
+- `internal/storage/` - jobs, artifact persistence, and priority-based job queue.
+- `internal/usage/` - DB-backed usage service, API key validation, rate limit rules, and availability management.
 
 ## Runtime And Persistence
 
@@ -132,7 +138,8 @@ It captures the project's build/test commands, API intent, and coding style.
   - When `DATABASE_URL` and the core backend tables are present, runtime also enables DB-backed API-key validation from `public.api_keys`, dynamic API-key requirement from `public.system_config['fetchmoona.api_key_required']`, DB route limits from `public.rate_limit_rules`, usage events in `public.events`, daily rollups in `public.daily_stats`, and user/tier lookup from `public.users`.
   - If `DATABASE_URL` is set but the core backend schema is absent, backend media routes fail open to anonymous/media-only behavior while bot-specific DB flows can still run.
 	- Bot flows use `public.users`, `public.referral_codes`, `public.referral_redemptions`, and `public.events`.
-	- Bot download-choice sessions are Redis-backed via `BOT_REDIS_URL`; they must not be persisted in Supabase/Postgres.
+	- Bot download-choice sessions are Redis-backed via `BOT_REDIS_URL` with in-memory LRU fallback (hybrid store); they must not be persisted in Supabase/Postgres.
+	- `BOT_REDIS_URL` is optional; bot starts in degraded mode (in-memory only) when unset.
 - Telegram bot:
 	- Bot runtime uses webhook mode in production when `TELEGRAM_WEBHOOK_URL` is configured, and long polling elsewhere.
 	- `cmd/fetchmoona` auto-starts the bot when `TELEGRAM_BOT_TOKEN` is present, unless `FETCHMOONA_RUN_BOT=false`.
@@ -140,10 +147,14 @@ It captures the project's build/test commands, API intent, and coding style.
 	- `FETCHMOONA_RUN_BOT=true` forces combined single-binary startup.
 	- `cmd/bot` is not the preferred production path; keep it as a debug/ops helper unless the bot is intentionally deployed separately. It supports polling mode only.
 	- `TELEGRAM_WEBHOOK_SECRET` is optional and should be verified from `X-Telegram-Bot-Api-Secret-Token` when set.
-	- Bot sessions use `BOT_REDIS_URL` and expect a full Redis URI when auth is required; do not pass Upstash REST URL/TOKEN values to the bot Redis client.
+	- Bot uses a single shared go-redis client (`BOT_REDIS_URL`) for both session store and rate limiting; do not pass Upstash REST URL/TOKEN values.
+	- Bot downloads are bounded by a worker pool semaphore (`BOT_MAX_CONCURRENT_DOWNLOADS`, default 5).
+	- Bot extract and download operations retry with exponential backoff on transient errors.
+	- Bot graceful shutdown drains in-flight handlers with a 30s timeout.
 - Runtime paths: `FETCHMOONA_TEMP_DIR`, `FETCHMOONA_STATS_DIR`
 - Limits: `MAX_DOWNLOAD_BYTES` (default 892MB), `MAX_OUTPUT_BYTES` (default 892MB)
 - Media tuning: `WORKSPACE_TTL`, `YTDLP_CONCURRENT_FRAGMENTS`
+- API nonce store: `REDIS_URL` (optional, hybrid with in-memory fallback)
 
 ### Standalone Mode
 - `/api/v1/*` accepts anonymous traffic in media-only mode.
@@ -186,7 +197,7 @@ It captures the project's build/test commands, API intent, and coding style.
 - Use interfaces for service boundaries and pluggable behaviors only where already consistent with the package.
 - Keep request/response structs explicit and JSON-tagged.
 - Preserve stable JSON field names and avoid renaming public fields casually.
-- Use explicit config structs in `internal/config`; validate new env knobs in `validate.go`.
+- Use explicit config structs in `internal/config`; validate new env knobs in `config/validate.go` (merged into `config/load.go`).
 
 ## Error Handling
 
@@ -247,7 +258,7 @@ It captures the project's build/test commands, API intent, and coding style.
 ## Docs Expectations
 
 - Update docs when changing public API behavior, response fields, error codes, or primary flow guidance.
-- Keep `docs/api.md`, `docs/errors.md`, `docs/models.md`, `docs/examples.md`, and `README.md` aligned.
+- Keep `README.md`, `CHANGELOG.md`, and `AGENTS.md` aligned.
 
 ## Do / Don't
 
@@ -259,3 +270,18 @@ It captures the project's build/test commands, API intent, and coding style.
 - Don't add platform-specific hacks when a generic heuristic can solve the issue.
 - Don't introduce a new public field or error code without updating docs and tests.
 - Don't reintroduce `FETCHMOONA_RUNTIME_DIR`.
+
+## Reliability And Concurrency
+
+- **Priority queue**: async jobs use a priority-based waiting queue (admin > vip > premium > free) with configurable max concurrent, max waiting, and wait timeout.
+- **Job deduplication**: identical URLs reuse running jobs instead of creating duplicates.
+- **Circuit breaker**: per-platform circuit breakers (5 failures → open, 30s cooldown) in `internal/platform/breaker.go` wrap extractors via `GuardedExtractor`.
+- **Hybrid Redis**: API rate limiter, nonce store, and bot session store all use Redis-primary with in-memory fallback; automatic degradation and recovery via health checks.
+- **Bot worker pool**: bounded concurrent downloads via semaphore (`BOT_MAX_CONCURRENT_DOWNLOADS`, default 5).
+- **Bot retry**: extract and download operations retry with exponential backoff + jitter on transient errors only.
+- **Graceful shutdown**: HTTP server drains connections, bot handlers drain via WaitGroup, job manager stops accepting new jobs and waits for active ones.
+- **DB pool consolidation**: single shared `pgxpool.Pool` with configurable `MaxConns`/`MinConn` via `internal/database/pool.go`.
+- **Per-query timeouts**: all DB reads use 5s timeout, writes use 3s timeout.
+- **Parallel album downloads**: bot album items download concurrently (max 3) instead of sequentially.
+- **Extract caching**: bot caches extracted `*Media` in session store so callback quality picks skip re-extraction.
+- **Rate limit rule caching**: bot caches DB rate limit rules for 30s to avoid per-request queries.

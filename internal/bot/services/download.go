@@ -15,163 +15,17 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"fetchmoona/internal/bot/config"
-	"fetchmoona/internal/platform/probe"
+	"fetchmoona/internal/httputil"
 	runtime "fetchmoona/internal/runtime"
-	"fetchmoona/internal/usage"
 )
 
 type DownloadService struct {
 	cfg    *config.Config
 	client *http.Client
-}
-
-type ResponseError struct {
-	Kind    string `json:"kind"`
-	Code    string `json:"code"`
-	Message string `json:"message"`
-}
-
-type ExtractResponse struct {
-	Success bool          `json:"success"`
-	Data    *Media        `json:"data"`
-	Error   ResponseError `json:"error"`
-}
-
-func (e *ResponseError) UnmarshalJSON(data []byte) error {
-	trimmed := strings.TrimSpace(string(data))
-	if trimmed == "" || trimmed == "null" {
-		*e = ResponseError{}
-		return nil
-	}
-
-	var str string
-	if err := json.Unmarshal(data, &str); err == nil {
-		*e = ResponseError{Message: strings.TrimSpace(str)}
-		return nil
-	}
-
-	type alias ResponseError
-	var parsed alias
-	if err := json.Unmarshal(data, &parsed); err == nil {
-		*e = ResponseError{
-			Kind:    strings.TrimSpace(parsed.Kind),
-			Code:    strings.TrimSpace(parsed.Code),
-			Message: strings.TrimSpace(parsed.Message),
-		}
-		return nil
-	}
-
-	*e = ResponseError{}
-	return nil
-}
-
-func (e ResponseError) String() string {
-	switch {
-	case strings.TrimSpace(e.Message) != "":
-		return strings.TrimSpace(e.Message)
-	case strings.TrimSpace(e.Code) != "":
-		return strings.TrimSpace(e.Code)
-	case strings.TrimSpace(e.Kind) != "":
-		return strings.TrimSpace(e.Kind)
-	default:
-		return "extract request failed"
-	}
-}
-
-type flexibleText string
-
-func (f *flexibleText) UnmarshalJSON(data []byte) error {
-	trimmed := strings.TrimSpace(string(data))
-	if trimmed == "" || trimmed == "null" {
-		*f = ""
-		return nil
-	}
-
-	var str string
-	if err := json.Unmarshal(data, &str); err == nil {
-		*f = flexibleText(strings.TrimSpace(str))
-		return nil
-	}
-
-	var obj map[string]any
-	if err := json.Unmarshal(data, &obj); err == nil {
-		for _, key := range []string{"username", "screen_name", "handle", "name", "title", "display_name", "full_name"} {
-			if value, ok := obj[key].(string); ok && strings.TrimSpace(value) != "" {
-				*f = flexibleText(strings.TrimSpace(value))
-				return nil
-			}
-		}
-		*f = ""
-		return nil
-	}
-
-	*f = ""
-	return nil
-}
-
-type Media struct {
-	Title          string       `json:"title"`
-	Platform       string       `json:"platform"`
-	ExtractProfile string       `json:"extract_profile"`
-	Filename       string       `json:"filename"`
-	ThumbnailURL   string       `json:"thumbnail_url"`
-	Author         flexibleText `json:"author"`
-	Username       flexibleText `json:"username"`
-	Uploader       flexibleText `json:"uploader"`
-	Channel        flexibleText `json:"channel"`
-	Duration       int          `json:"duration"`
-	Formats        []Format     `json:"formats"`
-	Items          []Item       `json:"media"`
-}
-
-type Item struct {
-	ThumbnailURL string   `json:"thumbnail_url"`
-	Sources      []Format `json:"sources"`
-}
-
-type Format struct {
-	Quality       string `json:"quality"`
-	URL           string `json:"url"`
-	Width         int    `json:"width"`
-	Height        int    `json:"height"`
-	Size          int64  `json:"size"`
-	FileSizeBytes int64  `json:"file_size_bytes"`
-	MIMEType      string `json:"mime_type"`
-}
-
-type PreparedDownload struct {
-	FilePath    string
-	FileName    string
-	ContentType string
-	Title       string
-	Platform    string
-	SourceURL   string
-	Quality     string
-	SizeBytes   int64
-	LimitBytes  int64
-	FallbackURL string
-	Estimated   bool
-}
-
-type PreparedAlbum struct {
-	Items       []*PreparedDownload
-	TotalBytes  int64
-	LimitBytes  int64
-	FallbackURL string
-}
-
-type SendPolicyDecision struct {
-	AllowUpload bool
-	SizeBytes   int64
-	LimitBytes  int64
-}
-
-var genericTelegramPlatformWhitelist = map[string]struct{}{
-	"pinterest":  {},
-	"soundcloud": {},
 }
 
 func NewDownloadService(cfg *config.Config) *DownloadService {
@@ -183,8 +37,16 @@ func NewDownloadService(cfg *config.Config) *DownloadService {
 }
 
 func NewHTTPClient(userAgent string, timeout time.Duration) *http.Client {
-	client := &http.Client{Timeout: timeout}
-	client.Transport = withDefaultUserAgent(http.DefaultTransport, userAgent)
+	transport := &http.Transport{
+		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 10,
+		MaxConnsPerHost:     20,
+		IdleConnTimeout:     90 * time.Second,
+	}
+	client := &http.Client{
+		Timeout:   timeout,
+		Transport: withDefaultUserAgent(transport, userAgent),
+	}
 	return client
 }
 
@@ -242,19 +104,22 @@ func (s *DownloadService) PrepareDownload(ctx context.Context, media *Media, sel
 		estimatedSize = selected.FileSizeBytes
 	}
 
-	finalSize := s.probeRemoteSize(ctx, selected.URL)
-	if finalSize > 0 {
-		decision := s.EvaluateSendPolicy(finalSize)
-		if !decision.AllowUpload {
-			return &PreparedDownload{
-				Title:       media.Title,
-				Platform:    media.Platform,
-				SourceURL:   selected.URL,
-				Quality:     selected.Quality,
-				SizeBytes:   finalSize,
-				LimitBytes:  decision.LimitBytes,
-				FallbackURL: extract.FirstNonEmpty(fallbackURL, media.SourceURL()),
-			}, nil
+	if estimatedSize <= 0 {
+		finalSize := s.probeRemoteSize(ctx, selected.URL)
+		if finalSize > 0 {
+			estimatedSize = finalSize
+			decision := s.EvaluateSendPolicy(finalSize)
+			if !decision.AllowUpload {
+				return &PreparedDownload{
+					Title:       media.Title,
+					Platform:    media.Platform,
+					SourceURL:   selected.URL,
+					Quality:     selected.Quality,
+					SizeBytes:   finalSize,
+					LimitBytes:  decision.LimitBytes,
+					FallbackURL: extract.FirstNonEmpty(fallbackURL, media.SourceURL()),
+				}, nil
+			}
 		}
 	}
 
@@ -329,9 +194,19 @@ func (s *DownloadService) CleanupPreparedAlbum(album *PreparedAlbum) {
 	if album == nil {
 		return
 	}
+	var wg sync.WaitGroup
 	for _, item := range album.Items {
-		s.CleanupPreparedDownload(item)
+		if item == nil || item.FilePath == "" {
+			continue
+		}
+		wg.Add(1)
+		go func(it *PreparedDownload) {
+			defer wg.Done()
+			_ = os.Remove(it.FilePath)
+			_ = os.Remove(filepath.Dir(it.FilePath))
+		}(item)
 	}
+	wg.Wait()
 }
 
 func (s *DownloadService) SupportsAlbum(media *Media) bool {
@@ -380,21 +255,44 @@ func (s *DownloadService) PrepareAlbum(ctx context.Context, media *Media, qualit
 	if media == nil {
 		return nil, errors.New("media is required")
 	}
-	items := make([]*PreparedDownload, 0, len(media.Items))
-	var total int64
-	for _, item := range media.Items {
+
+	type result struct {
+		prepared *PreparedDownload
+		index    int
+		err      error
+	}
+
+	results := make([]result, len(media.Items))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 3)
+
+	for i, item := range media.Items {
 		selected, ok := chooseFormatForQuality(item.Sources, quality)
 		if !ok {
 			continue
 		}
-		prepared, err := s.PrepareDownload(ctx, media, selected, fallbackURL)
-		if err != nil {
+		wg.Add(1)
+		go func(idx int, sel Format) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			prepared, err := s.PrepareDownload(ctx, media, sel, fallbackURL)
+			results[idx] = result{prepared: prepared, index: idx, err: err}
+		}(i, selected)
+	}
+	wg.Wait()
+
+	items := make([]*PreparedDownload, 0, len(media.Items))
+	var total int64
+	for _, r := range results {
+		if r.err != nil {
 			s.CleanupPreparedAlbum(&PreparedAlbum{Items: items})
-			return nil, err
+			return nil, r.err
 		}
-		items = append(items, prepared)
-		if prepared != nil {
-			total += prepared.SizeBytes
+		if r.prepared != nil {
+			items = append(items, r.prepared)
+			total += r.prepared.SizeBytes
 		}
 	}
 	if len(items) == 0 {
@@ -468,7 +366,7 @@ func (s *DownloadService) probeRemoteSize(ctx context.Context, rawURL string) in
 	if strings.TrimSpace(s.cfg.BotUserAgent) != "" {
 		headers["User-Agent"] = s.cfg.BotUserAgent
 	}
-	return probe.SizeWithDoer(ctx, s.client, rawURL, headers)
+	return httputil.SizeWithDoer(ctx, s.client, rawURL, headers)
 }
 
 func (s *DownloadService) applyBackendHeaders(req *http.Request) {
@@ -483,27 +381,7 @@ func (s *DownloadService) applyBackendHeaders(req *http.Request) {
 	}
 }
 
-func (s *DownloadService) RecordDownload(ctx context.Context, userSvc *UserService, userID string, platform, rawURL string, bytesOut int64, success bool, metadata map[string]any) error {
-	if metadata == nil {
-		metadata = map[string]any{}
-	}
-	metadata["telegram_download"] = true
-	return usage.WriteEvent(ctx, userSvc.DB(), usage.Event{
-		Channel:          "bot",
-		ActorType:        "user",
-		UserID:           userID,
-		Action:           "download",
-		PlatformResolved: platform,
-		BytesOut:         bytesOut,
-		Success:          success,
-		Metadata:         withRawURL(metadata, rawURL),
-	})
-}
 
-func withRawURL(metadata map[string]any, rawURL string) map[string]any {
-	metadata["url"] = strings.TrimSpace(rawURL)
-	return metadata
-}
 
 func (m *Media) SourceURL() string {
 	for _, format := range m.Formats {
@@ -586,7 +464,7 @@ func chooseFormatForQuality(formats []Format, quality string) (Format, bool) {
 		}
 		best := formats[0]
 		for _, f := range formats[1:] {
-			if qualityRank(f.Quality) > qualityRank(best.Quality) {
+			if QualityScore(f.Quality) > QualityScore(best.Quality) {
 				best = f
 			}
 		}
@@ -602,14 +480,16 @@ func chooseFormatForQuality(formats []Format, quality string) (Format, bool) {
 	}
 	best := formats[0]
 	for _, f := range formats[1:] {
-		if qualityRank(f.Quality) > qualityRank(best.Quality) {
+		if QualityScore(f.Quality) > QualityScore(best.Quality) {
 			best = f
 		}
 	}
 	return best, true
 }
 
-func qualityRank(quality string) int {
+// QualityScore returns a numeric score for a quality label, used for sorting
+// formats by resolution. Higher scores indicate higher quality.
+func QualityScore(quality string) int {
 	quality = strings.ToLower(strings.TrimSpace(quality))
 	if quality == "" {
 		return 0

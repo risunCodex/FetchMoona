@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"fetchmoona/internal/api/middleware"
-	"fetchmoona/internal/availability"
 	"fetchmoona/internal/extract"
 	"fetchmoona/internal/requestctx"
 	"fetchmoona/internal/storage"
@@ -60,11 +59,11 @@ func (s stubExtractService) Extract(ctx context.Context, rawURL string, opts ext
 	return s.result, nil
 }
 
-func (s stubAvailabilityService) Current(ctx context.Context) availability.State {
-	return availability.State{}
+func (s stubAvailabilityService) Current(ctx context.Context) usage.AvailState {
+	return usage.AvailState{}
 }
 
-func (s stubAvailabilityService) IsBlocked(ctx context.Context, service availability.Service) bool {
+func (s stubAvailabilityService) IsBlocked(ctx context.Context, service usage.ServiceKind) bool {
 	return false
 }
 
@@ -272,7 +271,7 @@ func TestCancelJobRouteCancelsPendingJob(t *testing.T) {
 	defer jobs.Close()
 
 	started := make(chan struct{})
-	job, err := jobs.Create("download", func(ctx context.Context, update func(storage.JobUpdate)) (*storage.Artifact, storage.JobMetadata, *storage.JobError) {
+	job, err := jobs.Create(context.Background(), "download", storage.PriorityFree, func(ctx context.Context, update func(storage.JobUpdate)) (*storage.Artifact, storage.JobMetadata, *storage.JobError) {
 		close(started)
 		<-ctx.Done()
 		return nil, storage.JobMetadata{}, &storage.JobError{Code: "cancelled", Message: ctx.Err().Error()}
@@ -305,7 +304,7 @@ func TestWebJobRouteReturnsWebURLs(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer jobs.Close()
-	job, err := jobs.Create("download", func(ctx context.Context, update func(storage.JobUpdate)) (*storage.Artifact, storage.JobMetadata, *storage.JobError) {
+	job, err := jobs.Create(context.Background(), "download", storage.PriorityFree, func(ctx context.Context, update func(storage.JobUpdate)) (*storage.Artifact, storage.JobMetadata, *storage.JobError) {
 		return nil, storage.JobMetadata{}, &storage.JobError{Code: "boom", Message: "failed"}
 	})
 	if err != nil {

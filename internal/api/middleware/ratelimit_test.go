@@ -5,6 +5,16 @@ import (
 	"time"
 )
 
+func (l *RateLimiter) bucketCount() int {
+	count := 0
+	for i := range l.shards {
+		l.shards[i].mu.Lock()
+		count += len(l.shards[i].buckets)
+		l.shards[i].mu.Unlock()
+	}
+	return count
+}
+
 func TestRateLimiterEviction(t *testing.T) {
 	limiter := NewRateLimiter(10, 10)
 	if limiter == nil {
@@ -21,8 +31,8 @@ func TestRateLimiterEviction(t *testing.T) {
 	limiter.Allow("key2")
 	limiter.Allow("key3")
 
-	if len(limiter.buckets) != 3 {
-		t.Fatalf("expected 3 buckets, got %d", len(limiter.buckets))
+	if limiter.bucketCount() != 3 {
+		t.Fatalf("expected 3 buckets, got %d", limiter.bucketCount())
 	}
 
 	// Advance time by 2 hours
@@ -31,8 +41,8 @@ func TestRateLimiterEviction(t *testing.T) {
 	// Manually trigger eviction
 	limiter.evictStale(time.Hour)
 
-	if len(limiter.buckets) != 0 {
-		t.Fatalf("expected 0 buckets after eviction, got %d", len(limiter.buckets))
+	if limiter.bucketCount() != 0 {
+		t.Fatalf("expected 0 buckets after eviction, got %d", limiter.bucketCount())
 	}
 }
 

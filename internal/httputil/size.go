@@ -1,4 +1,4 @@
-package probe
+package httputil
 
 import (
 	"context"

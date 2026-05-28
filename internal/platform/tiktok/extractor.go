@@ -10,20 +10,23 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"fetchmoona/internal/extract"
-	"fetchmoona/internal/netutil"
+	"fetchmoona/internal/httputil"
 	"fetchmoona/internal/outbound"
-	"fetchmoona/internal/platform/probe"
 )
 
 const apiURL = "https://www.tikwm.com/api/"
 
+// Short-link hosts that redirect to canonical tiktok.com URLs.
+var shortLinkHosts = []string{"vt.tiktok.com", "vm.tiktok.com"}
+
 // Extractor extracts media from TikTok videos.
-type Extractor struct{ client probe.Doer }
+type Extractor struct{ client httputil.Doer }
 
 // NewExtractor creates a new TikTok extractor with the given HTTP client.
-func NewExtractor(client probe.Doer) *Extractor {
+func NewExtractor(client httputil.Doer) *Extractor {
 	if client == nil {
 		client = outbound.NewDefaultHTTPClient()
 	}
@@ -47,6 +50,41 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 	if ctx == nil {
 		ctx = context.Background()
 	}
+
+	// First attempt with the original URL.
+	result, err := e.callTikwm(ctx, rawURL, opts)
+	if err == nil {
+		return result, nil
+	}
+
+	// If the URL is a short link, resolve it and retry with the canonical URL.
+	if isShortLink(rawURL) && ctx.Err() == nil {
+		resolved, resolveErr := resolveRedirect(ctx, e.client, rawURL)
+		if resolveErr == nil && resolved != rawURL {
+			result, retryErr := e.callTikwm(ctx, resolved, opts)
+			if retryErr == nil {
+				return result, nil
+			}
+		}
+	}
+
+	// Retry once after a brief pause for transient failures.
+	if ctx.Err() == nil {
+		select {
+		case <-time.After(500 * time.Millisecond):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		result, retryErr := e.callTikwm(ctx, rawURL, opts)
+		if retryErr == nil {
+			return result, nil
+		}
+	}
+
+	return nil, err
+}
+
+func (e *Extractor) callTikwm(ctx context.Context, rawURL string, opts extract.ExtractOptions) (*extract.Result, error) {
 	form := url.Values{"url": []string{rawURL}, "hd": []string{"1"}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiURL, strings.NewReader(form.Encode()))
 	if err != nil {
@@ -54,7 +92,7 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("User-Agent", extract.DefaultUserAgent)
-	if opts.UseAuth && strings.TrimSpace(opts.CookieHeader) != "" && netutil.SameHost(rawURL, apiURL) {
+	if opts.UseAuth && strings.TrimSpace(opts.CookieHeader) != "" && httputil.SameHost(rawURL, apiURL) {
 		req.Header.Set("Cookie", opts.CookieHeader)
 	}
 	resp, err := e.client.Do(req)
@@ -96,7 +134,7 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 	if videoURL == "" {
 		return nil, extract.WrapCode(extract.KindExtractionFailed, extract.ErrCodeNoMedia, extract.ErrMsgNoMediaFound, false, nil)
 	}
-	size := probe.SizeWithDoer(ctx, e.client, videoURL, map[string]string{"Referer": rawURL, "User-Agent": extract.DefaultUserAgent})
+	size := httputil.SizeWithDoer(ctx, e.client, videoURL, map[string]string{"Referer": rawURL, "User-Agent": extract.DefaultUserAgent})
 	media := []extract.MediaItem{{Index: 0, Type: "video", ThumbnailURL: strings.TrimSpace(payload.Data.OriginCover), FileSizeBytes: size, Sources: []extract.MediaSource{{FormatID: "hd", Quality: "hd", URL: videoURL, Referer: rawURL, Origin: extract.SourceOrigin(rawURL), MIMEType: "video/mp4", Protocol: "https", Container: "mp4", DurationSeconds: float64(payload.Data.Duration), FileSizeBytes: size, HasAudio: true, HasVideo: true, IsProgressive: true}}}}
 	return extract.NewResultBuilder(rawURL, "tiktok", "native").
 		ContentType("video").
@@ -105,6 +143,50 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 		Engagement(payload.Data.PlayCount, payload.Data.DiggCount, payload.Data.CommentCount, payload.Data.ShareCount, 0).
 		Media(media).
 		Build(), nil
+}
+
+func isShortLink(rawURL string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
+	for _, short := range shortLinkHosts {
+		if host == short {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveRedirect(ctx context.Context, client httputil.Doer, rawURL string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, rawURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", extract.DefaultUserAgent)
+
+	// Use a client that does NOT follow redirects to capture the Location header.
+	noRedirectClient := &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := noRedirectClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		location := strings.TrimSpace(resp.Header.Get("Location"))
+		if location != "" {
+			return location, nil
+		}
+	}
+	// If no redirect, return original.
+	return rawURL, nil
 }
 
 func decodedBody(resp *http.Response) io.Reader {

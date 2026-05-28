@@ -33,6 +33,18 @@ type FileCache struct {
 	lastCleanup time.Time
 	stop        chan struct{}
 	stopped     sync.Once
+	// In-memory LRU layer to avoid disk I/O for hot entries.
+	memMu      sync.RWMutex
+	memEntries map[string]*memCacheNode
+	memHead    *memCacheNode // most recently used
+	memTail    *memCacheNode // least recently used
+	memCap     int
+}
+
+type memCacheNode struct {
+	key       string
+	entry     cacheEntry
+	prev, next *memCacheNode
 }
 
 type cacheEntry struct {
@@ -52,7 +64,14 @@ func NewFileCache(dir string, ttl time.Duration) (*FileCache, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("create cache dir: %w", err)
 	}
-	cache := &FileCache{dir: dir, ttl: ttl, cleanupTTL: time.Minute, stop: make(chan struct{})}
+	cache := &FileCache{
+		dir:        dir,
+		ttl:        ttl,
+		cleanupTTL: time.Minute,
+		stop:       make(chan struct{}),
+		memEntries: make(map[string]*memCacheNode),
+		memCap:     256,
+	}
 	go cache.startCleanupLoop()
 	return cache, nil
 }
@@ -66,6 +85,11 @@ func (c *FileCache) Get(key string) (*Result, bool, error) {
 	if c == nil {
 		return nil, false, nil
 	}
+	// Try in-memory LRU first.
+	if result, ok := c.memGet(key); ok {
+		return result, true, nil
+	}
+	// Fall through to disk.
 	path := c.entryPath(key)
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -83,6 +107,8 @@ func (c *FileCache) Get(key string) (*Result, bool, error) {
 		_ = os.Remove(path)
 		return nil, false, nil
 	}
+	// Promote to in-memory LRU on disk hit.
+	c.memSet(key, entry)
 	return entry.Result, true, nil
 }
 
@@ -91,6 +117,9 @@ func (c *FileCache) Set(key string, value *Result) error {
 		return nil
 	}
 	entry := cacheEntry{ExpiresAt: time.Now().Add(cacheTTLForResult(c.ttl, value)), Result: value}
+	// Store in memory LRU.
+	c.memSet(key, entry)
+	// Persist to disk.
 	data, err := json.Marshal(entry)
 	if err != nil {
 		return fmt.Errorf("encode cache entry: %w", err)
@@ -233,4 +262,78 @@ func mediaURLLooksEphemeral(rawURL string) bool {
 		}
 	}
 	return false
+}
+
+// --- In-memory LRU helpers ---
+
+func (c *FileCache) memGet(key string) (*Result, bool) {
+	c.memMu.Lock()
+	defer c.memMu.Unlock()
+	node, ok := c.memEntries[key]
+	if !ok {
+		return nil, false
+	}
+	if time.Now().After(node.entry.ExpiresAt) || node.entry.Result == nil {
+		c.memRemoveNode(node)
+		delete(c.memEntries, key)
+		return nil, false
+	}
+	c.memMoveToFront(node)
+	return node.entry.Result, true
+}
+
+func (c *FileCache) memSet(key string, entry cacheEntry) {
+	c.memMu.Lock()
+	defer c.memMu.Unlock()
+	if node, ok := c.memEntries[key]; ok {
+		node.entry = entry
+		c.memMoveToFront(node)
+		return
+	}
+	node := &memCacheNode{key: key, entry: entry}
+	c.memEntries[key] = node
+	c.memPushFront(node)
+	for len(c.memEntries) > c.memCap {
+		evict := c.memTail
+		if evict == nil {
+			break
+		}
+		c.memRemoveNode(evict)
+		delete(c.memEntries, evict.key)
+	}
+}
+
+func (c *FileCache) memPushFront(node *memCacheNode) {
+	node.prev = nil
+	node.next = c.memHead
+	if c.memHead != nil {
+		c.memHead.prev = node
+	}
+	c.memHead = node
+	if c.memTail == nil {
+		c.memTail = node
+	}
+}
+
+func (c *FileCache) memRemoveNode(node *memCacheNode) {
+	if node.prev != nil {
+		node.prev.next = node.next
+	} else {
+		c.memHead = node.next
+	}
+	if node.next != nil {
+		node.next.prev = node.prev
+	} else {
+		c.memTail = node.prev
+	}
+	node.prev = nil
+	node.next = nil
+}
+
+func (c *FileCache) memMoveToFront(node *memCacheNode) {
+	if c.memHead == node {
+		return
+	}
+	c.memRemoveNode(node)
+	c.memPushFront(node)
 }

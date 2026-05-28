@@ -62,6 +62,18 @@ func (f *fakeRedisCommander) Expire(_ context.Context, key string, expiration ti
 	return cmd
 }
 
+func (f *fakeRedisCommander) Incr(_ context.Context, key string) *redis.IntCmd {
+	cmd := redis.NewIntCmd(context.Background())
+	cmd.SetVal(1)
+	return cmd
+}
+
+func (f *fakeRedisCommander) Ping(_ context.Context) *redis.StatusCmd {
+	cmd := redis.NewStatusCmd(context.Background())
+	cmd.SetVal("PONG")
+	return cmd
+}
+
 func (f *fakeRedisCommander) Close() error {
 	f.closed = true
 	return nil

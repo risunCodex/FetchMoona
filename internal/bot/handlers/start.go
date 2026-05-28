@@ -3,7 +3,7 @@ package handlers
 import (
 	"fmt"
 
-	"fetchmoona/internal/bot/ctxkey"
+	"fetchmoona/internal/bot/models"
 	"fetchmoona/internal/bot/i18n"
 	"fetchmoona/internal/bot/services"
 
@@ -13,7 +13,7 @@ import (
 func StartHandler(userSvc *services.UserService) tele.HandlerFunc {
 	return func(c tele.Context) error {
 		lang := i18n.DetectLang(c.Sender())
-		user, ok := ctxkey.UserFromCtx(c)
+		user, ok := models.UserFromCtx(c)
 		if !ok {
 			return nil
 		}

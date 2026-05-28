@@ -15,7 +15,6 @@ import (
 	"syscall"
 	"time"
 
-	"fetchmoona/internal/availability"
 	botconfig "fetchmoona/internal/bot/config"
 	"fetchmoona/internal/botapp"
 	"github.com/joho/godotenv"
@@ -23,10 +22,12 @@ import (
 	api "fetchmoona/internal/api"
 	apimiddleware "fetchmoona/internal/api/middleware"
 	config "fetchmoona/internal/config"
+	"fetchmoona/internal/database"
 	extract "fetchmoona/internal/extract"
 	logging "fetchmoona/internal/logging"
 	"fetchmoona/internal/media"
 	"fetchmoona/internal/outbound"
+	"fetchmoona/internal/platform"
 	facebookplatform "fetchmoona/internal/platform/facebook"
 	instagramplatform "fetchmoona/internal/platform/instagram"
 	pixivplatform "fetchmoona/internal/platform/pixiv"
@@ -52,18 +53,34 @@ type app struct {
 	hybridStats   *api.HybridStatsStore
 	dbPool        *pgxpool.Pool
 	botRuntime    *botapp.Runtime
+	mediaLimiter  *apimiddleware.RateLimiter
+	jobLimiter    *apimiddleware.RateLimiter
 }
 
 func (a *app) Shutdown(ctx context.Context) error {
 	var errs []error
+
+	if a.botRuntime != nil {
+		slog.Info("shutdown_phase", "phase", "bot")
+		a.botRuntime.Close()
+	}
+
+	slog.Info("shutdown_phase", "phase", "http_server")
 	if err := a.server.Shutdown(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("server shutdown: %w", err))
 	}
+
+	slog.Info("shutdown_phase", "phase", "job_manager")
 	if a.jobManager != nil {
+		if err := a.jobManager.Shutdown(ctx); err != nil {
+			slog.Warn("job_manager_shutdown_drain_timeout", "error", err)
+		}
 		if err := a.jobManager.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("job manager close: %w", err))
 		}
 	}
+
+	slog.Info("shutdown_phase", "phase", "caches_and_workers")
 	if a.cache != nil {
 		a.cache.Close()
 	}
@@ -79,12 +96,18 @@ func (a *app) Shutdown(ctx context.Context) error {
 	if a.hybridStats != nil {
 		a.hybridStats.Close()
 	}
+	if a.mediaLimiter != nil {
+		a.mediaLimiter.Stop()
+	}
+	if a.jobLimiter != nil {
+		a.jobLimiter.Stop()
+	}
+
+	slog.Info("shutdown_phase", "phase", "database")
 	if a.dbPool != nil {
 		a.dbPool.Close()
 	}
-	if a.botRuntime != nil {
-		a.botRuntime.Close()
-	}
+
 	if len(errs) > 0 {
 		return fmt.Errorf("shutdown errors: %v", errs)
 	}
@@ -108,7 +131,7 @@ type deps struct {
 	usageSvc        usage.UsageService
 	hybridStats     *api.HybridStatsStore
 	dbPool          *pgxpool.Pool
-	availabilitySvc *availability.DBService
+	availabilitySvc *usage.AvailService
 }
 
 func buildDependencies(cfg config.Config) (*deps, error) {
@@ -148,37 +171,42 @@ func buildDependencies(cfg config.Config) (*deps, error) {
 		return nil, err
 	}
 
-	usageSvc, err := usage.NewService(context.Background(), cfg.Usage.PostgresDSN)
+	var dbPool *pgxpool.Pool
+	dsn := strings.TrimSpace(cfg.Usage.PostgresDSN)
+	if dsn != "" {
+		pool, poolErr := database.NewPool(context.Background(), dsn, database.PoolConfig{})
+		if poolErr != nil {
+			logger.Warn("database_pool_disabled", "reason", poolErr)
+		} else {
+			dbPool = pool
+		}
+	}
+
+	usageSvc, err := usage.NewService(context.Background(), dbPool)
 	if err != nil {
 		return nil, err
 	}
 
 	var hybridStats *api.HybridStatsStore
-	var dbPool *pgxpool.Pool
-	if strings.TrimSpace(cfg.Usage.PostgresDSN) != "" && !strings.EqualFold(strings.TrimSpace(os.Getenv("ENABLE_DB_STATS")), "false") {
-		pool, poolErr := pgxpool.New(context.Background(), cfg.Usage.PostgresDSN)
-		if poolErr != nil {
-			logger.Warn("db_stats_disabled", "reason", poolErr)
-		} else {
-			dbPool = pool
-			hybridStats = api.NewHybridStatsStore(pool, logger)
-		}
+	if dbPool != nil && !strings.EqualFold(strings.TrimSpace(os.Getenv("ENABLE_DB_STATS")), "false") {
+		hybridStats = api.NewHybridStatsStore(dbPool, logger)
 	}
 
-	var availabilitySvc *availability.DBService
+	var availabilitySvc *usage.AvailService
 	if usageSvc != nil && usageSvc.Enabled() {
-		availabilitySvc = availability.NewDBService(usageSvc.Pool(), 15*time.Second)
+		availabilitySvc = usage.NewAvailService(usageSvc.Pool(), 15*time.Second)
 	}
 
 	// Platform extractors
+	breakerRegistry := platform.NewBreakerRegistry(5, 30*time.Second)
 	twitterClient := twitterplatform.NewClient(httpClient, "")
 	registry := extract.NewRegistry(
-		extract.Entry{Platform: "twitter", Extractor: twitterplatform.NewExtractor(twitterClient)},
-		extract.Entry{Platform: "tiktok", Extractor: tiktokplatform.NewExtractor(nil)},
-		extract.Entry{Platform: "instagram", Extractor: instagramplatform.NewExtractor(httpClient)},
-		extract.Entry{Platform: "threads", Extractor: threadsplatform.NewExtractor(httpClient)},
-		extract.Entry{Platform: "facebook", Extractor: facebookplatform.NewExtractor(httpClient.HTTPClient())},
-		extract.Entry{Platform: "pixiv", Extractor: pixivplatform.NewExtractor(httpClient)},
+		extract.Entry{Platform: "twitter", Extractor: platform.NewGuardedExtractor(twitterplatform.NewExtractor(twitterClient), breakerRegistry, "twitter")},
+		extract.Entry{Platform: "tiktok", Extractor: platform.NewGuardedExtractor(tiktokplatform.NewExtractor(nil), breakerRegistry, "tiktok")},
+		extract.Entry{Platform: "instagram", Extractor: platform.NewGuardedExtractor(instagramplatform.NewExtractor(httpClient), breakerRegistry, "instagram")},
+		extract.Entry{Platform: "threads", Extractor: platform.NewGuardedExtractor(threadsplatform.NewExtractor(httpClient), breakerRegistry, "threads")},
+		extract.Entry{Platform: "facebook", Extractor: platform.NewGuardedExtractor(facebookplatform.NewExtractor(httpClient.HTTPClient()), breakerRegistry, "facebook")},
+		extract.Entry{Platform: "pixiv", Extractor: platform.NewGuardedExtractor(pixivplatform.NewExtractor(httpClient), breakerRegistry, "pixiv")},
 	)
 	ytdlpExtractor := ytdlp.NewExtractor(cfg.YTDLP.BinaryPath, nil)
 	extractSvc := extract.NewServiceWithOptions(registry, ytdlpExtractor, guard, cache, []extract.ServiceOption{extract.WithTimeout(cfg.Extraction.Timeout)}, logger)
@@ -251,7 +279,7 @@ func main() {
 		d.logger.Info("config_service_enabled", "source", "database")
 	}
 
-	server, err := newServer(cfg, d)
+	server, mediaLimiter, jobLimiter, err := newServer(cfg, d)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -265,6 +293,8 @@ func main() {
 		usageSvc:      d.usageSvc,
 		hybridStats:   d.hybridStats,
 		dbPool:        d.dbPool,
+		mediaLimiter:  mediaLimiter,
+		jobLimiter:    jobLimiter,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -345,11 +375,13 @@ func main() {
 	}
 
 	<-ctx.Done()
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	d.logger.Info("shutdown_signal_received")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := application.Shutdown(shutdownCtx); err != nil {
 		d.logger.Error("shutdown_error", "error", err)
 	}
+	d.logger.Info("shutdown_complete")
 }
 
 func resolveBotMode() (enabled bool, required bool) {
@@ -385,7 +417,7 @@ func loadDotEnv() {
 	}
 }
 
-func newServer(cfg config.Config, d *deps) (*http.Server, error) {
+func newServer(cfg config.Config, d *deps) (*http.Server, *apimiddleware.RateLimiter, *apimiddleware.RateLimiter, error) {
 	logging.PrintStartupBanner(os.Stdout, cfg.HTTP.Addr, d.depStatus, cfg.Logging.Format)
 	d.logger.Info("dependency_readiness", "yt_dlp", d.depStatus["yt_dlp"], "ffmpeg", d.depStatus["ffmpeg"], "ffprobe", d.depStatus["ffprobe"])
 	d.logger.Info("api_auth_mode", "force_api_key", cfg.Security.RequireAPIKey, "usage_enabled", d.usageSvc != nil && d.usageSvc.Enabled())
@@ -488,7 +520,7 @@ func newServer(cfg config.Config, d *deps) (*http.Server, error) {
 		ReadTimeout:  cfg.HTTP.ReadTimeout,
 		WriteTimeout: cfg.HTTP.WriteTimeout,
 		IdleTimeout:  cfg.HTTP.IdleTimeout,
-	}, nil
+	}, mediaLimiter, jobLimiter, nil
 }
 
 var requiredConfigKeys = []string{

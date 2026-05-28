@@ -4,7 +4,7 @@ import (
 	"context"
 	"fetchmoona/internal/extract"
 	"fetchmoona/internal/media"
-	"fetchmoona/internal/netutil"
+	"fetchmoona/internal/httputil"
 	runtime "fetchmoona/internal/runtime"
 	"fetchmoona/internal/storage"
 	"io"
@@ -30,7 +30,7 @@ func handleSmartDownload(ctx context.Context, req MediaRequest, extractSvc Extra
 			Format:       req.Format,
 			AudioOnly:    req.AudioOnly,
 			UserAgent:    extract.FirstNonEmpty(req.UserAgent, extract.DefaultUserAgent),
-			CookieHeader: netutil.CookieForSameHost(req.Auth.Cookie, req.URL, req.URL),
+			CookieHeader: httputil.CookieForSameHost(req.Auth.Cookie, req.URL, req.URL),
 		})
 		if err != nil {
 			return nil, err
@@ -55,7 +55,7 @@ func handleSmartDownload(ctx context.Context, req MediaRequest, extractSvc Extra
 		Filename:     req.Filename,
 		Platform:     req.Platform,
 		UserAgent:    extract.FirstNonEmpty(req.UserAgent, extract.DefaultUserAgent),
-		CookieHeader: netutil.CookieForSameHost(req.Auth.Cookie, req.URL, req.URL),
+		CookieHeader: httputil.CookieForSameHost(req.Auth.Cookie, req.URL, req.URL),
 		Referer:      req.Referer,
 		Origin:       req.Origin,
 	}, update)
@@ -100,7 +100,7 @@ func handleExtractedAudioDownload(ctx context.Context, req MediaRequest, extract
 			Filename:     filename,
 			Platform:     result.Platform,
 			UserAgent:    extract.FirstNonEmpty(req.UserAgent, extract.DefaultUserAgent),
-			CookieHeader: netutil.CookieForSameHost(req.Auth.Cookie, req.URL, source.URL),
+			CookieHeader: httputil.CookieForSameHost(req.Auth.Cookie, req.URL, source.URL),
 			Referer:      source.Referer,
 			Origin:       source.Origin,
 		}, update)
@@ -115,7 +115,7 @@ func handleExtractedAudioDownload(ctx context.Context, req MediaRequest, extract
 		Format:       req.Format,
 		AudioOnly:    true,
 		UserAgent:    extract.FirstNonEmpty(req.UserAgent, extract.DefaultUserAgent),
-		CookieHeader: netutil.CookieForSameHost(req.Auth.Cookie, req.URL, source.URL),
+		CookieHeader: httputil.CookieForSameHost(req.Auth.Cookie, req.URL, source.URL),
 	})
 	if err != nil {
 		return nil, err
@@ -272,19 +272,19 @@ func mergeCookieHeader(req MediaRequest) string {
 	videoURL := strings.TrimSpace(req.VideoURL)
 	audioURL := strings.TrimSpace(req.AudioURL)
 	if videoURL != "" && audioURL != "" {
-		if netutil.SameHost(videoURL, audioURL) {
+		if httputil.SameHost(videoURL, audioURL) {
 			return cookie
 		}
 		return ""
 	}
 	if videoURL != "" {
-		return netutil.CookieForSameHost(cookie, videoURL, videoURL)
+		return httputil.CookieForSameHost(cookie, videoURL, videoURL)
 	}
 	if audioURL != "" {
-		return netutil.CookieForSameHost(cookie, audioURL, audioURL)
+		return httputil.CookieForSameHost(cookie, audioURL, audioURL)
 	}
 	if sourceURL := strings.TrimSpace(req.URL); sourceURL != "" {
-		return netutil.CookieForSameHost(cookie, sourceURL, sourceURL)
+		return httputil.CookieForSameHost(cookie, sourceURL, sourceURL)
 	}
 	return ""
 }

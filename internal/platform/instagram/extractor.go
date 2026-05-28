@@ -13,7 +13,7 @@ import (
 
 	"fetchmoona/internal/extract"
 	"fetchmoona/internal/outbound"
-	"fetchmoona/internal/platform/probe"
+	"fetchmoona/internal/httputil"
 )
 
 const (
@@ -33,7 +33,7 @@ var (
 	storyRegex     = regexp.MustCompile(`(?i)instagram\.com/stories/([\w.-]+)(?:/(\d+))?`)
 )
 
-type Extractor struct{ client probe.Getter }
+type Extractor struct{ client httputil.Getter }
 
 type displayResource struct {
 	Src    string `json:"src"`
@@ -167,10 +167,10 @@ func formatIGQualityLabel(width, height int, isVideo bool) string {
 	return label
 }
 
-func NewExtractor(client probe.Getter) *Extractor {
+func NewExtractor(client httputil.Getter) *Extractor {
 	if client == nil {
 		c := outbound.NewDefaultHTTPClient()
-		client = probe.GetterFunc(func(ctx context.Context, rawURL string, headers map[string]string) (*http.Response, error) {
+		client = httputil.GetterFunc(func(ctx context.Context, rawURL string, headers map[string]string) (*http.Response, error) {
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 			if err != nil {
 				return nil, err

@@ -1,6 +1,10 @@
 package models
 
-import "time"
+import (
+	"time"
+
+	tele "gopkg.in/telebot.v4"
+)
 
 const (
 	RoleAdmin = "admin"
@@ -9,6 +13,8 @@ const (
 	PlanPremium = "premium"
 	PlanVIP     = "vip"
 )
+
+const userKey = "bot_user"
 
 type User struct {
 	ID             string     `db:"id"`
@@ -26,4 +32,13 @@ type DownloadRequest struct {
 	URL     string
 	Quality string
 	Format  string
+}
+
+func WithUser(c tele.Context, u *User) {
+	c.Set(userKey, u)
+}
+
+func UserFromCtx(c tele.Context) (*User, bool) {
+	u, ok := c.Get(userKey).(*User)
+	return u, ok
 }

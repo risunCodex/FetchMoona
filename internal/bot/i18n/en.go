@@ -4,8 +4,9 @@ var enTranslations = map[string]string{
 	// Common
 	"error_generic":    "❌ An error occurred. Please try again later.",
 	"error_banned":     "❌ Your account has been blocked from using this bot.",
-	"maintenance_mode": "🔧 The bot is currently under maintenance. Please try again later.",
+	"maintenance_mode": "Telegram service is temporarily in maintenance mode.",
 	"limit_reached": "❌ Daily limit reached. Upgrade to Premium for higher limits!",
+	"server_busy":   "⏳ Server is busy, please try again in a moment.",
 	"processing":    "⏳ Processing...",
 
 	// Start
@@ -63,6 +64,7 @@ var enTranslations = map[string]string{
 	"send_file_failed":  "❌ Failed to send file.",
 	"file_too_large":    "❌ File is too large to send via Telegram bot.\nSize: %s\nLimit: %s",
 	"fallback_link":     "Open original link instead:\n%s",
+	"oversize_fallback": "⚠️ Direct download not available. Continue download at Downaria.",
 
 	// Link
 	"link_format":  "❌ Format: /link <token>\n\nGet a token from the DownAria console → Profile.",

@@ -67,35 +67,6 @@ func (c *ConfigService) Get(key string) (interface{}, error) {
 	return envVal, nil
 }
 
-func (c *ConfigService) MustGet(key string) interface{} {
-	val, err := c.Get(key)
-	if err != nil {
-		panic(fmt.Sprintf("FATAL: Required config %s not available: %v", key, err))
-	}
-	return val
-}
-
-func (c *ConfigService) GetOrDefault(key string, defaultVal interface{}) interface{} {
-	val, err := c.Get(key)
-	if err != nil {
-		if c.logger != nil {
-			c.logger.Info("Using default for optional config", "key", key, "default", defaultVal)
-		}
-		return defaultVal
-	}
-	return val
-}
-
-func (c *ConfigService) Reload() {
-	c.cacheMu.Lock()
-	defer c.cacheMu.Unlock()
-	c.cache = make(map[string]interface{})
-	c.cacheExp = time.Time{}
-	if c.logger != nil {
-		c.logger.Info("Config cache cleared")
-	}
-}
-
 func (c *ConfigService) setCached(key string, val interface{}) {
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()

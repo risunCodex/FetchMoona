@@ -14,7 +14,7 @@ import (
 
 	"fetchmoona/internal/extract"
 	"fetchmoona/internal/outbound"
-	"fetchmoona/internal/platform/probe"
+	"fetchmoona/internal/httputil"
 )
 
 var (
@@ -71,7 +71,7 @@ var (
 )
 
 // Extractor extracts media from Facebook posts and videos.
-type Extractor struct{ client probe.Doer }
+type Extractor struct{ client httputil.Doer }
 
 type fbMetadata struct {
 	Title       string
@@ -98,7 +98,7 @@ type rawFormat struct {
 const facebookUserAgent = "Mozilla/5.0 (iPad; CPU OS 17_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Mobile/15E148 Safari/604.1"
 
 // NewExtractor creates a new Facebook extractor with the given HTTP client.
-func NewExtractor(client probe.Doer) *Extractor {
+func NewExtractor(client httputil.Doer) *Extractor {
 	if client == nil {
 		client = outbound.NewDefaultHTTPClient()
 	}
@@ -153,7 +153,7 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.Ext
 		Build(), nil
 }
 
-func buildMediaItems(ctx context.Context, client probe.Doer, formats []rawFormat, metadata fbMetadata, finalURL string) []extract.MediaItem {
+func buildMediaItems(ctx context.Context, client httputil.Doer, formats []rawFormat, metadata fbMetadata, finalURL string) []extract.MediaItem {
 	if len(formats) == 0 {
 		return nil
 	}
@@ -200,7 +200,7 @@ func buildMediaItems(ctx context.Context, client probe.Doer, formats []rawFormat
 	return items
 }
 
-func probeFormatSizes(ctx context.Context, client probe.Doer, formats []rawFormat, finalURL string) map[string]int64 {
+func probeFormatSizes(ctx context.Context, client httputil.Doer, formats []rawFormat, finalURL string) map[string]int64 {
 	if client == nil || len(formats) == 0 {
 		return nil
 	}
@@ -224,7 +224,7 @@ func probeFormatSizes(ctx context.Context, client probe.Doer, formats []rawForma
 			case <-probeCtx.Done():
 				return
 			}
-			size := probe.SizeWithDoer(probeCtx, client, raw, map[string]string{"Referer": finalURL, "User-Agent": facebookUserAgent})
+			size := httputil.SizeWithDoer(probeCtx, client, raw, map[string]string{"Referer": finalURL, "User-Agent": facebookUserAgent})
 			if size > 0 {
 				mu.Lock()
 				sizes[raw] = size

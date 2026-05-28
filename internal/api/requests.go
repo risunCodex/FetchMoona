@@ -10,6 +10,7 @@ import (
 
 	"fetchmoona/internal/extract"
 	"fetchmoona/internal/media"
+	"fetchmoona/internal/requestctx"
 	"fetchmoona/internal/storage"
 )
 
@@ -277,7 +278,7 @@ func executeMerge(ctx context.Context, req MediaRequest, mergeSvc MergeService, 
 	return result, nil
 }
 
-func buildJobResponse(job *storage.Job, prefix string) jobResponseData {
+func buildJobResponse(job *storage.Job, prefix string, deduplicated bool) jobResponseData {
 	var out jobResponseData
 	if job == nil {
 		return out
@@ -294,6 +295,7 @@ func buildJobResponse(job *storage.Job, prefix string) jobResponseData {
 	out.Error = job.Error
 	out.StatusURL = prefix + "/jobs/" + job.ID
 	out.ArtifactURL = prefix + "/jobs/" + job.ID + "/artifact"
+	out.Deduplicated = deduplicated
 	return out
 }
 
@@ -309,9 +311,21 @@ func normalizeRoutePrefix(prefix string) string {
 	return prefix
 }
 
-func createAsyncJob(options RouterOptions, extractSvc ExtractService, downloadSvc DownloadService, convertSvc ConvertService, mergeSvc MergeService, req JobRequest) (*storage.Job, error) {
+func createAsyncJob(ctx context.Context, options RouterOptions, extractSvc ExtractService, downloadSvc DownloadService, convertSvc ConvertService, mergeSvc MergeService, req JobRequest, priority storage.Priority) (*storage.Job, bool, error) {
 	if options.Jobs == nil || options.ArtifactStore == nil {
-		return nil, extract.WrapCode(extract.KindInternal, "job_service_unavailable", "job service is not configured", false, nil)
+		return nil, false, extract.WrapCode(extract.KindInternal, "job_service_unavailable", "job service is not configured", false, nil)
+	}
+	dedupKey := buildDedupKey(req)
+	if dedupKey != "" {
+		if existingID, found := options.Jobs.FindRunningJob(dedupKey); found {
+			existingJob, err := options.Jobs.Get(existingID)
+			if err == nil && existingJob != nil {
+				switch existingJob.State {
+				case storage.StatePending, storage.StateDownloading, storage.StateMerging, storage.StateConverting:
+					return existingJob, true, nil
+				}
+			}
+		}
 	}
 	runner := func(ctx context.Context, update func(storage.JobUpdate)) (*storage.Artifact, storage.JobMetadata, *storage.JobError) {
 		switch req.Type {
@@ -367,14 +381,48 @@ func createAsyncJob(options RouterOptions, extractSvc ExtractService, downloadSv
 			return nil, storage.JobMetadata{}, &storage.JobError{Code: "job_type_invalid", Message: "job type is invalid"}
 		}
 	}
-	job, err := options.Jobs.Create(req.Type, runner)
+	job, err := options.Jobs.Create(ctx, req.Type, priority, runner)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "too many concurrent jobs") {
-			return nil, extract.WrapCode(extract.KindRateLimited, "job_over_capacity", "too many concurrent jobs", true, err)
+			return nil, false, extract.WrapCode(extract.KindRateLimited, "job_over_capacity", "too many concurrent jobs", true, err)
 		}
-		return nil, err
+		return nil, false, err
 	}
-	return job, nil
+	if dedupKey != "" {
+		options.Jobs.RegisterDedup(dedupKey, job.ID)
+	}
+	return job, false, nil
+}
+
+func buildDedupKey(req JobRequest) string {
+	normalized := storage.NormalizeURL(req.URL)
+	if normalized == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString(normalized)
+	b.WriteByte('|')
+	b.WriteString(req.Type)
+	if v := strings.TrimSpace(req.Quality); v != "" {
+		b.WriteString("|q=")
+		b.WriteString(v)
+	}
+	if v := strings.TrimSpace(req.Format); v != "" {
+		b.WriteString("|f=")
+		b.WriteString(v)
+	}
+	if req.AudioOnly {
+		b.WriteString("|ao=1")
+	}
+	if v := strings.TrimSpace(req.VideoURL); v != "" {
+		b.WriteString("|vu=")
+		b.WriteString(storage.NormalizeURL(v))
+	}
+	if v := strings.TrimSpace(req.AudioURL); v != "" {
+		b.WriteString("|au=")
+		b.WriteString(storage.NormalizeURL(v))
+	}
+	return b.String()
 }
 
 func jobError(err error) *storage.JobError {
@@ -392,4 +440,17 @@ func requireService(available bool, code, message string) error {
 		return nil
 	}
 	return extract.WrapCode(extract.KindInternal, code, message, false, nil)
+}
+
+// jobPriorityFromContext determines job priority based on the actor type in the request context.
+func jobPriorityFromContext(ctx context.Context) storage.Priority {
+	actorType := requestctx.ActorType(ctx)
+	switch actorType {
+	case requestctx.ActorAPIKey:
+		return storage.PriorityPremium
+	case requestctx.ActorAnonymous, "":
+		return storage.PriorityFree
+	default:
+		return storage.PriorityFree
+	}
 }
