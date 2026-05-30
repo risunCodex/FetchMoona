@@ -31,7 +31,7 @@ RUN curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh
 
 # Install yt-dlp (nightly for latest YouTube fixes) + curl_cffi (for browser impersonation)
 RUN pip3 install --no-cache-dir --break-system-packages \
-    "yt-dlp @ https://github.com/yt-dlp/yt-dlp/releases/download/nightly/yt-dlp.tar.gz" \
+    "yt-dlp @ https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/yt-dlp.tar.gz" \
     "curl_cffi>=0.10,<0.15"
 
 # Copy binary from builder
