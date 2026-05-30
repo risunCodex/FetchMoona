@@ -2,142 +2,83 @@ package pixiv
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"net/http"
-	"net/url"
 	"regexp"
 	"strings"
 
 	"fetchmoona/internal/extract"
-	"fetchmoona/internal/outbound"
-	"fetchmoona/internal/httputil"
+	"fetchmoona/internal/httpx"
+	"fetchmoona/internal/httpx/cookie"
 )
 
-var artworkIDRegex = regexp.MustCompile(`artworks/(\d+)`)
+const referer = "https://www.pixiv.net/"
 
-// Extractor extracts media from Pixiv artworks.
-type Extractor struct{ client httputil.Getter }
+var urlPattern = regexp.MustCompile(`pixiv\.net/(?:en/)?artworks/(\d+)`)
 
-// NewExtractor creates a new Pixiv extractor with the given HTTP client.
-func NewExtractor(client httputil.Getter) *Extractor {
-	if client == nil {
-		c := outbound.NewDefaultHTTPClient()
-		client = httputil.GetterFunc(func(ctx context.Context, rawURL string, headers map[string]string) (*http.Response, error) {
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-			if err != nil {
-				return nil, err
-			}
-			for k, v := range headers {
-				req.Header.Set(k, v)
-			}
-			return c.Do(req)
-		})
-	}
+// Extractor extracts images from Pixiv artworks via the public AJAX API.
+type Extractor struct {
+	client *httpx.Client
+}
+
+// NewExtractor creates a Pixiv extractor. The cookie pool is unused (public API).
+func NewExtractor(client *httpx.Client, _ *cookie.Pool) *Extractor {
 	return &Extractor{client: client}
 }
 
-// Match returns true if the URL is a valid Pixiv URL.
-func Match(rawURL string) bool {
-	p, err := url.Parse(strings.TrimSpace(rawURL))
-	return err == nil && strings.Contains(strings.ToLower(p.Hostname()), "pixiv.net")
-}
-func (e *Extractor) Match(rawURL string) bool { return Match(rawURL) }
+// Platform returns the platform name.
+func (e *Extractor) Platform() string { return "pixiv" }
 
-// Extract extracts media metadata from a Pixiv URL.
-func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.ExtractOptions) (*extract.Result, error) {
-	id := extractArtworkID(rawURL)
-	if id == "" {
-		return nil, extract.Wrap(extract.KindInvalidInput, extract.ErrMsgInvalidURL, nil)
+// CanHandle reports whether the URL is a Pixiv artwork URL.
+func (e *Extractor) CanHandle(rawURL string) bool {
+	return urlPattern.MatchString(rawURL)
+}
+
+// Extract fetches illust metadata and page image URLs.
+func (e *Extractor) Extract(ctx context.Context, rawURL string) (*extract.Result, error) {
+	matches := urlPattern.FindStringSubmatch(rawURL)
+	if len(matches) < 2 {
+		return nil, extract.BadRequest("invalid pixiv URL")
 	}
-	apiURL := fmt.Sprintf("https://www.pixiv.net/ajax/illust/%s", id)
-	headers := map[string]string{"Referer": "https://www.pixiv.net/", "User-Agent": extract.DefaultUserAgent}
-	if opts.UseAuth && opts.CookieHeader != "" {
-		headers["Cookie"] = opts.CookieHeader
-	}
-	resp, err := e.client.Get(ctx, apiURL, headers)
+	illustID := matches[1]
+
+	// Fetch illust metadata.
+	metaURL := fmt.Sprintf("https://www.pixiv.net/ajax/illust/%s", illustID)
+	metaBody, err := e.client.Get(metaURL).
+		Referer(referer).
+		Header("Accept", "application/json").
+		Header("x-user-id", "0").
+		FetchJSON(ctx)
 	if err != nil {
-		return nil, extract.Wrap(extract.KindUpstreamFailure, extract.ErrMsgUpstreamFailure, err)
+		return nil, extract.Upstream("pixiv illust request failed", err)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, extract.Wrap(extract.KindUpstreamFailure, fmt.Sprintf("unexpected pixiv status: %d", resp.StatusCode), nil)
+	if strings.Contains(metaBody, `"error":true`) {
+		return nil, extract.AuthRequired()
 	}
-	var payload struct {
-		Error   bool   `json:"error"`
-		Message string `json:"message"`
-		Body    struct {
-			IllustTitle   string `json:"illustTitle"`
-			UserName      string `json:"userName"`
-			UserAccount   string `json:"userAccount"`
-			LikeCount     int64  `json:"likeCount"`
-			BookmarkCount int64  `json:"bookmarkCount"`
-			ViewCount     int64  `json:"viewCount"`
-			CommentCount  int64  `json:"commentCount"`
-			PageCount     int    `json:"pageCount"`
-			URLs          struct {
-				Original string `json:"original"`
-			} `json:"urls"`
-		} `json:"body"`
+
+	result := parseIllustMeta(metaBody)
+	if result.PostID == "" {
+		result.PostID = illustID
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return nil, extract.Wrap(extract.KindExtractionFailed, "invalid pixiv payload", err)
+
+	// Fetch original page URLs.
+	pagesURL := fmt.Sprintf("https://www.pixiv.net/ajax/illust/%s/pages", illustID)
+	pagesBody, err := e.client.Get(pagesURL).
+		Referer(referer).
+		Header("Accept", "application/json").
+		Header("x-user-id", "0").
+		FetchJSON(ctx)
+	if err != nil {
+		return nil, extract.Upstream("pixiv pages request failed", err)
 	}
-	if payload.Error {
-		return nil, extract.WrapCode(extract.KindExtractionFailed, "pixiv_extract_failed", extract.FirstNonEmpty(strings.TrimSpace(payload.Message), "pixiv extraction failed"), false, nil)
+
+	thumbnail, media := parsePages(pagesBody)
+	if len(media) == 0 {
+		return nil, extract.NoMedia()
 	}
-	if strings.TrimSpace(payload.Body.URLs.Original) == "" {
-		return nil, extract.WrapCode(extract.KindExtractionFailed, extract.ErrCodeNoMedia, extract.ErrMsgNoMediaFound, false, nil)
+	result.Media = media
+	if len(media) > 1 {
+		result.ContentType = "carousel"
 	}
-	items := make([]extract.MediaItem, 0, maxInt(1, payload.Body.PageCount))
-	totalSize := int64(0)
-	for i := 0; i < maxInt(1, payload.Body.PageCount); i++ {
-		pageURL := payload.Body.URLs.Original
-		if payload.Body.PageCount > 1 {
-			pageURL = strings.Replace(pageURL, "_p0", fmt.Sprintf("_p%d", i), 1)
-		}
-		size := httputil.SizeWithGetter(ctx, e.client, pageURL, headers)
-		totalSize += size
-		items = append(items, extract.MediaItem{Index: i, Type: "image", ThumbnailURL: pageURL, FileSizeBytes: size, Sources: []extract.MediaSource{{Quality: "original", URL: pageURL, Referer: "https://www.pixiv.net/", Origin: "https://www.pixiv.net", MIMEType: mimeTypeFromPixivURL(pageURL), Protocol: "https", Container: containerFromPixivURL(pageURL), FileSizeBytes: size}}})
-	}
-	return extract.NewResultBuilder(rawURL, "pixiv", "native").
-		Title(strings.TrimSpace(payload.Body.IllustTitle)).
-		Author(strings.TrimSpace(payload.Body.UserName), strings.TrimSpace(payload.Body.UserAccount)).
-		Engagement(payload.Body.ViewCount, payload.Body.LikeCount, payload.Body.CommentCount, 0, payload.Body.BookmarkCount).
-		Media(items).
-		Build(), nil
-}
-func extractArtworkID(rawURL string) string {
-	m := artworkIDRegex.FindStringSubmatch(rawURL)
-	if len(m) == 2 {
-		return m[1]
-	}
-	return ""
-}
-func mimeTypeFromPixivURL(rawURL string) string {
-	if value := extract.MIMETypeFromFormat(filepathExt(rawURL)); value != "" {
-		return value
-	}
-	return "image/jpeg"
-}
-func containerFromPixivURL(rawURL string) string {
-	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(filepathExt(rawURL))), ".")
-}
-func filepathExt(rawURL string) string {
-	p, _ := url.Parse(rawURL)
-	path := rawURL
-	if p != nil && p.Path != "" {
-		path = p.Path
-	}
-	idx := strings.LastIndex(path, ".")
-	if idx < 0 {
-		return ".jpg"
-	}
-	return path[idx:]
-}
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
+	result.Thumbnail = thumbnail
+	return result, nil
 }

@@ -1,132 +1,59 @@
 package extract
 
-import (
-	"errors"
-	"strings"
-)
+import "fmt"
+
+// ErrorKind classifies extraction errors for API responses
+type ErrorKind string
 
 const (
-	ErrCodeNoMedia        = "no_media"
-	ErrMsgInvalidURL      = "invalid url"
-	ErrMsgAuthRequired    = "authentication is required"
-	ErrMsgUpstreamFailure = "upstream request failed"
-	ErrMsgNoMediaFound    = "no media found"
+	KindAuthRequired ErrorKind = "auth_required"
+	KindNoMedia      ErrorKind = "no_media"
+	KindUnsupported  ErrorKind = "unsupported_platform"
+	KindUpstream     ErrorKind = "upstream_error"
+	KindTimeout      ErrorKind = "timeout"
+	KindBadRequest   ErrorKind = "bad_request"
 )
 
-func (e *AppError) Error() string {
-	if e == nil {
-		return "<nil>"
-	}
-	if e.Message != "" {
-		return e.Message
-	}
-	if e.Err != nil {
-		return e.Err.Error()
-	}
-	return string(e.Kind)
+// ExtractError is a typed error with a Kind for client classification
+type ExtractError struct {
+	Kind    ErrorKind
+	Message string
+	Err     error
 }
 
-func (e *AppError) Unwrap() error {
-	if e == nil {
-		return nil
+func (e *ExtractError) Error() string {
+	if e.Err != nil {
+		return fmt.Sprintf("%s: %s: %v", e.Kind, e.Message, e.Err)
 	}
+	return fmt.Sprintf("%s: %s", e.Kind, e.Message)
+}
+
+func (e *ExtractError) Unwrap() error {
 	return e.Err
 }
-func (e *AppError) Is(target error) bool {
-	other, ok := target.(*AppError)
-	return ok && e.Kind != "" && e.Kind == other.Kind
-}
-func Wrap(kind Kind, message string, err error) *AppError {
-	return &AppError{Kind: kind, Code: defaultCode(kind), Message: message, Retryable: defaultRetryable(kind), Err: err}
+
+// Helper constructors
+
+func AuthRequired() error {
+	return &ExtractError{Kind: KindAuthRequired, Message: "authentication required"}
 }
 
-func WrapCode(kind Kind, code, message string, retryable bool, err error) *AppError {
-	if strings.TrimSpace(code) == "" {
-		code = defaultCode(kind)
-	}
-	return &AppError{Kind: kind, Code: code, Message: message, Retryable: retryable, Err: err}
-}
-func AsAppError(err error) *AppError {
-	var appErr *AppError
-	if errors.As(err, &appErr) {
-		return appErr
-	}
-	return nil
-}
-func IsKind(err error, kind Kind) bool { return errors.Is(err, &AppError{Kind: kind}) }
-
-func SafeMessage(err error) string {
-	appErr := AsAppError(err)
-	if appErr == nil {
-		return "internal server error"
-	}
-	if appErr.Message != "" {
-		return appErr.Message
-	}
-	switch appErr.Kind {
-	case KindInvalidInput:
-		return "invalid input"
-	case KindUnsupportedPlatform:
-		return "platform is not supported"
-	case KindAuthRequired:
-		return "authentication is required"
-	case KindUpstreamFailure:
-		return "upstream request failed"
-	case KindExtractionFailed:
-		return "extraction failed"
-	case KindDownloadFailed:
-		return "download failed"
-	case KindMergeFailed:
-		return "merge failed"
-	case KindConvertFailed:
-		return "conversion failed"
-	case KindTimeout:
-		return "operation timed out"
-	default:
-		return "internal server error"
-	}
+func NoMedia() error {
+	return &ExtractError{Kind: KindNoMedia, Message: "no media found"}
 }
 
-func (e *AppError) CodeValue() string {
-	if e == nil {
-		return string(KindInternal)
-	}
-	if strings.TrimSpace(e.Code) != "" {
-		return e.Code
-	}
-	return defaultCode(e.Kind)
+func Unsupported(url string) error {
+	return &ExtractError{Kind: KindUnsupported, Message: fmt.Sprintf("no extractor for URL: %s", url)}
 }
 
-func defaultCode(kind Kind) string {
-	switch kind {
-	case KindInvalidInput:
-		return "invalid_input"
-	case KindUnsupportedPlatform:
-		return "unsupported_platform"
-	case KindAuthRequired:
-		return "auth_required"
-	case KindUpstreamFailure:
-		return "upstream_failure"
-	case KindExtractionFailed:
-		return "extract_failed"
-	case KindDownloadFailed:
-		return "download_failed"
-	case KindMergeFailed:
-		return "merge_failed"
-	case KindConvertFailed:
-		return "convert_failed"
-	case KindTimeout:
-		return "timeout"
-	default:
-		return "internal"
-	}
+func Upstream(msg string, err error) error {
+	return &ExtractError{Kind: KindUpstream, Message: msg, Err: err}
 }
 
-func defaultRetryable(kind Kind) bool {
-	switch kind {
-	case KindUpstreamFailure, KindDownloadFailed, KindTimeout:
-		return true
-	default:
-		return false
-	}
+func Timeout(msg string) error {
+	return &ExtractError{Kind: KindTimeout, Message: msg}
+}
+
+func BadRequest(msg string) error {
+	return &ExtractError{Kind: KindBadRequest, Message: msg}
 }

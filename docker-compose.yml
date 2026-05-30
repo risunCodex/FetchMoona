@@ -1,0 +1,30 @@
+# FetchMoona-go — Docker Compose
+# Usage:
+#   docker compose up -d --build    (build + start)
+#   docker compose logs -f          (tail logs)
+#   docker compose down             (stop + remove)
+
+services:
+  fetchmoona:
+    build: .
+    container_name: fetchmoona
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - downloads:/home/fetchmoona/downloads
+    env_file:
+      - .env
+    environment:
+      - HOST=0.0.0.0
+      - PORT=8080
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8080/api/v1/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  downloads:
+    driver: local

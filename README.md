@@ -1,114 +1,200 @@
-# Fetchmoona
+# FetchMoona-go v3
 
-[![Version](https://img.shields.io/badge/version-2.4.0-blue)](./CHANGELOG.md)
-[![Go](https://img.shields.io/badge/Go-1.21+-00ADD8?logo=go)](https://go.dev/)
-[![License](https://img.shields.io/badge/license-GPL--3.0-blue)](./LICENSE)
+Media extraction and download backend for [DownAria](https://downaria.vercel.app).
+Paste a social media URL, get back downloadable media with metadata.
 
-Fetchmoona is a Go service for extracting media metadata and producing downloadable artifacts from supported social URLs through a unified JSON API.
+## Requirements
 
-## What It Does
+- Go 1.24+
+- ffmpeg (optional — required for merge/convert and YouTube auto-merge)
+- yt-dlp (optional — enables universal extraction for non-native platforms)
+- curl_cffi 0.10.x–0.14.x (optional — enables yt-dlp browser impersonation for sites like Dailymotion)
 
-- native-first extraction for owned platforms like Twitter/X
-- universal extraction and source selection through `yt-dlp`
-- synchronous `download`, `convert`, and `merge` endpoints, with `/download` as the primary smart artifact endpoint
-- asynchronous jobs with priority queue, deduplication, persisted manifests, and artifact fetch endpoints
-- split route security: `/api/v1/*` stays anonymous by default, but switches to DB-backed `X-API-Key` enforcement when `public.system_config['fetchmoona.api_key_required']` is true; `/api/v1/web/*` stays HMAC-protected for trusted DownAria web traffic
-- optional single-binary mode: the main `fetchmoona` process can also run the Telegram bot in the same container/process
-- per-platform circuit breaker protection for external API calls
-- hybrid Redis with automatic in-memory fallback for rate limiting, nonce store, and bot sessions
-- structured error model, health reporting, and runtime safeguards
-- graceful shutdown with connection draining
-- pretty terminal logging mode with startup banner for interactive runs
-- Unicode-safe filenames and attachment headers with ASCII fallback
+## Setup
 
-## Current Internal Layout
+### Windows (PowerShell)
 
-```text
-internal/
-├── api/           # HTTP handlers, envelopes, health, async job routing
-├── bot/           # Telegram bot handlers, services, config, models, i18n
-├── botapp/        # Bot runtime wiring, webhook/polling, graceful shutdown
-├── config/        # Server config loading from env vars
-├── database/      # Shared pgxpool factory
-├── extract/       # Shared extract pipeline, normalization, cache
-├── httputil/      # HTTP client helpers, URL utilities, size probing
-├── logging/       # Structured logging setup
-├── media/         # Download, select, merge, convert orchestration
-├── outbound/      # SSRF guard and outbound HTTP client
-├── platform/      # Native/generic extractors with circuit breaker
-├── requestctx/    # Request-scoped context values
-├── runtime/       # Temp root, stats path, process env helpers
-├── storage/       # Jobs, artifacts, priority queue
-└── usage/         # DB-backed usage, API keys, rate limits, availability
-```
+```powershell
+# Clone and enter
+cd FetchMoona-go
 
-## Run
+# Copy env config (optional — runs fine without it)
+Copy-Item .env.example .env
 
-```bash
+# Port 8080 may be blocked on some Windows machines. Override:
+$env:PORT="9090"
+
+# Run
 go run ./cmd/fetchmoona
+
+# Build binary
+go build -o fetchmoona.exe ./cmd/fetchmoona
+.\fetchmoona.exe
 ```
 
-### Single-Binary Bot Mode
+PowerShell 5.1 Unicode fix (for CJK/emoji filenames in terminal output):
+```powershell
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+```
 
-- `cmd/fetchmoona` is the primary production entrypoint.
-- If `TELEGRAM_BOT_TOKEN` and `DATABASE_URL` are both set, the same `fetchmoona` process also starts the Telegram bot automatically.
-- You can override this behavior with:
-  - `FETCHMOONA_RUN_BOT=true` to force bot startup
-  - `FETCHMOONA_RUN_BOT=false` to disable bot startup even when bot credentials are present
-- Delivery mode is resolved automatically:
-  - webhook mode in production-like environments when `TELEGRAM_WEBHOOK_URL` is set
-  - long polling in local/dev when webhook config is absent
-- `go run ./cmd/bot` is kept as a standalone helper entrypoint for debugging, troubleshooting, or intentionally separate bot deployments. It supports polling mode only.
-- For normal Docker and production deployments, prefer `cmd/fetchmoona` and let it own backend + bot lifecycle together.
-- Fetchmoona server still runs without core DB tables for media routes.
-- Telegram bot auto-start still requires both `TELEGRAM_BOT_TOKEN` and `DATABASE_URL`.
-
-## Documentation
-
-- API routes and async flow are summarized in this README and `AGENTS.md`
-- Authentication:
-  - `/api/v1/*` is anonymous in media-only mode, or DB-enforced with `X-API-Key` when `public.system_config['fetchmoona.api_key_required']` is enabled
-  - `/api/v1/web/*` requires HMAC signed DownAria headers (`X-DA-Timestamp`, `X-DA-Nonce`, `X-DA-Signature`; optional `X-DA-User-Id`)
-- Environment defaults and optional knobs are documented in `.env.example`
-
-## Key Runtime Notes
-
-- native extractors always own their URLs first
-- `yt-dlp` does not override native extractor ownership
-- primary client flow is `extract -> download`; `/download` automatically escalates to merge, convert, or async job mode when needed
-- when `/download` returns `202 Accepted`, clients should poll the returned job URLs instead of creating jobs manually first
-- native media downloads use pooled Go HTTP via `grab`
-- outbound HTTP uses a guarded pooled client; pool size and response-header timeout can be tuned with `OUTBOUND_*` environment variables
-- direct hot-link sources can carry `Referer`/`Origin`, are preflighted before full download, and may fall back to `yt-dlp` when stale
-- request cookies are validated against real request hosts and never forwarded across host boundaries
-- Facebook extraction uses target-block scanning for videos/posts/stories and keeps image/video sources typed separately
-- Instagram extraction uses public GraphQL first, then cookie-backed Internal API fallback; stories require an authenticated cookie
-- outbound protection is based on blocked/private network rejection plus redirect revalidation, not per-platform allowlists
-- extraction cache uses shorter TTLs for signed or ephemeral source URLs
-- merge outputs are validated with `ffprobe`
-- merge requests include output-quality sanity checks against the requested target
-- async artifacts are stored with TTL and quota cleanup
-- `/health` caches temp-storage tree stats briefly so repeated health checks stay bounded
-- when `DATABASE_URL` is configured and the core backend tables are present, Fetchmoona also validates API keys from `public.api_keys`, loads DB-backed route limits from `public.rate_limit_rules`, and records usage analytics into `public.events` plus `public.daily_stats`
-- when the Telegram bot is enabled, it uses the same `DATABASE_URL` for bot user/referral/event tables
-- Telegram bot-only DB flows use `public.users`, `public.referral_codes`, `public.referral_redemptions`, and `public.events`
-- Telegram bot download-choice sessions are stored in Redis via `BOT_REDIS_URL` with automatic in-memory LRU fallback when Redis is unavailable
-- `BOT_REDIS_URL` backs bot sessions and rate limiting via a single shared go-redis client; `UPSTASH_REDIS_REST_URL`/`UPSTASH_REDIS_REST_TOKEN` are no longer used
-
-## Database Ownership
-
-- Server runtime:
-  - no core database tables required for extract/download/merge/convert
-  - with `DATABASE_URL` plus core backend tables, runtime also uses `public.api_keys`, `public.system_config`, `public.rate_limit_rules`, `public.events`, `public.daily_stats`, `public.system_stats`, and `public.users`
-  - `public.system_config` is part of the core shared schema and stores dynamic API-key, availability, and runtime config
-- Bot-only tables:
-  - `public.users`
-  - `public.referral_codes`
-  - `public.referral_redemptions`
-  - `public.events`
-
-## Test
+### Linux / macOS
 
 ```bash
-go test ./...
+cd FetchMoona-go
+
+# Copy env config (optional)
+cp .env.example .env
+
+# Run
+go run ./cmd/fetchmoona
+
+# Build binary
+go build -o fetchmoona ./cmd/fetchmoona
+./fetchmoona
 ```
+
+### ffmpeg (for merge/convert)
+
+```bash
+# Ubuntu/Debian
+sudo apt install ffmpeg
+
+# macOS
+brew install ffmpeg
+
+# Windows — download from https://ffmpeg.org/download.html, add to PATH
+# Or via scoop:
+scoop install ffmpeg
+```
+
+If ffmpeg is not in PATH, merge/convert endpoints return `503 Service Unavailable`.
+
+### yt-dlp (universal extraction)
+
+yt-dlp handles any platform not covered by native extractors (YouTube, Reddit,
+SoundCloud, Vimeo, Dailymotion, and 1000+ more).
+
+```bash
+# pip (recommended — same Python env)
+pip install yt-dlp
+
+# Some sites (Dailymotion, etc.) require browser impersonation via curl_cffi.
+# yt-dlp only supports curl_cffi 0.10.x–0.14.x — pin the version:
+pip install "curl_cffi>=0.10,<0.15"
+```
+
+Verify impersonation is active:
+```bash
+yt-dlp --list-impersonate-targets   # should list Chrome/Safari targets
+```
+
+If yt-dlp is not in PATH, only the 7 native platforms are supported.
+Override its location with `YTDLP_PATH`.
+
+## Environment Variables
+
+All optional. Server runs with zero config.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `HOST` | `127.0.0.1` | Bind address (loopback only) |
+| `PORT` | `8080` | Listen port |
+| `LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
+| `LOG_FORMAT` | `pretty` | `pretty` (colored) / `json` (structured) |
+| `EXTRACT_TIMEOUT` | `60s` | Max time per extraction |
+| `DOWNLOAD_STALE_TIMEOUT` | `100s` | Abort download if idle (no bytes) this long |
+| `DOWNLOAD_CONCURRENCY` | `4` | Initial parallel chunks per download (escalates to 12) |
+| `MAX_CONCURRENT_DOWNLOADS` | `6` | Server-wide max active downloads (tune to bandwidth) |
+| `DOWNLOAD_DIR` | `<temp>/fetchmoona` | Base directory for downloads |
+| `RATE_LIMIT_RPM` | `60` | Per-IP requests/min (`0` = disabled, max 1000) |
+| `BODY_SIZE_LIMIT_MB` | `10` | Max request body size (max 100) |
+| `SHUTDOWN_TIMEOUT` | `15s` | Graceful drain on SIGINT/SIGTERM |
+| `TASK_TTL` | `30m` | How long finished tasks stay queryable |
+| `MAX_TRACKED_TASKS` | `100` | Task records in memory before eviction (10–10000) |
+| `TWITTER_BEARER_TOKEN` | (built-in) | Override Twitter API bearer token |
+| `YTDLP_PATH` | (PATH lookup) | Override yt-dlp binary location |
+| `INTERNAL_API_KEY` | (none) | API key for `/api/v1/cookies` endpoints. If unset, loopback-only access. |
+
+## Supported Platforms
+
+### Native (full Chrome TLS fingerprint)
+
+| Platform | Auth Required | Notes |
+|----------|--------------|-------|
+| Twitter/X | No | Guest token auto-managed |
+| Facebook | Cookie (for stories/sensitive) | Public posts work without auth |
+| Instagram | Cookie (for private/restricted) | Public posts work without auth |
+| TikTok | No | Via tikwm.com API |
+| Threads | No | Multi-profile HTML fetch |
+| Pixiv | No | All content including R-18 |
+| Pinterest | No | Images + video |
+
+### Universal (via yt-dlp)
+
+Any other URL falls through to yt-dlp — YouTube, Reddit, SoundCloud, Vimeo,
+Dailymotion, Twitch, and 1000+ more. YouTube high-quality (1080p+) auto-merges
+video+audio with ffmpeg. Responses are identical to native (`extract_profile`
+differentiates: `risuncode.native` vs `external.dlp`).
+
+## Cookie Setup (Instagram / Facebook)
+
+For auth-gated content, add cookies via the API. Internal endpoints are
+restricted to loopback access by default. Set `INTERNAL_API_KEY` to allow
+remote access with `Authorization: Bearer <key>`.
+
+```bash
+# Add (auto-detects format: JSON array, Netscape, or raw header)
+curl -X POST http://127.0.0.1:8080/api/v1/cookies \
+  -H 'Content-Type: application/json' \
+  -d '{"domain":"instagram.com","cookies":"sessionid=...; csrftoken=..."}'
+
+# With API key (if INTERNAL_API_KEY is set):
+curl -X POST http://127.0.0.1:8080/api/v1/cookies \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer your-secret-key' \
+  -d '{"domain":"instagram.com","cookies":"sessionid=...; csrftoken=..."}'
+
+# List (values hidden)
+curl http://127.0.0.1:8080/api/v1/cookies
+
+# Remove
+curl -X DELETE http://127.0.0.1:8080/api/v1/cookies/<id>
+```
+
+Get cookies from browser DevTools → Application → Cookies:
+- **Instagram**: `sessionid` + `csrftoken`
+- **Facebook**: `c_user` + `xs`
+
+## API Endpoints
+
+### Public (client-facing)
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| `GET` | `/health` | Status, version, memory, uptime |
+| `POST` | `/api/v1/extract` | Extract media from URL |
+| `POST` | `/api/v1/download` | Start download task |
+| `GET` | `/api/v1/download/{id}` | Task status |
+| `GET` | `/api/v1/download/{id}/progress` | SSE progress stream |
+| `DELETE` | `/api/v1/download/{id}` | Cancel download |
+| `POST` | `/api/v1/merge` | Merge video + audio (requires ffmpeg) |
+| `POST` | `/api/v1/convert` | Convert format (requires ffmpeg) |
+
+### Internal (server management)
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| `POST` | `/api/v1/cookies` | Add cookie account |
+| `GET` | `/api/v1/cookies` | List cookie accounts |
+| `DELETE` | `/api/v1/cookies/{id}` | Remove cookie account |
+
+## Development
+
+```bash
+go test ./...     # 17 packages
+go vet ./...      # static analysis
+gofmt -l .        # formatting check
+```
+
+See [AGENTS.md](AGENTS.md) for architecture and coding conventions.

@@ -2,556 +2,230 @@ package main
 
 import (
 	"context"
-	"errors"
-	"flag"
 	"fmt"
-	"log"
 	"log/slog"
 	"net/http"
 	"os"
-	"os/exec"
 	"os/signal"
 	"strings"
 	"syscall"
 	"time"
 
-	botconfig "fetchmoona/internal/bot/config"
-	"fetchmoona/internal/botapp"
-	"github.com/joho/godotenv"
-
-	api "fetchmoona/internal/api"
-	apimiddleware "fetchmoona/internal/api/middleware"
-	config "fetchmoona/internal/config"
-	"fetchmoona/internal/database"
-	extract "fetchmoona/internal/extract"
-	logging "fetchmoona/internal/logging"
-	"fetchmoona/internal/media"
-	"fetchmoona/internal/outbound"
-	"fetchmoona/internal/platform"
-	facebookplatform "fetchmoona/internal/platform/facebook"
-	instagramplatform "fetchmoona/internal/platform/instagram"
-	pixivplatform "fetchmoona/internal/platform/pixiv"
-	threadsplatform "fetchmoona/internal/platform/threads"
-	tiktokplatform "fetchmoona/internal/platform/tiktok"
-	twitterplatform "fetchmoona/internal/platform/twitter"
+	"fetchmoona/internal/api"
+	"fetchmoona/internal/cache"
+	"fetchmoona/internal/config"
+	"fetchmoona/internal/download"
+	"fetchmoona/internal/extract"
+	"fetchmoona/internal/ffmpeg"
+	"fetchmoona/internal/httpx"
+	"fetchmoona/internal/httpx/cookie"
+	"fetchmoona/internal/platform/facebook"
+	"fetchmoona/internal/platform/instagram"
+	"fetchmoona/internal/platform/pinterest"
+	"fetchmoona/internal/platform/pixiv"
+	"fetchmoona/internal/platform/threads"
+	"fetchmoona/internal/platform/tiktok"
+	"fetchmoona/internal/platform/twitter"
 	"fetchmoona/internal/platform/ytdlp"
-	runtime "fetchmoona/internal/runtime"
-	"fetchmoona/internal/storage"
-	"fetchmoona/internal/usage"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"fetchmoona/internal/workspace"
+
+	"github.com/lmittmann/tint"
 )
 
-const Version = "2.3.0"
-
-type app struct {
-	server        *http.Server
-	jobManager    *storage.JobManager
-	cache         *extract.FileCache
-	merger        *media.Merger
-	artifactStore *storage.ArtifactStore
-	usageSvc      usage.UsageService
-	hybridStats   *api.HybridStatsStore
-	dbPool        *pgxpool.Pool
-	botRuntime    *botapp.Runtime
-	mediaLimiter  *apimiddleware.RateLimiter
-	jobLimiter    *apimiddleware.RateLimiter
-}
-
-func (a *app) Shutdown(ctx context.Context) error {
-	var errs []error
-
-	if a.botRuntime != nil {
-		slog.Info("shutdown_phase", "phase", "bot")
-		a.botRuntime.Close()
-	}
-
-	slog.Info("shutdown_phase", "phase", "http_server")
-	if err := a.server.Shutdown(ctx); err != nil {
-		errs = append(errs, fmt.Errorf("server shutdown: %w", err))
-	}
-
-	slog.Info("shutdown_phase", "phase", "job_manager")
-	if a.jobManager != nil {
-		if err := a.jobManager.Shutdown(ctx); err != nil {
-			slog.Warn("job_manager_shutdown_drain_timeout", "error", err)
-		}
-		if err := a.jobManager.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("job manager close: %w", err))
-		}
-	}
-
-	slog.Info("shutdown_phase", "phase", "caches_and_workers")
-	if a.cache != nil {
-		a.cache.Close()
-	}
-	if a.merger != nil {
-		a.merger.Stop()
-	}
-	if a.artifactStore != nil {
-		a.artifactStore.Close()
-	}
-	if a.usageSvc != nil {
-		a.usageSvc.Close()
-	}
-	if a.hybridStats != nil {
-		a.hybridStats.Close()
-	}
-	if a.mediaLimiter != nil {
-		a.mediaLimiter.Stop()
-	}
-	if a.jobLimiter != nil {
-		a.jobLimiter.Stop()
-	}
-
-	slog.Info("shutdown_phase", "phase", "database")
-	if a.dbPool != nil {
-		a.dbPool.Close()
-	}
-
-	if len(errs) > 0 {
-		return fmt.Errorf("shutdown errors: %v", errs)
-	}
-	return nil
-}
-
-// deps holds all initialized services wired together.
-type deps struct {
-	logger          *slog.Logger
-	extractSvc      api.ExtractService
-	downloader      api.DownloadService
-	merger          api.MergeService
-	mergerConcrete  *media.Merger // Concrete type for cleanup
-	converter       api.ConvertService
-	jobManager      *storage.JobManager
-	artifactStore   *storage.ArtifactStore
-	guard           *outbound.Guard
-	httpClient      *outbound.Client
-	cache           *extract.FileCache
-	depStatus       map[string]string
-	usageSvc        usage.UsageService
-	hybridStats     *api.HybridStatsStore
-	dbPool          *pgxpool.Pool
-	availabilitySvc *usage.AvailService
-}
-
-func buildDependencies(cfg config.Config) (*deps, error) {
-	logger, err := logging.NewLogger(logging.Config{Level: cfg.Logging.Level, Format: cfg.Logging.Format})
-	if err != nil {
-		return nil, err
-	}
-
-	guard, err := outbound.NewGuard(nil, outbound.Options{
-		BlockedCIDRs: cfg.Outbound.BlockedCIDRs,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	httpClient := outbound.NewHTTPClient(guard, outbound.HTTPClientOptions{
-		Timeout:               cfg.Extraction.Timeout,
-		MaxIdleConns:          cfg.Outbound.MaxIdleConns,
-		MaxIdleConnsPerHost:   cfg.Outbound.MaxIdleConnsPerHost,
-		MaxConnsPerHost:       cfg.Outbound.MaxConnsPerHost,
-		IdleConnTimeout:       cfg.Outbound.IdleConnTimeout,
-		ResponseHeaderTimeout: cfg.Outbound.ResponseHeaderTimeout,
-	})
-
-	cache, err := extract.NewFileCache(cfg.Cache.Dir, cfg.Cache.TTL)
-	if err != nil {
-		return nil, err
-	}
-
-	artifactStore, err := storage.NewArtifactStore(cfg.Artifacts.Dir, cfg.Artifacts.TTL, cfg.Artifacts.MaxBytes)
-	if err != nil {
-		return nil, err
-	}
-
-	jobManager, err := storage.NewJobManager(cfg.Jobs.Dir, artifactStore, cfg.Jobs.Timeout, 0)
-	if err != nil {
-		return nil, err
-	}
-
-	var dbPool *pgxpool.Pool
-	dsn := strings.TrimSpace(cfg.Usage.PostgresDSN)
-	if dsn != "" {
-		pool, poolErr := database.NewPool(context.Background(), dsn, database.PoolConfig{})
-		if poolErr != nil {
-			logger.Warn("database_pool_disabled", "reason", poolErr)
-		} else {
-			dbPool = pool
-		}
-	}
-
-	usageSvc, err := usage.NewService(context.Background(), dbPool)
-	if err != nil {
-		return nil, err
-	}
-
-	var hybridStats *api.HybridStatsStore
-	if dbPool != nil && !strings.EqualFold(strings.TrimSpace(os.Getenv("ENABLE_DB_STATS")), "false") {
-		hybridStats = api.NewHybridStatsStore(dbPool, logger)
-	}
-
-	var availabilitySvc *usage.AvailService
-	if usageSvc != nil && usageSvc.Enabled() {
-		availabilitySvc = usage.NewAvailService(usageSvc.Pool(), 15*time.Second)
-	}
-
-	// Platform extractors
-	breakerRegistry := platform.NewBreakerRegistry(5, 30*time.Second)
-	twitterClient := twitterplatform.NewClient(httpClient, "")
-	registry := extract.NewRegistry(
-		extract.Entry{Platform: "twitter", Extractor: platform.NewGuardedExtractor(twitterplatform.NewExtractor(twitterClient), breakerRegistry, "twitter")},
-		extract.Entry{Platform: "tiktok", Extractor: platform.NewGuardedExtractor(tiktokplatform.NewExtractor(nil), breakerRegistry, "tiktok")},
-		extract.Entry{Platform: "instagram", Extractor: platform.NewGuardedExtractor(instagramplatform.NewExtractor(httpClient), breakerRegistry, "instagram")},
-		extract.Entry{Platform: "threads", Extractor: platform.NewGuardedExtractor(threadsplatform.NewExtractor(httpClient), breakerRegistry, "threads")},
-		extract.Entry{Platform: "facebook", Extractor: platform.NewGuardedExtractor(facebookplatform.NewExtractor(httpClient.HTTPClient()), breakerRegistry, "facebook")},
-		extract.Entry{Platform: "pixiv", Extractor: platform.NewGuardedExtractor(pixivplatform.NewExtractor(httpClient), breakerRegistry, "pixiv")},
-	)
-	ytdlpExtractor := ytdlp.NewExtractor(cfg.YTDLP.BinaryPath, nil)
-	extractSvc := extract.NewServiceWithOptions(registry, ytdlpExtractor, guard, cache, []extract.ServiceOption{extract.WithTimeout(cfg.Extraction.Timeout)}, logger)
-
-	// Media services
-	downloader := media.NewDownloader(httpClient, cfg.Security.MaxDownloadBytes, cfg.YTDLP.BinaryPath, cfg.Media.DownloadConcurrency, cfg.Media.DownloadConcurrencySocial, logger)
-	converter := media.NewConverter(logger)
-	merger := media.NewMerger(downloader, cfg.YTDLP.BinaryPath, extractSvc, cfg.Security.MaxOutputBytes, cfg.Security.MaxDuration, logger)
-	merger.SetWorkspaceTTL(cfg.Media.WorkspaceTTL)
-
-	depStatus := map[string]string{
-		"yt_dlp":  dependencyStatus(cfg.YTDLP.BinaryPath, "yt-dlp", "yt-dlp.exe"),
-		"ffmpeg":  dependencyStatus("ffmpeg", "ffmpeg.exe"),
-		"ffprobe": dependencyStatus("ffprobe", "ffprobe.exe"),
-		"got":     "native",
-	}
-
-	return &deps{
-		logger:          logger,
-		extractSvc:      extractSvc,
-		downloader:      downloader,
-		merger:          merger,
-		mergerConcrete:  merger,
-		converter:       converter,
-		jobManager:      jobManager,
-		artifactStore:   artifactStore,
-		guard:           guard,
-		httpClient:      httpClient,
-		cache:           cache,
-		depStatus:       depStatus,
-		usageSvc:        usageSvc,
-		hybridStats:     hybridStats,
-		dbPool:          dbPool,
-		availabilitySvc: availabilitySvc,
-	}, nil
-}
+const version = "3.0.0"
 
 func main() {
-	loadDotEnv()
-	versionFlag := flag.Bool("version", false, "Print version and exit")
-	flag.Parse()
+	printBanner()
 
-	if *versionFlag {
-		fmt.Printf("Fetchmoona v%s\n", Version)
-		os.Exit(0)
+	cfg := config.Load()
+	logger := newLogger(cfg)
+	slog.SetDefault(logger)
+
+	// Shared HTTP client (uTLS browser emulation) and cookie pool.
+	step("TLS Client", "Chrome_146 + Firefox_147 h2 fingerprint")
+	client := httpx.NewClient(httpx.WithLogger(logger))
+	pool := cookie.NewPool()
+
+	// Extractor registry with all platforms.
+	nativeCount := 7
+	step("Extractors", fmt.Sprintf("%d native platforms registered", nativeCount))
+	registry := extract.NewRegistry(cfg.ExtractTimeout,
+		twitter.NewExtractor(client, pool),
+		facebook.NewExtractor(client, pool),
+		instagram.NewExtractor(client, pool),
+		tiktok.NewExtractor(client, pool),
+		threads.NewExtractor(client, pool),
+		pixiv.NewExtractor(client, pool),
+		pinterest.NewExtractor(client, pool),
+		ytdlp.NewExtractor(pool), // catch-all — must be last
+	)
+
+	// yt-dlp availability.
+	if ytdlp.Available() {
+		step("yt-dlp", fmt.Sprintf("available (%s), universal fallback enabled", ytdlp.BinaryPath()))
+	} else {
+		step("yt-dlp", "not found — only native platforms supported")
 	}
 
-	cfg, err := config.LoadFromEnv()
+	// Workspace initialization (temp dir lifecycle).
+	step("Workspace", cfg.DownloadDir)
+	workspace.SetRoot(cfg.DownloadDir)
+	if err := workspace.EnsureRoot(); err != nil {
+		logger.Error("workspace init failed", "error", err)
+		os.Exit(1)
+	}
+
+	// Download engine.
+	step("Downloader", fmt.Sprintf("chunks 2MB, workers 4->12, stale %s", cfg.DownloadStaleTimeout))
+	dlCfg := download.DefaultConfig()
+	dlCfg.Concurrency = cfg.DownloadConcurrency
+	dlCfg.StaleTimeout = cfg.DownloadStaleTimeout
+	dlCfg.OutputDir = workspace.Dir("downloads")
+	engine := download.NewEngine(client, dlCfg)
+
+	// Startup cleanup of orphaned temp files.
+	if n, err := workspace.Cleanup(); err != nil {
+		logger.Warn("startup cleanup failed", "error", err)
+	} else if n > 0 {
+		step("Cleanup", fmt.Sprintf("%d orphaned artifacts removed", n))
+	}
+
+	// Background task eviction.
+	step("Eviction", fmt.Sprintf("TTL %s, max %d tasks", cfg.TaskTTL, cfg.MaxTrackedTasks))
+	stopEvict := startEviction(engine, cfg, logger)
+	defer close(stopEvict)
+
+	// Extract result cache.
+	step("Cache", "in-memory LRU, TTL 10m, max 256 entries")
+	extractCache, err := cache.New(workspace.Dir("cache"), 10*time.Minute, 256)
 	if err != nil {
-		log.Fatal(err)
+		logger.Warn("cache init failed, running without cache", "error", err)
 	}
 
-	d, err := buildDependencies(cfg)
-	if err != nil {
-		log.Fatal(err)
-	}
-	if cfg.Security.RequireAPIKey && (d.usageSvc == nil || !d.usageSvc.Enabled()) {
-		log.Fatal("FETCHMOONA_REQUIRE_API_KEY=true requires core usage database schema and DATABASE_URL")
-	}
-
-	// Initialize ConfigService if ENABLE_DB_CONFIG=true
-	if strings.ToLower(strings.TrimSpace(os.Getenv("ENABLE_DB_CONFIG"))) == "true" {
-		if d.usageSvc == nil || !d.usageSvc.Enabled() {
-			log.Fatal("ENABLE_DB_CONFIG=true requires DATABASE_URL to be set")
-		}
-		cfgSvc := config.NewConfigService(d.usageSvc.Pool(), d.logger)
-		if err := validateRequiredConfigs(cfgSvc); err != nil {
-			log.Fatal(err)
-		}
-		d.logger.Info("config_service_enabled", "source", "database")
+	// FFmpeg availability.
+	if ffmpeg.Available() {
+		step("FFmpeg", "available (merge/convert enabled)")
+	} else {
+		step("FFmpeg", "not found (merge/convert disabled)")
 	}
 
-	server, mediaLimiter, jobLimiter, err := newServer(cfg, d)
-	if err != nil {
-		log.Fatal(err)
+	// Rate limiting.
+	if cfg.RateLimitRPM > 0 {
+		step("Rate Limit", fmt.Sprintf("%d req/min per IP", cfg.RateLimitRPM))
+	} else {
+		step("Rate Limit", "disabled")
 	}
 
-	application := &app{
-		server:        server,
-		jobManager:    d.jobManager,
-		cache:         d.cache,
-		merger:        d.mergerConcrete,
-		artifactStore: d.artifactStore,
-		usageSvc:      d.usageSvc,
-		hybridStats:   d.hybridStats,
-		dbPool:        d.dbPool,
-		mediaLimiter:  mediaLimiter,
-		jobLimiter:    jobLimiter,
+	fmt.Println()
+
+	// HTTP server.
+	server := api.NewServer(cfg, logger, registry, engine, pool, extractCache, client, version)
+	serverCtx, serverCancel := context.WithCancel(context.Background())
+	defer serverCancel()
+	srv := &http.Server{
+		Addr:              cfg.Addr(),
+		Handler:           server.Handler(serverCtx),
+		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	runServer(srv, cfg, logger)
+}
 
+// newLogger builds a slog logger based on config (pretty via tint, or JSON).
+func newLogger(cfg config.Config) *slog.Logger {
+	level := parseLevel(cfg.LogLevel)
+	var handler slog.Handler
+	if cfg.LogFormat == "json" {
+		handler = slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: level})
+	} else {
+		handler = tint.NewHandler(os.Stdout, &tint.Options{Level: level, TimeFormat: time.Kitchen})
+	}
+	return slog.New(handler)
+}
+
+// startEviction runs a ticker that evicts expired and overflow tasks.
+func startEviction(engine *download.Engine, cfg config.Config, logger *slog.Logger) chan struct{} {
+	stop := make(chan struct{})
+	tracker := engine.Tracker()
 	go func() {
-		d.logger.Info("server_starting", "version", Version, "addr", cfg.HTTP.Addr)
-		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			d.logger.Error("server_stopped", "error", err)
-			stop()
+		ticker := time.NewTicker(5 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				expired := tracker.EvictExpired(cfg.TaskTTL)
+				overflow := tracker.EvictOverflow(cfg.MaxTrackedTasks)
+				if expired+overflow > 0 {
+					logger.Debug("evicted tasks", "expired", expired, "overflow", overflow)
+				}
+			}
+		}
+	}()
+	return stop
+}
+
+// runServer starts the HTTP server and handles graceful shutdown.
+func runServer(srv *http.Server, cfg config.Config, logger *slog.Logger) {
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+
+	errCh := make(chan error, 1)
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			errCh <- err
 		}
 	}()
 
-	// Production entrypoint: the backend owns bot lifecycle unless explicitly disabled.
-	botEnabled, botRequired := resolveBotMode()
-	if botEnabled {
-		botCfg, err := botconfig.Load()
-		if err != nil {
-			if botRequired {
-				log.Fatal(err)
-			}
-			d.logger.Warn("bot_disabled", "reason", err)
-		} else if strings.TrimSpace(botCfg.DatabaseURL) == "" {
-			if botRequired {
-				log.Fatal("telegram bot requires DATABASE_URL when bot mode is enabled")
-			}
-			d.logger.Warn("bot_disabled", "reason", "DATABASE_URL missing for bot runtime")
-		} else {
-			botRuntime, err := botapp.NewRuntime(ctx, botCfg)
-			if err != nil {
-				if botRequired || botapp.IsPermanentStartError(err) {
-					log.Fatal(err)
-				}
-				d.logger.Warn("bot_disabled", "reason", err)
-			} else {
-				application.botRuntime = botRuntime
-				if botRuntime.DeliveryMode() == botconfig.DeliveryModeWebhook {
-					mux := http.NewServeMux()
-					mux.Handle(botRuntime.WebhookPath(), http.HandlerFunc(botRuntime.HandleWebhook))
-					mux.Handle("/", server.Handler)
-					server.Handler = mux
-					go func() {
-						select {
-						case <-ctx.Done():
-							return
-						case <-time.After(500 * time.Millisecond):
-						}
-						if err := botRuntime.ConfigureWebhook(); err != nil && ctx.Err() == nil {
-							if botapp.IsPermanentStartError(err) {
-								d.logger.Error("bot_disabled", "error", err, "reason", "permanent webhook setup failure")
-								return
-							}
-							d.logger.Error("bot_webhook_setup_failed", "error", err)
-						}
-					}()
-				} else {
-					go func() {
-						for ctx.Err() == nil {
-							if err := botRuntime.StartPolling(ctx); err != nil && ctx.Err() == nil {
-								if botapp.IsPermanentStartError(err) {
-									d.logger.Error("bot_disabled", "error", err, "reason", "permanent startup failure")
-									return
-								}
-								d.logger.Error("bot_stopped", "error", err, "retry_in", "15s")
-								select {
-								case <-ctx.Done():
-									return
-								case <-time.After(15 * time.Second):
-								}
-								continue
-							}
-							return
-						}
-					}()
-				}
-			}
-		}
-	}
+	step("Server", fmt.Sprintf("listening on %s", cfg.Addr()))
+	fmt.Println()
 
-	<-ctx.Done()
-	d.logger.Info("shutdown_signal_received")
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if err := application.Shutdown(shutdownCtx); err != nil {
-		d.logger.Error("shutdown_error", "error", err)
+	select {
+	case err := <-errCh:
+		logger.Error("server failed", "error", err)
+		os.Exit(1)
+	case <-quit:
+		logger.Info("shutting down")
+		ctx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+		defer cancel()
+		if err := srv.Shutdown(ctx); err != nil {
+			logger.Error("shutdown error", "error", err)
+		}
+		logger.Info("server stopped")
 	}
-	d.logger.Info("shutdown_complete")
 }
 
-func resolveBotMode() (enabled bool, required bool) {
-	raw := strings.ToLower(strings.TrimSpace(os.Getenv("FETCHMOONA_RUN_BOT")))
-	switch raw {
-	case "1", "true", "yes", "on":
-		return true, true
-	case "0", "false", "no", "off":
-		return false, false
-	case "":
-		return strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")) != "", false
+// parseLevel maps a string to an slog.Level.
+func parseLevel(s string) slog.Level {
+	switch strings.ToLower(s) {
+	case "debug":
+		return slog.LevelDebug
+	case "warn":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
 	default:
-		return strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")) != "", false
+		return slog.LevelInfo
 	}
 }
 
-func loadDotEnv() {
-	files := []string{".env.local", ".env"}
-	for _, path := range files {
-		if _, err := os.Stat(path); err != nil {
-			continue
-		}
-		values, err := godotenv.Read(path)
-		if err != nil {
-			continue
-		}
-		for key, value := range values {
-			if _, exists := os.LookupEnv(key); exists {
-				continue
-			}
-			_ = os.Setenv(key, value)
-		}
-	}
+// printBanner prints the ASCII art startup banner.
+func printBanner() {
+	banner := `
+    ___     _       _     __  __
+   / __\___| |_ ___| |__ |  \/  | ___   ___  _ __   __ _
+  / _\/ _ \ __/ __| '_ \| |\/| |/ _ \ / _ \| '_ \ / _' |
+ / / |  __/ || (__| | | | |  | | (_) | (_) | | | | (_| |
+ \/   \___|\__\___|_| |_|_|  |_|\___/ \___/|_| |_|\__,_|
+                                              go v` + version + `
+`
+	fmt.Print(banner)
+	fmt.Println("  Initializing...")
+	fmt.Println()
 }
 
-func newServer(cfg config.Config, d *deps) (*http.Server, *apimiddleware.RateLimiter, *apimiddleware.RateLimiter, error) {
-	logging.PrintStartupBanner(os.Stdout, cfg.HTTP.Addr, d.depStatus, cfg.Logging.Format)
-	d.logger.Info("dependency_readiness", "yt_dlp", d.depStatus["yt_dlp"], "ffmpeg", d.depStatus["ffmpeg"], "ffprobe", d.depStatus["ffprobe"])
-	d.logger.Info("api_auth_mode", "force_api_key", cfg.Security.RequireAPIKey, "usage_enabled", d.usageSvc != nil && d.usageSvc.Enabled())
-
-	// RouterOptions still consume the in-memory RateLimiter type directly.
-	// Keep optional DB-backed route limiting separate in middleware below.
-	d.logger.Info("rate_limiter_init", "mode", "in_memory")
-	mediaLimiter := apimiddleware.NewRateLimiter(10, 100)
-	jobLimiter := apimiddleware.NewRateLimiter(5, 50)
-	redisURL := os.Getenv("REDIS_URL")
-
-	// Initialize nonce store (hybrid Redis + in-memory)
-	var nonceStore apimiddleware.WebNonceStore
-	if os.Getenv("ENABLE_REDIS_NONCE_STORE") == "true" && redisURL != "" {
-		d.logger.Info("nonce_store_init", "mode", "hybrid_redis")
-		nonceStore = apimiddleware.NewHybridNonceStore(redisURL, 5*time.Minute, d.logger)
-	} else {
-		d.logger.Info("nonce_store_init", "mode", "in_memory")
-		nonceStore = apimiddleware.NewInMemoryNonceStore()
-	}
-
-	routerOptions := api.RouterOptions{
-		Health: api.HealthOptions{
-			Dependencies: d.depStatus,
-			Cache:        d.cache,
-			TempDir:      runtime.Root(),
-			ActiveCount:  d.jobManager.ActiveCount,
-			ActiveJobs:   d.jobManager.ActiveJobs,
-		},
-		Security: api.SecurityOptions{
-			Guard:          d.guard,
-			MaxOutputBytes: cfg.Security.MaxOutputBytes,
-			ProxyMaxBytes:  cfg.Security.ProxyMaxBytes,
-		},
-		Jobs:                       d.jobManager,
-		ArtifactStore:              d.artifactStore,
-		OutboundClient:             d.httpClient,
-		Usage:                      d.usageSvc,
-		Availability:               d.availabilitySvc,
-		MediaLimiter:               mediaLimiter,
-		JobLimiter:                 jobLimiter,
-		ReadyFn:                    func() bool { return true },
-		WebSharedSecret:            cfg.Auth.WebSharedSecret,
-		WebSignatureMaxAge:         cfg.Auth.WebSignatureMaxAge,
-		ProxyResponseHeaderTimeout: cfg.Outbound.ResponseHeaderTimeout,
-	}
-	if d.hybridStats != nil {
-		routerOptions.Stats = d.hybridStats
-	}
-
-	baseHandler := api.NewMux(d.logger, d.extractSvc, d.downloader, d.converter, d.merger, routerOptions)
-
-	var handler http.Handler = baseHandler
-	handler = apimiddleware.Chain(
-		handler,
-		apimiddleware.RequestID(),
-		apimiddleware.CORS(),
-		apimiddleware.ServiceAvailability(apimiddleware.AvailabilityMiddlewareOptions{Service: d.availabilitySvc}),
-		apimiddleware.RouteSecurity(apimiddleware.RouteSecurityOptions{
-			APIKeyRequirement: d.usageSvc,
-			APIKeyValidator:   d.usageSvc,
-			ForceAPIKey:       cfg.Security.RequireAPIKey,
-			WebTrust: apimiddleware.WebTrustConfig{
-				SharedSecret: cfg.Auth.WebSharedSecret,
-				MaxAge:       cfg.Auth.WebSignatureMaxAge,
-				NonceStore:   nonceStore,
-			},
-		}),
-		apimiddleware.DBRateLimit(apimiddleware.NewDBRateLimiter(apimiddleware.DBRateLimitConfig{
-			Provider: apimiddleware.NewDBRateLimitProviderFunc(func(ctx context.Context) ([]apimiddleware.DBRateLimitRule, error) {
-				rules, err := d.usageSvc.RateLimitRules(ctx)
-				if err != nil {
-					return nil, err
-				}
-				out := make([]apimiddleware.DBRateLimitRule, 0, len(rules))
-				for _, rule := range rules {
-					out = append(out, apimiddleware.DBRateLimitRule{
-						Channel:       rule.Channel,
-						ID:            rule.ID,
-						RoutePattern:  rule.RoutePattern,
-						RoleName:      rule.RoleName,
-						MaxRequests:   rule.MaxRequests,
-						WindowSeconds: rule.WindowSeconds,
-						Active:        rule.Active,
-					})
-				}
-				return out, nil
-			}),
-			RoleResolver: apimiddleware.NewDBRateLimitRoleResolverFunc(func(ctx context.Context, actorType, userID, apiKeyID string) (string, error) {
-				return d.usageSvc.ResolveRateLimitRole(ctx, actorType, userID, apiKeyID)
-			}),
-		})),
-		apimiddleware.Logging(d.logger),
-		apimiddleware.Recover(d.logger),
-	)
-
-	return &http.Server{
-		Addr:         cfg.HTTP.Addr,
-		Handler:      handler,
-		ReadTimeout:  cfg.HTTP.ReadTimeout,
-		WriteTimeout: cfg.HTTP.WriteTimeout,
-		IdleTimeout:  cfg.HTTP.IdleTimeout,
-	}, mediaLimiter, jobLimiter, nil
-}
-
-var requiredConfigKeys = []string{
-	"MAX_DOWNLOAD_BYTES",
-	"MAX_OUTPUT_BYTES",
-	"EXTRACT_TIMEOUT",
-	"JOB_TIMEOUT",
-}
-
-func validateRequiredConfigs(cfgSvc *config.ConfigService) error {
-	var missing []string
-	for _, key := range requiredConfigKeys {
-		if _, err := cfgSvc.Get(key); err != nil {
-			missing = append(missing, key)
-		}
-	}
-	if len(missing) > 0 {
-		return fmt.Errorf("required config keys missing from DB and environment: %s", strings.Join(missing, ", "))
-	}
-	return nil
-}
-
-func dependencyStatus(names ...string) string {
-	for _, name := range names {
-		name = strings.TrimSpace(name)
-		if name == "" {
-			continue
-		}
-		if _, err := exec.LookPath(name); err == nil {
-			return "ok"
-		}
-	}
-	return "unavailable"
+// step prints a formatted initialization step.
+func step(name, detail string) {
+	fmt.Printf("  \033[32m+\033[0m %-14s %s\n", name, detail)
 }

@@ -1,7 +1,44 @@
+# Binaries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+fetchmoona
+
+# Test artifacts
+*.test
+*.out
+coverage.html
+
+# Temp/workspace
+.dl_*
+*.part
+*.part.tmp
+merge_*
+convert_*
+
+# IDE
+.idea/
+.vscode/
+.kiro/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Environment (keep .env.example, ignore actual env)
 .env
 .env.local
 .env.production
-.fetchmoona-runtime/
-*.exe
-fetchmoona
 
+# Debug probes
+cmd/dbg*/
+dbg*.exe
+
+# Python cache (from curl_cffi tests)
+__pycache__/
+*.pyc

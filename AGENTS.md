@@ -1,287 +1,273 @@
-# Fetchmoona Agent Guide
+# AGENTS.md — FetchMoona-go v3
 
-This file is for coding agents working in this repository. (v2.4.0)
-It captures the project's build/test commands, API intent, and coding style.
+Media extraction and download backend for DownAria. Local REST API with 7 native
+platform extractors + yt-dlp universal fallback, full Chrome HTTP/2 fingerprinting
+via bogdanfinn/tls-client, hardened against SSRF/injection/DoS.
 
-## Project Summary
+## Stack
 
-- Fetchmoona is a Go service for extracting media metadata and producing downloadable artifacts.
-- Primary client flow is `extract -> download`.
-- `/api/v1/download` is the main artifact endpoint.
-- `/api/v1/download` may return either:
-  - `200` with a streamed file, or
-  - `202` with async job metadata to poll.
-- Smart Selection (YouTube): Prefer direct non-HLS candidates first. Automatically fall back to alternate/HLS sources if primary choice fails preflight or download.
-- `/api/v1/jobs` is a support endpoint for polling/artifact retrieval, not the normal first step for clients.
-- Async jobs can be cancelled with `DELETE /api/v1/jobs/{id}`.
-- Liveness/readiness probes are available at `/healthz/live` and `/healthz/ready`.
+- Go 1.24+, `net/http` (Go 1.22+ routing, no framework)
+- `log/slog` structured logging (`tint` pretty / JSON)
+- `bogdanfinn/tls-client` — full Chrome/Firefox fingerprint (TLS + HTTP/2 SETTINGS + ALPN/ALPS)
+- Profiles: Chrome_146, Firefox_147 (Cloudflare-bypass verified)
+- Core deps: godotenv, uuid, tls-client, tint, testify
 
-## Repo Layout
+## Commands
 
-- `cmd/fetchmoona/` - primary production entrypoint and wiring.
-- `cmd/fetchmoona/` can run backend-only or backend + Telegram bot in one process.
-- `cmd/bot/` - standalone helper entrypoint for debugging or intentionally separate bot deployments.
-- `internal/api/` - HTTP handlers, envelopes, validation, health, async job routing.
-- `internal/api/middleware/` - HTTP-only middleware such as auth, observability, CORS, rate limiting, and DB-backed route limits.
-- `internal/bot/` - Telegram bot handlers, services, config, models, i18n, and session management.
-- `internal/botapp/` - bot runtime wiring, webhook/polling lifecycle, and graceful shutdown.
-- `internal/config/` - server config loading from env vars with validation.
-- `internal/database/` - shared pgxpool factory with connection pool configuration.
-- `internal/extract/` - shared extract pipeline, normalization, filename generation, cache.
-- `internal/httputil/` - HTTP client helpers, URL utilities, and remote size probing.
-- `internal/logging/` - structured logging setup.
-- `internal/media/` - download, select, merge, convert orchestration.
-- `internal/outbound/` - SSRF guard and outbound HTTP client behavior.
-- `internal/platform/` - native and generic extractor integrations with circuit breaker protection.
-- `internal/requestctx/` - request-scoped context values shared across HTTP, extraction, media, and usage logging.
-- `internal/runtime/` - temp root helpers, persistent stats path helpers, and process environment helpers.
-- `internal/storage/` - jobs, artifact persistence, and priority-based job queue.
-- `internal/usage/` - DB-backed usage service, API key validation, rate limit rules, and availability management.
+```sh
+# Build
+go build ./cmd/fetchmoona
 
-## Runtime And Persistence
+# Run (loads .env then serves)
+go run ./cmd/fetchmoona
 
-- Ephemeral task data belongs under `runtime.Root()` / `runtime.Subdir(...)`, which defaults to `os.TempDir()/fetchmoona`.
-  - This includes artifacts, jobs, downloads, merges, conversions, workspaces, extract cache unless explicitly configured, and temporary cookie files.
-  - Override with `FETCHMOONA_TEMP_DIR`.
-- Stats are persistent local state and must not use the temp/runtime root.
-  - `newStatsStore()` uses `runtime.EnsureStatsDir()`.
-  - Default path is user local app data: `<local-app-data>/Fetchmoona/stats/stats.json`.
-  - Override with `FETCHMOONA_STATS_DIR`.
-- Do not reintroduce `FETCHMOONA_RUNTIME_DIR`; only `FETCHMOONA_TEMP_DIR` and `FETCHMOONA_STATS_DIR` are supported.
-- Keep `.env.example` minimal: required active values first, optional knobs commented out.
+# Tests
+go test ./...
 
-## External Rule Files
+# Verify
+go vet ./...
+gofmt -l .
+```
 
-- No `.cursor/rules/`, `.cursorrules`, or `.github/copilot-instructions.md` files are present in this repo at the time of writing.
-- If one is added later, treat it as higher priority than this file.
+## Architecture
 
-## Build Commands
+```
+cmd/fetchmoona/main.go         wiring: workspace → cache → registry → engine → server
+internal/
+  api/                         router, middleware, handlers:
+                                 extract, download, merge, convert, cookies, health
+  cache/                       in-memory LRU cache with TTL for extract results
+  config/                      env-driven Config with defaults
+  download/                    chunked downloader: task, retry, progress, chunk, resume, engine
+  extract/                     Result/MediaItem types, Extractor interface, Registry, ParseRegexInt64
+  ffmpeg/                      merge, convert, verify (ffprobe), cross-platform exec
+  httpx/                       tls-client fluent HTTP (Chrome_146/Firefox_147 h2)
+    cookie/                    cookie parser (JSON/Netscape/raw) + multi-account pool
+  media/                       shared utilities: format, quality, filename, probe, strings
+  platform/                    one package per platform extractor
+    twitter/ facebook/ instagram/ tiktok/ threads/ pixiv/ pinterest/
+    ytdlp/                     universal catch-all via yt-dlp subprocess (command, decode, errors)
+  security/                    SSRF validation, safe paths, safe filenames, URL redaction
+  workspace/                   temp dir lifecycle, cleanup, MinimalEnv for subprocesses
+```
 
-- Run the service:
-  - `go run ./cmd/fetchmoona`
-- Build the binary:
-  - `go build -o fetchmoona.exe ./cmd/fetchmoona`
-- Build without specifying output name:
-  - `go build ./cmd/fetchmoona`
+### Request flow
 
-## Test Commands
+1. `api` handler validates input → `security.ValidateURL`
+2. Cache check (hit → return immediately)
+3. `extract.Registry.Detect` picks the first extractor whose `CanHandle` matches
+   (native extractors first; yt-dlp is the catch-all, registered last)
+4. Native: `httpx.Client` (tls-client h2) fetch + parse. yt-dlp: subprocess `--dump-single-json`
+5. `enrichMedia()` runs parallel `media.Probe` for file sizes + generates filenames
+6. Result cached, returned to client
+7. Downloads (auto-routed by request fields):
+   - normal: `media.Probe` → chunk plan → concurrent goroutines → assemble → atomic rename
+   - `audio_url` set: download video + audio parallel (chunked) → `ffmpeg.Merge` → mp4
+   - `audio_only` + `format`: download source → `ffmpeg.Convert` → mp3/m4a/aac
+8. Merge/Convert endpoints: download pair → `ffmpeg.Merge`/`Convert` → verify → return
 
-- Run all tests:
-  - `go test ./...`
-- Run one package:
-  - `go test ./internal/api`
-  - `go test ./internal/media`
-- Run one named test in one package:
-  - `go test ./internal/api -run TestDownloadEndpointUsesConvertForHLSAudioSource`
-  - `go test ./internal/media -run TestSelectPrefersSeparateMP4AndM4A`
-- Run tests verbosely:
-  - `go test -v ./...`
-- Re-run a package without test cache:
-  - `go test -count=1 ./internal/api`
+## Extractor contract
 
-## Formatting And Tooling
+```go
+Platform() string
+CanHandle(url string) bool
+Extract(ctx context.Context, url string) (*extract.Result, error)
+```
 
-- Format Go files with:
-  - `gofmt -w <files>`
-- The codebase relies on standard Go formatting rather than custom formatting rules.
-- There is no dedicated lint configuration checked in right now; use idiomatic Go and keep code `gofmt`-clean.
+Constructor: `NewExtractor(client *httpx.Client, pool *cookie.Pool)`.
 
-## Verified Command Notes
+## Platform strategies
 
-- Full backend verification:
-  - `go test ./...`
-  - `go vet ./...`
-- Focused runtime/stats verification:
-  - `go test ./internal/runtime ./internal/api -count=1`
+Native extractors own specific URL patterns (checked first, in order). Any URL
+not claimed by a native extractor falls through to yt-dlp (catch-all, registered
+last). There is **no fallback** — if a native extractor claims a URL, it handles
+it exclusively. yt-dlp NEVER touches URLs that native extractors match.
 
-## Core Product Rules
+| Platform  | Strategy                                          | Cookies | Profile |
+|-----------|---------------------------------------------------|---------|---------|
+| Twitter/X | GraphQL guest token → FxTwitter NSFW fallback     | auto    | native  |
+| Facebook  | HTML scrape, public → cookie fallback, multi-regex author | yes | native |
+| Instagram | GraphQL GET + Internal API mobile fallback         | yes     | native  |
+| TikTok    | tikwm.com API                                     | no      | native  |
+| Threads   | Multi-profile fetch + scoring + engagement parse  | no      | native  |
+| Pixiv     | AJAX API (`/ajax/illust/{id}` + `/pages`)         | no      | native  |
+| Pinterest | originals/ scan + v1.pinimg.com video detection   | no      | native  |
+| *(others)* | yt-dlp subprocess (`--dump-single-json`)          | pool    | external |
 
-- Preserve native-first extraction ownership.
-  - Native extractors win for owned platforms.
-  - Generic `yt-dlp` is fallback/universal, not the first choice when a native extractor applies.
-- Keep source-page orchestration on the shared extract pipeline.
-  - `/extract`, `/download`, `/merge`, and async download jobs should not drift into separate extraction behavior.
-- Keep `/download` as the main artifact doorway.
-  - It may resolve to direct download, merge, convert, or async follow-up.
-- Keep `/jobs` as secondary support.
-- Keep ephemeral files under the temp runtime root and persistent stats under the dedicated stats dir.
-- Keep download/merge/convert source-page workflows on the shared extract pipeline.
+`Result.ExtractProfile` differentiates the source: `risuncode.native` (set by
+registry when empty) vs `external.dlp` (set explicitly by the yt-dlp extractor).
 
-## API Contract Rules
+## API endpoints
 
-- Public JSON envelopes should stay consistent:
-  - success: `success`, `response_time_ms`, `data`
-  - error: `success`, `response_time_ms`, `error`
-- Preserve public fields unless there is a deliberate contract change:
-  - `extract_profile`
-  - `filename`
-  - stable error `kind` / `code`
-- `X-Fetchmoona-Mode` is diagnostic metadata, not the main public contract.
-- If `/download` returns `202`, clients are expected to follow returned job URLs.
-- If clients cancel jobs, cancellation should propagate through `JobManager.Cancel` and mark state as `cancelled`.
-- Request-scoped cookies are accepted for any valid request host by default.
-- Cookie headers require at least one valid destination URL; reject cookie-only requests without a valid destination.
-- `/api/v1/download`, `/api/v1/merge`, and `/api/v1/convert` are media routes and should stay wrapped by rate limiting when a limiter is configured.
+All responses: `{"ok": bool, "data": {...}, "error": "code", "message": "...", "response_time_ms": N}`
 
-## Authentication
+### Public (client-facing)
 
-- Route security split:
-  - `/api/v1/*` is anonymous in media-only mode
-  - `/api/v1/web/*` requires HMAC web trust headers (`X-DA-Timestamp`, `X-DA-Nonce`, `X-DA-Signature`; optional `X-DA-User-Id`)
-- Health routes (`/health`, `/healthz/live`, `/healthz/ready`) stay unauthenticated.
-- For local dev/integration with DownAria, keep `WEB_SHARED_SECRET` consistent in both services.
+| Method | Path                              | Purpose                        |
+|--------|-----------------------------------|--------------------------------|
+| GET    | /health                           | status, version, memory, uptime |
+| POST   | /api/v1/extract                   | `{url}` → media result (cached) |
+| POST   | /api/v1/download                  | `{url, filename?, author?, title?}` → task id |
+| GET    | /api/v1/download/{id}             | task status                    |
+| GET    | /api/v1/download/{id}/progress    | SSE progress events            |
+| DELETE | /api/v1/download/{id}             | cancel + cleanup               |
+| POST   | /api/v1/merge                     | `{video_url, audio_url, format?}` → output |
+| POST   | /api/v1/convert                   | `{url, format, audio_only?}` → output |
 
-### Configuration
-- Route security: `WEB_SHARED_SECRET` and `WEB_SIGNATURE_MAX_AGE`
-- Shared database: `DATABASE_URL`
-  - Media server runtime does not require core DB tables for extract/download/merge/convert.
-  - When `DATABASE_URL` and the core backend tables are present, runtime also enables DB-backed API-key validation from `public.api_keys`, dynamic API-key requirement from `public.system_config['fetchmoona.api_key_required']`, DB route limits from `public.rate_limit_rules`, usage events in `public.events`, daily rollups in `public.daily_stats`, and user/tier lookup from `public.users`.
-  - If `DATABASE_URL` is set but the core backend schema is absent, backend media routes fail open to anonymous/media-only behavior while bot-specific DB flows can still run.
-	- Bot flows use `public.users`, `public.referral_codes`, `public.referral_redemptions`, and `public.events`.
-	- Bot download-choice sessions are Redis-backed via `BOT_REDIS_URL` with in-memory LRU fallback (hybrid store); they must not be persisted in Supabase/Postgres.
-	- `BOT_REDIS_URL` is optional; bot starts in degraded mode (in-memory only) when unset.
-- Telegram bot:
-	- Bot runtime uses webhook mode in production when `TELEGRAM_WEBHOOK_URL` is configured, and long polling elsewhere.
-	- `cmd/fetchmoona` auto-starts the bot when `TELEGRAM_BOT_TOKEN` is present, unless `FETCHMOONA_RUN_BOT=false`.
-	- Bot auto-start also requires `DATABASE_URL`.
-	- `FETCHMOONA_RUN_BOT=true` forces combined single-binary startup.
-	- `cmd/bot` is not the preferred production path; keep it as a debug/ops helper unless the bot is intentionally deployed separately. It supports polling mode only.
-	- `TELEGRAM_WEBHOOK_SECRET` is optional and should be verified from `X-Telegram-Bot-Api-Secret-Token` when set.
-	- Bot uses a single shared go-redis client (`BOT_REDIS_URL`) for both session store and rate limiting; do not pass Upstash REST URL/TOKEN values.
-	- Bot downloads are bounded by a worker pool semaphore (`BOT_MAX_CONCURRENT_DOWNLOADS`, default 5).
-	- Bot extract and download operations retry with exponential backoff on transient errors.
-	- Bot graceful shutdown drains in-flight handlers with a 30s timeout.
-- Runtime paths: `FETCHMOONA_TEMP_DIR`, `FETCHMOONA_STATS_DIR`
-- Limits: `MAX_DOWNLOAD_BYTES` (default 892MB), `MAX_OUTPUT_BYTES` (default 892MB)
-- Media tuning: `WORKSPACE_TTL`, `YTDLP_CONCURRENT_FRAGMENTS`
-- API nonce store: `REDIS_URL` (optional, hybrid with in-memory fallback)
+### Internal (server management)
 
-### Standalone Mode
-- `/api/v1/*` accepts anonymous traffic in media-only mode.
-- `/api/v1/*` switches to `X-API-Key` enforcement only when `public.system_config['fetchmoona.api_key_required']` resolves true through the DB-backed usage service.
-- `/api/v1/web/*` always remains web-trust protected when enabled in the server pipeline.
+| Method | Path                              | Purpose                        |
+|--------|-----------------------------------|--------------------------------|
+| POST   | /api/v1/cookies                   | `{domain, cookies}`            |
+| GET    | /api/v1/cookies                   | list accounts + health         |
+| DELETE | /api/v1/cookies/{id}              | remove account                 |
 
-## Health And Diagnostics
+## Shared utility packages
 
-- `/health` is the richer diagnostic endpoint and can render HTML or JSON.
-- When auth is configured, unauthenticated `/health` should expose only minimal safe data.
-- `/healthz/live` always returns basic liveness.
-- `/healthz/ready` reflects readiness via `RouterOptions.ReadyFn`.
-- File transfer stability: response write deadlines are disabled for `/proxy`, `/download` (stream), and job artifact delivery.
-- Expensive health values are cached:
-  - process memory: 10 seconds
-  - disk/RAM/network: 5 seconds
-- Health dashboard HTML lives in `internal/api/health_dashboard.html` and is embedded with `go:embed`; do not move it back into a raw string.
+All platform extractors MUST use these shared helpers. Do NOT create per-package
+copies of string/URL/quality utilities.
 
-## Code Style
+| Package | Key exports | Purpose |
+|---------|-------------|---------|
+| `media` | `ExtFromURL`, `ExtOrDefault`, `QualityLabel`, `QualityFromURL` | Extension + quality detection |
+| `media` | `UnescapeJSON`, `HTMLUnescape`, `Dedupe`, `DedupeStrings` | String utilities (shared across all platforms) |
+| `media` | `BuildFilename`, `SafeFilename`, `Probe`, `WithReferer` | Filename gen, remote probe with options |
+| `extract` | `ParseRegexInt64`, `Int64Ptr` | Engagement parsing helper |
+| `security` | `ValidateURL`, `SafeFilename`, `SafePath`, `RedactURL` | Single source of truth for validation |
+| `workspace` | `Root`, `Dir`, `Ensure`, `Cleanup`, `MinimalEnv` | Temp dir lifecycle |
+| `ffmpeg` | `Merge`, `Convert`, `Verify`, `Run`, `Available` | FFmpeg operations |
+| `cache` | `New`, `Key`, `Get`, `Set`, `Evict` | Extract result caching |
 
-- Follow idiomatic Go.
-- Prefer small, ownership-based packages under `internal/`.
-- Reuse existing helpers before adding new abstractions.
-- Avoid duplicating orchestration across sync and async paths.
-- Prefer explicit control flow over clever abstractions.
-- Keep exported APIs minimal.
-- Keep structs and field names clear and stable.
-- Use `camelCase` for private identifiers and `PascalCase` for exported ones.
-- Prefer descriptive names over shortened ones unless the abbreviation is standard Go (`ctx`, `req`, `err`).
+## Conventions
 
-## Imports
+- Files stay under ~300 lines; split by concern
+- Error messages: `"package: what happened, actionable context"`
+- No nil errors — always return descriptive error or valid result
+- **Never expose internal errors to clients** — log detailed error, return generic message
+- `httpx.WithAllowPrivate()` is **test-only**
+- Downloader stale timeout is **idle-based** (no bytes for N seconds)
+- Download concurrency **auto-escalates** from 4→12 workers per task (IDM-style ramp-up)
+- Server-wide download cap: `MAX_CONCURRENT_DOWNLOADS=6` (tuned for 300Mbps; queues beyond cap)
+- Config values are **range-clamped** (concurrency 1–64, RPM 0–1000, etc.)
+- CDN headers auto-detected per platform URL (`headersForURL` in `api/download.go`)
+- Content type for Facebook detected from **original URL** (redirects strip markers)
+- Engagement counts use `*int64` (absent ≠ zero); use `extract.ParseRegexInt64` for parsing
+- Filenames: `author_title_hash_[DownAria.vercel.app].ext` via `media.BuildFilename`
+- ContentType vocabulary: `"video"`, `"image"`, `"carousel"` (multi-item), `"reel"`, `"story"`, `"post"`, `"ugoira"`
+- Quality labels: video → `"1080p"`, `"720p"` etc via `media.QualityLabel`; image → `"1920x1080"` or `"original"`
+- Thumbnail: lightweight preview URL (not original); Pixiv uses `regular` (master1200)
+- **No per-package wrappers** — call `media.*` / `extract.*` / `security.*` directly
+- Logging: only lifecycle events at INFO; outgoing HTTP only logged on error (WRN); poll requests silenced
+- **SSRF validation on ALL user-supplied URLs** — including `audio_url`, redirect targets, tikwm responses
+- **ffmpeg paths validated** — reject protocol prefixes (`concat:`, `http://`, `pipe:`, etc.)
+- **Internal endpoints** (`/api/v1/cookies`) require loopback or `INTERNAL_API_KEY`
 
-- Use standard Go import grouping as produced by `gofmt`.
-- Keep standard library imports first, then internal module imports.
-- Do not manually align or sort imports beyond what `gofmt` does.
+## Known Limitations & Workarounds
 
-## Types And Data Modeling
+### Pixiv CDN blocks HEAD requests
+Some Pixiv CDN nodes return a 146-byte error page for HEAD. The probe uses
+`GET Range: bytes=0-0` as fallback, parsing `Content-Range` for total size.
+Configured via `media.WithReferer("https://www.pixiv.net/")`.
 
-- Prefer concrete structs for API/data models.
-- Use interfaces for service boundaries and pluggable behaviors only where already consistent with the package.
-- Keep request/response structs explicit and JSON-tagged.
-- Preserve stable JSON field names and avoid renaming public fields casually.
-- Use explicit config structs in `internal/config`; validate new env knobs in `config/validate.go` (merged into `config/load.go`).
+### Facebook CDN URLs expire (~30 min)
+The `oe` query param is a hex Unix timestamp. Cached results may contain expired
+URLs. Client should re-extract if download fails with 403.
 
-## Error Handling
+### Facebook sensitive/stories content
+Requires cookie (`c_user` + `xs`). Without auth, extractor returns
+`auth_required` error. No free "tikwm for Facebook" alternative exists.
 
-- Prefer the structured app error model from `internal/extract`.
-- Use stable `kind`/`code` pairs.
-- Return safe client-facing messages.
-- Preserve retryability semantics where applicable.
-- Do not introduce ad-hoc error strings for public HTTP behavior when an existing code/kind fits.
-- If you add a new public error code, update docs and tests.
+### Instagram rate limiting
+GraphQL public endpoint rate-limits aggressively. Fallback chain:
+1. GraphQL public (no cookie)
+2. GraphQL with cookie from pool
+3. Internal API mobile endpoint with cookie + CSRF token
 
-## Correctness Priorities
+### Twitter guest token rotation
+Guest tokens expire after ~3 hours. The `graphql.go` token manager auto-refreshes.
+Bearer token is configurable via `TWITTER_BEARER_TOKEN` env var.
 
-- Prefer correctness over site-specific shortcuts.
-- Avoid hardcoding platform names if a source-trait heuristic can solve the problem.
-- Treat signed and hot URLs as ephemeral.
-- Respect SSRF guard and outbound validation.
-- Preflight direct media where appropriate.
-- Propagate `Referer` and `Origin` when anti-hotlink behavior requires them.
-- Do not leak cookies across host boundaries.
-- Do not reintroduce cookie platform or host allowlists unless product requirements explicitly change.
-- Do not reintroduce platform-specific outbound host allowlists unless product requirements explicitly change.
-- Defer `ffmpeg`/merge requirements until the selected mode actually needs them.
-- Validate merged/converted outputs with `ffprobe` where applicable.
-- Preserve cancellation-aware contexts in async jobs, download, merge, and convert flows.
-- Preserve job JSON read/write safety; job state files are synchronized by `JobManager`.
-- Preserve ArtifactStore's narrow lock scope: heavy file moves happen before manifest/quota locks.
+### yt-dlp is a separate subprocess (own HTTP stack)
+yt-dlp does NOT use `bogdanfinn/tls-client` — it's a Python subprocess with its
+own networking. Our Chrome fingerprint only applies to native extractors and the
+Go download engine. For sites requiring browser impersonation (Dailymotion, etc.),
+yt-dlp uses `curl_cffi`, which must be installed separately.
 
-## Filenames And Unicode
+**curl_cffi version constraint:** yt-dlp only supports curl_cffi `0.5.10` and
+`0.10.x`–`0.14.x`. `pip install curl_cffi` defaults to the latest (e.g. 0.15.0)
+which yt-dlp reports as "unsupported" and silently disables impersonation. Pin it:
+```sh
+pip install "curl_cffi>=0.10,<0.15"
+yt-dlp --list-impersonate-targets   # verify targets appear
+```
 
-- Preserve Unicode scripts in metadata and safe filenames.
-- Keep filename sanitization deterministic.
-- Preserve Windows reserved-name protections.
-- Do not regress ASCII fallback behavior for `Content-Disposition`.
+### yt-dlp format filtering
+`decode.go` skips stream protocols (`m3u8`, `dash`, etc. — not directly
+downloadable). Video-only DASH formats (YouTube 1080p+) are paired with the best
+audio via `AudioURL` + `NeedsMerge: true`. Merge output is always mp4 regardless
+of source container. yt-dlp CDN URLs (googlevideo, dmcdn) are signed — no Referer
+needed for download.
 
-## Testing Expectations
+### Port 8080 blocked on Windows
+Some Windows machines have port 8080 occupied. Use `PORT=9090` env override.
 
-- Add or update tests whenever touching:
-  - extraction
-  - selection
-  - download
-  - merge
-  - convert
-  - async orchestration
-  - filename behavior
-  - error taxonomy
-- Prefer regression tests for real bugs already seen:
-  - HLS handling
-  - hot/signed URL expiry
-  - selector mismatches
-  - cookie/header propagation
-  - async parity
-  - Windows filename edge cases
-- After substantial changes, run `go test ./...`.
-- Run `go vet ./...` after broad backend/security/runtime changes.
-- Add runtime path tests when touching `internal/runtime`.
-- Add API tests when changing auth, health, stats, cancellation, or rate limiting.
+### PowerShell 5.1 Unicode display
+Terminal shows `?` for CJK/emoji. The actual UTF-8 content is correct.
+Fix: `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8`
 
-## Docs Expectations
+### TLS fingerprint detection
+`bogdanfinn/tls-client` provides full Chrome_146 h2 fingerprint including:
+- TLS ClientHello (cipher suites, extensions, curves)
+- HTTP/2 SETTINGS frame (header table size, max concurrent streams, window size)
+- ALPN/ALPS negotiation
+- Header order and pseudo-header priority
 
-- Update docs when changing public API behavior, response fields, error codes, or primary flow guidance.
-- Keep `README.md`, `CHANGELOG.md`, and `AGENTS.md` aligned.
+This passes Akamai fingerprint checks and Cloudflare bot detection.
+Using raw `net/http` or `refraction-networking/utls` with h1.1 creates
+ALPN/ALPS contradictions that trigger Cloudflare challenges.
 
-## Do / Don't
+### SSRF protection
+All outgoing requests pass through `security.ValidateURL` which blocks:
+- Private/loopback/link-local IPs
+- CGNAT range (100.64.0.0/10)
+- Cloud metadata endpoints (169.254.169.254)
+- `.local` / `.internal` suffixes
+- DNS resolution to private IPs
 
-- Do preserve native-first behavior.
-- Do preserve smart `/download` behavior across sync and async flows.
-- Do keep runtime/temp handling centralized.
-- Do keep stats persistent and separate from temp runtime data.
-- Don't bypass the shared extract pipeline for source-page workflows.
-- Don't add platform-specific hacks when a generic heuristic can solve the issue.
-- Don't introduce a new public field or error code without updating docs and tests.
-- Don't reintroduce `FETCHMOONA_RUNTIME_DIR`.
+`httpx.WithAllowPrivate()` bypasses this for **tests only**.
 
-## Reliability And Concurrency
+## Security
 
-- **Priority queue**: async jobs use a priority-based waiting queue (admin > vip > premium > free) with configurable max concurrent, max waiting, and wait timeout.
-- **Job deduplication**: identical URLs reuse running jobs instead of creating duplicates.
-- **Circuit breaker**: per-platform circuit breakers (5 failures → open, 30s cooldown) in `internal/platform/breaker.go` wrap extractors via `GuardedExtractor`.
-- **Hybrid Redis**: API rate limiter, nonce store, and bot session store all use Redis-primary with in-memory fallback; automatic degradation and recovery via health checks.
-- **Bot worker pool**: bounded concurrent downloads via semaphore (`BOT_MAX_CONCURRENT_DOWNLOADS`, default 5).
-- **Bot retry**: extract and download operations retry with exponential backoff + jitter on transient errors only.
-- **Graceful shutdown**: HTTP server drains connections, bot handlers drain via WaitGroup, job manager stops accepting new jobs and waits for active ones.
-- **DB pool consolidation**: single shared `pgxpool.Pool` with configurable `MaxConns`/`MinConn` via `internal/database/pool.go`.
-- **Per-query timeouts**: all DB reads use 5s timeout, writes use 3s timeout.
-- **Parallel album downloads**: bot album items download concurrently (max 3) instead of sequentially.
-- **Extract caching**: bot caches extracted `*Media` in session store so callback quality picks skip re-extraction.
-- **Rate limit rule caching**: bot caches DB rate limit rules for 30s to avoid per-request queries.
+- TLS: full Chrome h2 fingerprint (Akamai-verified, Cloudflare-bypass proven)
+- SSRF: unified validation in `security.ValidateURL`, enforced in `httpx.Client`
+  - Redirect validation: each hop validated (prevents open-redirect SSRF)
+  - DNS rebinding mitigation: redirect targets re-validated
+  - `audio_url` field validated same as primary URL
+  - ffmpeg paths reject protocol prefixes (prevents `concat:`, `http://` injection)
+- Paths: `security.SafePath` + `security.SafeFilename` validate all output paths
+  - UTF-8 safe truncation (never splits multi-byte characters)
+  - `filenameFromURL` output sanitized before use
+- Logs: `security.RedactURL` redacts sensitive query params (token, key, secret)
+- No `InsecureSkipVerify` — all TLS certificates validated
+- Body limit middleware on all routes
+- Per-IP sliding-window rate limiting (uses `RemoteAddr` only, ignores XFF)
+  - Fails closed when IP tracking exceeds capacity (100k IPs)
+- Cookie values never exposed in list endpoint responses
+- Internal endpoints (`/api/v1/cookies`) restricted:
+  - Default: loopback-only (127.0.0.1, ::1)
+  - With `INTERNAL_API_KEY`: Bearer token auth from any source
+- Request IDs sanitized (alphanumeric + dashes, max 64 chars)
+- SSE connections capped at 10 min duration, 10 subscribers per task
+- Download chunks verified on assembly (size mismatch = error, not silent corruption)
+- yt-dlp subprocess: URL scheme whitelist (http/https only), stdout capped, process group kill
+
+## Testing
+
+```sh
+go test ./...                              # all 17 packages
+go test ./internal/media/ -v               # utility tests
+go test ./internal/platform/twitter/ -v    # single platform
+LIVE_FP=1 go test ./internal/httpx/ -v     # fingerprint echo (network)
+LIVE_SO=1 go test ./internal/httpx/ -v     # Cloudflare bypass (network)
+LIVE_ALL=1 go test ./internal/httpx/ -v    # all profiles vs CF (network)
+```

@@ -3,125 +3,72 @@ package twitter
 import (
 	"context"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
+	"log/slog"
 	"regexp"
-	"strings"
 
 	"fetchmoona/internal/extract"
-	"fetchmoona/internal/httputil"
+	"fetchmoona/internal/httpx"
+	"fetchmoona/internal/httpx/cookie"
 )
 
-const DefaultSyndicationBaseURL = "https://cdn.syndication.twimg.com/tweet-result"
+const fxTwitterAPI = "https://api.fxtwitter.com"
 
-var statusPattern = regexp.MustCompile(`/status/(\d+)`)
-
-type Client struct {
-	httpClient httputil.Getter
-	baseURL    string
-}
-
-type tweetData struct {
-	ID, Text, AuthorName, AuthorHandle string
-	Engagement                         extract.Engagement
-	Media                              []extract.MediaItem
-}
+var (
+	statusPattern = regexp.MustCompile(`(?:twitter\.com|x\.com)/(?:\w+)/status/(\d+)`)
+	userPattern   = regexp.MustCompile(`(?:twitter\.com|x\.com)/(\w+)/status/`)
+)
 
 // Extractor extracts media from Twitter/X posts.
-type Extractor struct{ client *Client }
-
-func NewClient(httpClient httputil.Getter, baseURL string) *Client {
-	if strings.TrimSpace(baseURL) == "" {
-		baseURL = DefaultSyndicationBaseURL
-	}
-	return &Client{httpClient: httpClient, baseURL: baseURL}
+type Extractor struct {
+	client *httpx.Client
+	pool   *cookie.Pool
 }
 
-// NewExtractor creates a new Twitter extractor with the given HTTP client.
-func NewExtractor(client *Client) *Extractor { return &Extractor{client: client} }
-
-// Match returns true if the URL is a valid Twitter/X URL.
-func Match(rawURL string) bool {
-	parsed, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil {
-		return false
-	}
-	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
-	if host != "x.com" && host != "www.x.com" && host != "twitter.com" && host != "www.twitter.com" {
-		return false
-	}
-	return statusPattern.MatchString(parsed.Path)
+// NewExtractor creates a Twitter extractor.
+func NewExtractor(client *httpx.Client, pool *cookie.Pool) *Extractor {
+	return &Extractor{client: client, pool: pool}
 }
 
-func (e *Extractor) Match(rawURL string) bool { return Match(rawURL) }
+// Platform returns the platform name.
+func (e *Extractor) Platform() string { return "twitter" }
 
-func ExtractStatusID(rawURL string) (string, error) {
-	parsed, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil {
-		return "", fmt.Errorf("parse url: %w", err)
-	}
-	matches := statusPattern.FindStringSubmatch(parsed.Path)
-	if len(matches) != 2 {
-		return "", fmt.Errorf("status id not found")
-	}
-	return matches[1], nil
+// CanHandle reports whether the URL is a Twitter/X status URL.
+func (e *Extractor) CanHandle(url string) bool {
+	return statusPattern.MatchString(url)
 }
 
-func (c *Client) FetchTweet(ctx context.Context, statusID string, opts extract.ExtractOptions) (*tweetData, error) {
-	if c == nil || c.httpClient == nil {
-		return nil, extract.Wrap(extract.KindInternal, "twitter client is not configured", nil)
+// Extract fetches media via GraphQL with an FxTwitter fallback.
+func (e *Extractor) Extract(ctx context.Context, rawURL string) (*extract.Result, error) {
+	matches := statusPattern.FindStringSubmatch(rawURL)
+	if len(matches) < 2 {
+		return nil, extract.BadRequest("invalid twitter URL")
 	}
-	apiURL := fmt.Sprintf("%s?id=%s&token=0", strings.TrimRight(c.baseURL, "/"), url.QueryEscape(statusID))
-	headers := map[string]string{"Accept": "application/json", "Referer": "https://platform.twitter.com/"}
-	if opts.UseAuth && opts.CookieHeader != "" && httputil.SameHost("https://twitter.com/i/status/"+statusID, apiURL) {
-		headers["Cookie"] = opts.CookieHeader
-	}
-	resp, err := c.httpClient.Get(ctx, apiURL, headers)
-	if err != nil {
-		return nil, extract.Wrap(extract.KindUpstreamFailure, "twitter upstream request failed", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return nil, extract.Wrap(extract.KindUpstreamFailure, strings.TrimSpace(string(body)), fmt.Errorf("unexpected twitter status: %d", resp.StatusCode))
-	}
-	return decodeSyndication(resp.Body, statusID)
-}
+	tweetID := matches[1]
 
-func (c *Client) enrichSizes(ctx context.Context, data *tweetData, referer string) *tweetData {
-	if c == nil || c.httpClient == nil || data == nil {
-		return data
-	}
-	for i := range data.Media {
-		for j := range data.Media[i].Sources {
-			source := &data.Media[i].Sources[j]
-			size := httputil.SizeWithGetter(ctx, c.httpClient, source.URL, map[string]string{"Referer": referer})
-			source.FileSizeBytes = size
-			data.Media[i].FileSizeBytes += size
+	// Primary path: GraphQL guest token.
+	if body, err := fetchGraphQL(ctx, e.client, tweetID); err == nil {
+		if result, perr := parseGraphQL(body); perr == nil && len(result.Media) > 0 {
+			result.PostID = tweetID
+			return result, nil
 		}
+	} else {
+		slog.Debug("twitter: graphql failed, trying fxtwitter", "error", err)
 	}
-	return data
-}
 
-// Extract extracts media metadata from a Twitter/X URL.
-func (e *Extractor) Extract(ctx context.Context, rawURL string, opts extract.ExtractOptions) (*extract.Result, error) {
-	if ctx == nil {
-		ctx = context.Background()
+	// Fallback path: FxTwitter (handles NSFW/age-gated content).
+	user := "i"
+	if um := userPattern.FindStringSubmatch(rawURL); len(um) >= 2 {
+		user = um[1]
 	}
-	statusID, err := ExtractStatusID(rawURL)
+	fxURL := fmt.Sprintf("%s/%s/status/%s", fxTwitterAPI, user, tweetID)
+	fxBody, err := e.client.Get(fxURL).FetchJSON(ctx)
 	if err != nil {
-		return nil, extract.Wrap(extract.KindInvalidInput, extract.ErrMsgInvalidURL, err)
+		return nil, extract.Upstream("fxtwitter request failed", err)
 	}
-	data, err := e.client.FetchTweet(ctx, statusID, opts)
+	result, err := parseFxTwitter(fxBody)
 	if err != nil {
 		return nil, err
 	}
-	data = e.client.enrichSizes(ctx, data, rawURL)
-	return extract.NewResultBuilder(rawURL, "twitter", "native").
-		Title(strings.TrimSpace(data.Text)).
-		Author(data.AuthorName, data.AuthorHandle).
-		Engagement(data.Engagement.Views, data.Engagement.Likes, data.Engagement.Comments, data.Engagement.Shares, data.Engagement.Bookmarks).
-		Media(data.Media).
-		Build(), nil
+	result.PostID = tweetID
+	return result, nil
 }

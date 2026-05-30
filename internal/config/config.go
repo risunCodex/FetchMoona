@@ -1,77 +1,115 @@
 package config
 
-import "time"
+import (
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strconv"
+	"time"
+
+	"github.com/joho/godotenv"
+)
 
 type Config struct {
-	HTTP       HTTPConfig
-	Extraction ExtractionConfig
-	Cache      CacheConfig
-	Artifacts  ArtifactConfig
-	Jobs       JobConfig
-	Security   SecurityConfig
-	YTDLP      YTDLPConfig
-	Logging    LoggingConfig
-	Outbound   OutboundConfig
-	Media      MediaConfig
-	Auth       AuthConfig
-	Usage      UsageConfig
+	Host                   string
+	Port                   string
+	LogLevel               string
+	LogFormat              string
+	ExtractTimeout         time.Duration
+	DownloadStaleTimeout   time.Duration
+	DownloadConcurrency    int
+	MaxConcurrentDownloads int
+	RateLimitRPM           int
+	BodySizeLimitMB        int
+	ShutdownTimeout        time.Duration
+	TaskTTL                time.Duration
+	MaxTrackedTasks        int
+	DownloadDir            string
 }
 
-type HTTPConfig struct {
-	Addr                                   string
-	ReadTimeout, WriteTimeout, IdleTimeout time.Duration
+func Load() Config {
+	_ = godotenv.Load(".env.local")
+	_ = godotenv.Load(".env")
+
+	return Config{
+		Host:                   envOr("HOST", "127.0.0.1"),
+		Port:                   envOr("PORT", "8080"),
+		LogLevel:               envOr("LOG_LEVEL", "info"),
+		LogFormat:              envOr("LOG_FORMAT", "pretty"),
+		ExtractTimeout:         envDuration("EXTRACT_TIMEOUT", 60*time.Second),
+		DownloadStaleTimeout:   envDuration("DOWNLOAD_STALE_TIMEOUT", 100*time.Second),
+		DownloadConcurrency:    envIntClamped("DOWNLOAD_CONCURRENCY", 8, 1, 64),
+		MaxConcurrentDownloads: envIntClamped("MAX_CONCURRENT_DOWNLOADS", 6, 1, 50),
+		RateLimitRPM:           envIntClamped("RATE_LIMIT_RPM", 60, 0, 1000),
+		BodySizeLimitMB:        envIntClamped("BODY_SIZE_LIMIT_MB", 10, 1, 100),
+		ShutdownTimeout:        envDuration("SHUTDOWN_TIMEOUT", 15*time.Second),
+		TaskTTL:                envDuration("TASK_TTL", 30*time.Minute),
+		MaxTrackedTasks:        envIntClamped("MAX_TRACKED_TASKS", 100, 10, 10000),
+		DownloadDir:            envOr("DOWNLOAD_DIR", filepath.Join(os.TempDir(), "fetchmoona")),
+	}
 }
 
-type ExtractionConfig struct{ Timeout time.Duration }
-
-type CacheConfig struct {
-	Dir string
-	TTL time.Duration
+func (c Config) Addr() string {
+	return c.Host + ":" + c.Port
 }
 
-type ArtifactConfig struct {
-	Dir      string
-	TTL      time.Duration
-	MaxBytes int64
+func envOr(key, defaultVal string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return defaultVal
 }
 
-type JobConfig struct {
-	Dir     string
-	Timeout time.Duration
+func envDuration(key string, defaultVal time.Duration) time.Duration {
+	v := os.Getenv(key)
+	if v == "" {
+		return defaultVal
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return defaultVal
+	}
+	return d
 }
 
-type SecurityConfig struct {
-	MaxDownloadBytes int64
-	MaxOutputBytes   int64
-	ProxyMaxBytes    int64
-	MaxDuration      time.Duration
-	RequireAPIKey    bool
+func envInt(key string, defaultVal int) int {
+	v := os.Getenv(key)
+	if v == "" {
+		return defaultVal
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return defaultVal
+	}
+	return n
 }
 
-type YTDLPConfig struct{ BinaryPath string }
-
-type MediaConfig struct {
-	WorkspaceTTL              time.Duration
-	DownloadConcurrency       uint
-	DownloadConcurrencySocial uint
-}
-
-type LoggingConfig struct{ Level, Format string }
-
-type OutboundConfig struct {
-	BlockedCIDRs          []string
-	MaxIdleConns          int
-	MaxIdleConnsPerHost   int
-	MaxConnsPerHost       int
-	IdleConnTimeout       time.Duration
-	ResponseHeaderTimeout time.Duration
-}
-
-type AuthConfig struct {
-	WebSharedSecret    string
-	WebSignatureMaxAge time.Duration
-}
-
-type UsageConfig struct {
-	PostgresDSN string
+// envIntClamped parses an env var as int and clamps it to [min, max].
+// Logs a warning if clamping occurs.
+func envIntClamped(key string, defaultVal, min, max int) int {
+	v := os.Getenv(key)
+	if v == "" {
+		return defaultVal
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return defaultVal
+	}
+	if n < min {
+		slog.Warn("config: clamping env var to minimum",
+			slog.String("key", key),
+			slog.Int("value", n),
+			slog.Int("min", min),
+		)
+		return min
+	}
+	if n > max {
+		slog.Warn("config: clamping env var to maximum",
+			slog.String("key", key),
+			slog.Int("value", n),
+			slog.Int("max", max),
+		)
+		return max
+	}
+	return n
 }

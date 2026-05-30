@@ -1,0 +1,34 @@
+# Build artifacts
+fetchmoona.exe
+fetchmoona
+*.exe
+
+# IDE / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Git
+.git/
+.gitignore
+
+# Docker (prevent recursive context)
+Dockerfile
+docker-compose.yml
+.dockerignore
+
+# Env files (secrets)
+.env
+
+# Test / dev artifacts
+coverage.out
+*_test.go
+scripts/
+docs/
+
+# Workspace dirs (local dev)
+downloads/
+workspace/
+~/.cache/
