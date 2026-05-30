@@ -58,6 +58,9 @@ func (e *Engine) ResolvePath(baseName string) string {
 	return filepath.Join(e.config.OutputDir, filepath.Base(baseName))
 }
 
+// Stats returns aggregate download statistics.
+func (e *Engine) Stats() DownloadStats { return e.tracker.Stats() }
+
 // Subscribe returns a channel of progress events for a task.
 func (e *Engine) Subscribe(id string) <-chan ProgressEvent { return e.tracker.Subscribe(id) }
 

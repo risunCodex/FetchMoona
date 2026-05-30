@@ -240,6 +240,24 @@
           <span>UNIVERSAL: <span id="universalCount">yt-dlp</span></span>
         </div>
       </div>
+
+      <div class="card">
+        <div class="card-label">DOWNLOADS</div>
+        <div class="card-value" id="dlActive">0</div>
+        <div class="card-sub">
+          <span>QUEUED: <span id="dlQueued">0</span></span>
+          <span>DONE: <span id="dlDone">0</span></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-label">TRANSFER SPEED</div>
+        <div class="card-value" id="speed">-</div>
+        <div class="card-sub">
+          <span>ACTIVE WORKERS</span>
+          <span id="speedWorkers">0</span>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -260,6 +278,14 @@
     function formatMB(mb) {
       if (mb >= 1024) return (mb / 1024).toFixed(1) + ' GB';
       return mb.toFixed(1) + ' MB';
+    }
+
+    function formatSpeed(bps) {
+      if (bps <= 0) return 'Idle';
+      const mbps = bps / (1024 * 1024);
+      if (mbps >= 1) return mbps.toFixed(1) + ' MB/s';
+      const kbps = bps / 1024;
+      return kbps.toFixed(0) + ' KB/s';
     }
 
     async function tick() {
@@ -288,6 +314,17 @@
         byId('memBar').style.width = pct + '%';
 
         byId('extractors').textContent = String(d.extractors || 8);
+
+        // Downloads
+        const dl = d.downloads || {};
+        byId('dlActive').textContent = String(dl.active || 0);
+        byId('dlQueued').textContent = String(dl.queued || 0);
+        byId('dlDone').textContent = String(dl.total_done || 0);
+
+        // Speed
+        const bps = dl.speed_bps || 0;
+        byId('speed').textContent = formatSpeed(bps);
+        byId('speedWorkers').textContent = String(dl.active || 0);
 
         header.textContent = 'Last sync: ' + new Date().toLocaleTimeString('en-GB', { hour12: false });
         header.classList.remove('updating');

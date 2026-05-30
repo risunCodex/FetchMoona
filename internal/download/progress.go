@@ -228,6 +228,39 @@ func (t *ProgressTracker) eventLocked(e *trackerEntry) ProgressEvent {
 	}
 }
 
+// DownloadStats holds aggregate download statistics for the health endpoint.
+type DownloadStats struct {
+	Active    int     `json:"active"`
+	Queued    int     `json:"queued"`
+	Completed int     `json:"completed"`
+	Failed    int     `json:"failed"`
+	TotalDone int     `json:"total_done"`
+	SpeedBPS  float64 `json:"speed_bps"`
+}
+
+// Stats returns aggregate download statistics.
+func (t *ProgressTracker) Stats() DownloadStats {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+
+	var s DownloadStats
+	for _, e := range t.entries {
+		switch e.task.Status {
+		case StatusDownloading, StatusAssembling:
+			s.Active++
+			s.SpeedBPS += e.speed
+		case StatusQueued:
+			s.Queued++
+		case StatusCompleted:
+			s.Completed++
+		case StatusFailed:
+			s.Failed++
+		}
+	}
+	s.TotalDone = s.Completed + s.Failed
+	return s
+}
+
 // EvictExpired removes terminal tasks older than ttl. Returns the count evicted.
 func (t *ProgressTracker) EvictExpired(ttl time.Duration) int {
 	t.mu.Lock()

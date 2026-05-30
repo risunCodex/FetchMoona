@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"fetchmoona/internal/download"
 )
 
 //go:embed health_dashboard.html
@@ -15,24 +17,26 @@ var healthDashboardHTML []byte
 type healthHandler struct {
 	version   string
 	startTime time.Time
+	engine    *download.Engine
 }
 
-func newHealthHandler(version string) *healthHandler {
-	return &healthHandler{version: version, startTime: time.Now()}
+func newHealthHandler(version string, engine *download.Engine) *healthHandler {
+	return &healthHandler{version: version, startTime: time.Now(), engine: engine}
 }
 
 // HealthData is the payload returned by GET /health.
 type HealthData struct {
-	Status     string  `json:"status"`
-	Version    string  `json:"version"`
-	UptimeSecs float64 `json:"uptime_secs"`
-	MemAllocMB float64 `json:"mem_alloc_mb"`
-	MemSysMB   float64 `json:"mem_sys_mb"`
-	GCCycles   uint32  `json:"gc_cycles"`
-	Goroutines int     `json:"goroutines"`
-	GoMaxProcs int     `json:"gomaxprocs"`
-	NumCPU     int     `json:"num_cpu"`
-	Extractors int     `json:"extractors"`
+	Status     string               `json:"status"`
+	Version    string               `json:"version"`
+	UptimeSecs float64              `json:"uptime_secs"`
+	MemAllocMB float64              `json:"mem_alloc_mb"`
+	MemSysMB   float64              `json:"mem_sys_mb"`
+	GCCycles   uint32               `json:"gc_cycles"`
+	Goroutines int                  `json:"goroutines"`
+	GoMaxProcs int                  `json:"gomaxprocs"`
+	NumCPU     int                  `json:"num_cpu"`
+	Extractors int                  `json:"extractors"`
+	Downloads  download.DownloadStats `json:"downloads"`
 }
 
 func (h *healthHandler) handle(w http.ResponseWriter, r *http.Request) {
@@ -57,7 +61,8 @@ func (h *healthHandler) handle(w http.ResponseWriter, r *http.Request) {
 		Goroutines: runtime.NumGoroutine(),
 		GoMaxProcs: runtime.GOMAXPROCS(0),
 		NumCPU:     runtime.NumCPU(),
-		Extractors: 8, // 7 native + 1 yt-dlp
+		Extractors: 8,
+		Downloads:  h.engine.Stats(),
 	}
 	WriteSuccess(w, data, 0)
 }

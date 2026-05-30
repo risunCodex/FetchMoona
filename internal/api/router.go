@@ -44,7 +44,7 @@ func NewServer(cfg config.Config, log *slog.Logger, registry *extract.Registry, 
 func (s *Server) Handler(ctx context.Context) http.Handler {
 	mux := http.NewServeMux()
 
-	health := newHealthHandler(s.version)
+	health := newHealthHandler(s.version, s.engine)
 	extractH := newExtractHandler(s.registry, s.cache, s.client, s.log)
 	downloadH := newDownloadHandler(s.engine, s.log)
 	cookieH := newCookieHandler(s.pool, s.log)
