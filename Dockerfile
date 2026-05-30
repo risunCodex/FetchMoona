@@ -39,12 +39,12 @@ USER fetchmoona
 WORKDIR /home/fetchmoona
 
 # Create workspace dirs
-RUN mkdir -p /home/fetchmoona/downloads /home/fetchmoona/workspace
+RUN mkdir -p /home/fetchmoona/data
 
 # Environment defaults (override via docker-compose or .env)
 ENV HOST=0.0.0.0 \
     PORT=8080 \
-    DOWNLOAD_DIR=/home/fetchmoona/downloads \
+    DOWNLOAD_DIR=/home/fetchmoona/data \
     DOWNLOAD_CONCURRENCY=8 \
     MAX_CONCURRENT_DOWNLOADS=6 \
     RATE_LIMIT_RPM=120
