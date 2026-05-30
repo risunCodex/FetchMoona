@@ -58,6 +58,7 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 	mux.HandleFunc("GET /api/v1/download/{id}", downloadH.status)
 	mux.HandleFunc("DELETE /api/v1/download/{id}", downloadH.cancel)
 	mux.HandleFunc("GET /api/v1/download/{id}/progress", downloadH.progress)
+	mux.HandleFunc("GET /api/v1/download/{id}/file", downloadH.file)
 
 	mux.HandleFunc("POST /api/v1/merge", mergeH.merge)
 	mux.HandleFunc("POST /api/v1/convert", mergeH.convert)

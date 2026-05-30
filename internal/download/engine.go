@@ -53,6 +53,11 @@ func (e *Engine) Tracker() *ProgressTracker { return e.tracker }
 // GetTask returns the current state of a task.
 func (e *Engine) GetTask(id string) (Task, bool) { return e.tracker.GetTask(id) }
 
+// ResolvePath resolves a base filename to its full path within the engine's output directory.
+func (e *Engine) ResolvePath(baseName string) string {
+	return filepath.Join(e.config.OutputDir, filepath.Base(baseName))
+}
+
 // Subscribe returns a channel of progress events for a task.
 func (e *Engine) Subscribe(id string) <-chan ProgressEvent { return e.tracker.Subscribe(id) }
 

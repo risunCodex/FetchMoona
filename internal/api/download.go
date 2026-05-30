@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -188,4 +190,52 @@ func headersForURL(rawURL string) map[string]string {
 		return map[string]string{"Referer": "https://www.pinterest.com/"}
 	}
 	return nil
+}
+
+// file handles GET /api/v1/download/{id}/file — serves the completed file to the client.
+func (h *downloadHandler) file(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	id := r.PathValue("id")
+
+	task, ok := h.engine.GetTask(id)
+	if !ok {
+		WriteError(w, http.StatusNotFound, "not_found", "task not found", elapsed(start))
+		return
+	}
+
+	if task.Status != download.StatusCompleted {
+		WriteError(w, http.StatusConflict, "not_ready", "download not completed yet", elapsed(start))
+		return
+	}
+
+	if task.OutputPath == "" {
+		WriteError(w, http.StatusInternalServerError, "no_file", "output path not available", elapsed(start))
+		return
+	}
+
+	// Resolve full path — task.OutputPath is base name only (security: no path traversal).
+	fullPath := h.engine.ResolvePath(task.OutputPath)
+
+	fi, err := os.Stat(fullPath)
+	if err != nil {
+		h.log.Error("file serve: stat failed", "path", fullPath, "error", err)
+		WriteError(w, http.StatusNotFound, "file_missing", "file no longer available", elapsed(start))
+		return
+	}
+
+	// Set headers for browser download.
+	filename := filepath.Base(fullPath)
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", fi.Size()))
+
+	f, err := os.Open(fullPath)
+	if err != nil {
+		h.log.Error("file serve: open failed", "path", fullPath, "error", err)
+		WriteError(w, http.StatusInternalServerError, "file_error", "cannot read file", elapsed(start))
+		return
+	}
+	defer f.Close()
+
+	http.ServeContent(w, r, filename, fi.ModTime(), f)
 }
