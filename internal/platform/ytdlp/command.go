@@ -38,6 +38,8 @@ func buildArgs(opts CommandOptions) []string {
 		"--no-warnings",
 		"--no-playlist",
 		"--skip-download",
+		"--format", "bv*+ba/b/bv*/ba*",
+		"--ignore-no-formats-error",
 		"--socket-timeout", socketTimeout,
 		"--extractor-retries", extractorRetries,
 		"--retry-sleep", retrySleep,
