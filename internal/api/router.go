@@ -51,6 +51,9 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 	mergeH := newMergeHandler(s.engine, s.log)
 
 	mux.HandleFunc("GET /health", health.handle)
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/health", http.StatusFound)
+	})
 
 	mux.HandleFunc("POST /api/v1/extract", extractH.handle)
 
