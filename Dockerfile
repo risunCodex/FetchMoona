@@ -16,14 +16,18 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
 # --- Stage 2: Runtime ---
 FROM debian:bookworm-slim
 
-# Install runtime deps: ffmpeg, python3, pip, ca-certs
+# Install runtime deps: ffmpeg, python3, pip, ca-certs, deno (for yt-dlp YouTube)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     python3 \
     python3-pip \
     ca-certificates \
     curl \
+    unzip \
     && rm -rf /var/lib/apt/lists/*
+
+# Install deno (required by yt-dlp for YouTube signature decryption)
+RUN curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh
 
 # Install yt-dlp + curl_cffi (for browser impersonation)
 RUN pip3 install --no-cache-dir --break-system-packages \
