@@ -104,7 +104,7 @@ func collectMediaItems(d *Dump) []extract.MediaItem {
 	var bestAudio *Format
 	for i := range d.Formats {
 		f := &d.Formats[i]
-		if f.URL == "" || isStreamProtocol(f.Protocol) {
+		if f.URL == "" || isStreamProtocol(f.Protocol, f.URL) {
 			continue
 		}
 		hasVideo := f.VCodec != "" && f.VCodec != "none"
@@ -124,7 +124,7 @@ func collectMediaItems(d *Dump) []extract.MediaItem {
 
 	// Second pass: collect progressive + video-only (paired with audio).
 	for _, f := range d.Formats {
-		if f.URL == "" || isStreamProtocol(f.Protocol) {
+		if f.URL == "" || isStreamProtocol(f.Protocol, f.URL) {
 			continue
 		}
 		if strings.Contains(strings.ToLower(f.FormatNote), "storyboard") {
@@ -262,10 +262,15 @@ func audioScore(f *Format) int {
 }
 
 // isStreamProtocol returns true for protocols that can't be directly downloaded.
-func isStreamProtocol(proto string) bool {
-	switch strings.ToLower(proto) {
-	case "m3u8", "m3u8_native", "dash", "mss", "rtmp", "rtsp", "ism":
+// Note: "dash" with a direct HTTPS URL is still downloadable (common on YouTube).
+func isStreamProtocol(proto string, url string) bool {
+	lower := strings.ToLower(proto)
+	switch lower {
+	case "m3u8", "m3u8_native", "mss", "rtmp", "rtsp", "ism":
 		return true
+	case "dash":
+		// YouTube DASH formats have direct HTTPS URLs — still downloadable.
+		return !strings.HasPrefix(strings.ToLower(url), "https://")
 	}
 	return false
 }
