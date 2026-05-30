@@ -29,9 +29,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Install deno (required by yt-dlp for YouTube signature decryption)
 RUN curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh
 
-# Install yt-dlp + curl_cffi (for browser impersonation)
+# Install yt-dlp (nightly for latest YouTube fixes) + curl_cffi (for browser impersonation)
 RUN pip3 install --no-cache-dir --break-system-packages \
-    "yt-dlp>=2025.01" \
+    "yt-dlp @ https://github.com/yt-dlp/yt-dlp/releases/download/nightly/yt-dlp.tar.gz" \
     "curl_cffi>=0.10,<0.15"
 
 # Copy binary from builder

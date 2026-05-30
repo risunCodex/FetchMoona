@@ -39,6 +39,7 @@ func buildArgs(opts CommandOptions) []string {
 		"--no-playlist",
 		"--skip-download",
 		"--ignore-no-formats-error",
+		"--extractor-args", "youtube:player_client=web",
 		"--socket-timeout", socketTimeout,
 		"--extractor-retries", extractorRetries,
 		"--retry-sleep", retrySleep,
