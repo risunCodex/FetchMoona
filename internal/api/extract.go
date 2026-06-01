@@ -39,19 +39,17 @@ type extractRequest struct {
 }
 
 func (h *extractHandler) handle(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
-
 	var req extractRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		WriteError(w, http.StatusBadRequest, "bad_request", "invalid JSON body", elapsed(start))
+		respondErr(r, w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return
 	}
 	if req.URL == "" {
-		WriteError(w, http.StatusBadRequest, "bad_request", "url is required", elapsed(start))
+		respondErr(r, w, http.StatusBadRequest, "bad_request", "url is required")
 		return
 	}
 	if err := security.ValidateURL(req.URL); err != nil {
-		WriteError(w, http.StatusBadRequest, "bad_request", "invalid or blocked URL", elapsed(start))
+		respondErr(r, w, http.StatusBadRequest, "bad_request", "invalid or blocked URL")
 		return
 	}
 
@@ -62,7 +60,7 @@ func (h *extractHandler) handle(w http.ResponseWriter, r *http.Request) {
 			var result extract.Result
 			if err := json.Unmarshal(cached, &result); err == nil {
 				h.log.Debug("cache hit", slog.String("url", security.RedactURL(req.URL)))
-				WriteSuccess(w, &result, elapsed(start))
+				respondOK(r, w, &result)
 				return
 			}
 		}
@@ -74,9 +72,10 @@ func (h *extractHandler) handle(w http.ResponseWriter, r *http.Request) {
 		h.log.Info("extraction failed",
 			slog.String("url", security.RedactURL(req.URL)),
 			slog.String("error", code),
-			slog.Duration("duration", time.Since(start)),
+			slog.String("detail", err.Error()),
+			slog.Duration("duration", time.Since(startTimeFromCtx(r.Context()))),
 		)
-		WriteError(w, status, code, err.Error(), elapsed(start))
+		respondErr(r, w, status, code, extractClientMessage(code))
 		return
 	}
 
@@ -93,9 +92,9 @@ func (h *extractHandler) handle(w http.ResponseWriter, r *http.Request) {
 	h.log.Info("extraction ok",
 		slog.String("platform", result.Platform),
 		slog.Int("media", len(result.Media)),
-		slog.Duration("duration", time.Since(start)),
+		slog.Duration("duration", time.Since(startTimeFromCtx(r.Context()))),
 	)
-	WriteSuccess(w, result, elapsed(start))
+	respondOK(r, w, result)
 }
 
 // enrichMedia performs parallel HEAD probes for file sizes and generates filenames.
@@ -113,13 +112,16 @@ func (h *extractHandler) enrichMedia(ctx context.Context, result *extract.Result
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
+			defer func() {
+				if rec := recover(); rec != nil {
+					h.log.Error("enrichMedia probe panic recovered", slog.Any("panic", rec))
+				}
+			}()
 			probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 			defer cancel()
 
 			var opts []media.ProbeOption
-			if result.Platform == "pixiv" {
-				opts = append(opts, media.WithReferer("https://www.pixiv.net/"))
-			}
+			opts = append(opts, media.ProbeOptsForURL(result.Media[idx].URL)...)
 
 			probe, err := media.Probe(probeCtx, h.client, result.Media[idx].URL, opts...)
 			if err == nil && probe.Size > minProbeSize {
@@ -167,7 +169,23 @@ func classifyExtractError(err error) (int, string) {
 	return http.StatusInternalServerError, "internal_error"
 }
 
-// elapsed returns milliseconds since start.
-func elapsed(start time.Time) int64 {
-	return time.Since(start).Milliseconds()
+// extractClientMessage maps an internal error code to a generic, safe message
+// for clients. Internal/upstream detail is logged server-side, never returned.
+func extractClientMessage(code string) string {
+	switch code {
+	case string(extract.KindUnsupported):
+		return "this URL is not supported"
+	case string(extract.KindBadRequest):
+		return "invalid request"
+	case string(extract.KindAuthRequired):
+		return "authentication required for this content"
+	case string(extract.KindNoMedia):
+		return "no downloadable media found"
+	case string(extract.KindTimeout):
+		return "extraction timed out, please try again"
+	case string(extract.KindUpstream):
+		return "the source platform is temporarily unavailable"
+	default:
+		return "extraction failed"
+	}
 }

@@ -82,7 +82,7 @@ func findBinary(envKey, name string) string {
 	}
 	// Check env override
 	if envKey != "" {
-		if p, ok := lookupEnv(envKey); ok && p != "" {
+		if p, ok := os.LookupEnv(envKey); ok && p != "" {
 			return p
 		}
 	}
@@ -94,10 +94,6 @@ func findBinary(envKey, name string) string {
 		return p
 	}
 	return ""
-}
-
-func lookupEnv(key string) (string, bool) {
-	return os.LookupEnv(key)
 }
 
 func truncate(s string, max int) string {

@@ -39,7 +39,6 @@ func buildArgs(opts CommandOptions) []string {
 		"--no-playlist",
 		"--skip-download",
 		"--ignore-no-formats-error",
-		"--extractor-args", "youtube:player_client=web",
 		"--socket-timeout", socketTimeout,
 		"--extractor-retries", extractorRetries,
 		"--retry-sleep", retrySleep,
@@ -177,6 +176,9 @@ func writeCookieFile(rawURL, cookieHeader string) (string, error) {
 		}
 		name := strings.TrimSpace(part[:eq])
 		value := strings.TrimSpace(part[eq+1:])
+		name = strings.Map(func(r rune) rune { if r == '\t' || r == '\n' || r == '\r' { return -1 }; return r }, name)
+		value = strings.Map(func(r rune) rune { if r == '\t' || r == '\n' || r == '\r' { return -1 }; return r }, value)
+		if name == "" { continue }
 		// domain \t flag \t path \t secure \t expiry \t name \t value
 		fmt.Fprintf(f, ".%s\tTRUE\t/\tTRUE\t0\t%s\t%s\n", domain, name, value)
 	}

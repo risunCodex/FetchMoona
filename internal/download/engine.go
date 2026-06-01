@@ -47,7 +47,7 @@ func NewEngine(client *httpx.Client, cfg Config) *Engine {
 	}
 }
 
-// Tracker exposes the progress tracker for eviction and subscriptions.
+// Tracker exposes the progress tracker for eviction.
 func (e *Engine) Tracker() *ProgressTracker { return e.tracker }
 
 // GetTask returns the current state of a task.
@@ -60,9 +60,6 @@ func (e *Engine) ResolvePath(baseName string) string {
 
 // Stats returns aggregate download statistics.
 func (e *Engine) Stats() DownloadStats { return e.tracker.Stats() }
-
-// Subscribe returns a channel of progress events for a task.
-func (e *Engine) Subscribe(id string) <-chan ProgressEvent { return e.tracker.Subscribe(id) }
 
 // Cancel aborts a running download and cleans up its temp files.
 func (e *Engine) Cancel(id string) error {
@@ -106,6 +103,11 @@ func (e *Engine) Start(ctx context.Context, url string, override Config) (string
 
 	go func() {
 		defer func() {
+			if rec := recover(); rec != nil {
+				e.log.Error("download goroutine panic recovered",
+					slog.String("task", id), slog.Any("panic", rec))
+				e.tracker.Fail(id, "internal error during download")
+			}
 			e.mu.Lock()
 			delete(e.cancels, id)
 			e.mu.Unlock()
@@ -128,7 +130,7 @@ func (e *Engine) Start(ctx context.Context, url string, override Config) (string
 				return
 			}
 			e.log.Warn("download failed", slog.String("task", id), slog.String("error", err.Error()))
-			e.tracker.Fail(id, err.Error())
+			e.tracker.Fail(id, "download failed")
 		} else {
 			task, _ := e.tracker.GetTask(id)
 			sizeMB := float64(task.TotalSize) / (1024 * 1024)
@@ -286,10 +288,20 @@ func (e *Engine) runMerge(ctx context.Context, id, videoURL string, cfg Config) 
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
+		defer func() {
+			if rec := recover(); rec != nil {
+				videoErr = fmt.Errorf("merge: video download panic: %v", rec)
+			}
+		}()
 		videoErr = e.downloadToFile(ctx, videoURL, videoPath, cfg)
 	}()
 	go func() {
 		defer wg.Done()
+		defer func() {
+			if rec := recover(); rec != nil {
+				audioErr = fmt.Errorf("merge: audio download panic: %v", rec)
+			}
+		}()
 		audioErr = e.downloadToFile(ctx, cfg.AudioURL, audioPath, cfg)
 	}()
 	wg.Wait()
@@ -329,7 +341,7 @@ func (e *Engine) downloadToFile(ctx context.Context, url, output string, cfg Con
 		// Probe failed — try single stream as fallback.
 		var downloaded atomic.Int64
 		onBytes := func(n int64) { downloaded.Add(n) }
-		_, err = downloadFull(ctx, e.client, url, output, cfg.StaleTimeout, cfg.Headers, onBytes)
+		_, err = downloadFull(ctx, e.client, url, output, cfg.StaleTimeout, cfg.MaxFileSize, cfg.Headers, onBytes)
 		return err
 	}
 
@@ -343,7 +355,7 @@ func (e *Engine) downloadToFile(ctx context.Context, url, output string, cfg Con
 
 	var downloaded atomic.Int64
 	onBytes := func(n int64) { downloaded.Add(n) }
-	_, err = downloadFull(ctx, e.client, url, output, cfg.StaleTimeout, cfg.Headers, onBytes)
+	_, err = downloadFull(ctx, e.client, url, output, cfg.StaleTimeout, cfg.MaxFileSize, cfg.Headers, onBytes)
 	return err
 }
 
@@ -367,6 +379,12 @@ func (e *Engine) downloadChunkedToFile(ctx context.Context, url, output string, 
 		wg.Add(1)
 		go func(c ChunkInfo) {
 			defer wg.Done()
+			defer func() {
+				if rec := recover(); rec != nil {
+					cancelChunks()
+					errCh <- fmt.Errorf("download: chunk worker panic: %v", rec)
+				}
+			}()
 			select {
 			case sem <- struct{}{}:
 			case <-chunkCtx.Done():
@@ -392,19 +410,6 @@ func (e *Engine) downloadChunkedToFile(ctx context.Context, url, output string, 
 
 	_, err := assembleChunks(dir, len(chunks), output, chunks...)
 	return err
-}
-
-// hostFromURL extracts hostname for compact logging.
-func hostFromURL(rawURL string) string {
-	start := strings.Index(rawURL, "://")
-	if start < 0 {
-		return rawURL
-	}
-	rest := rawURL[start+3:]
-	if i := strings.IndexByte(rest, '/'); i >= 0 {
-		return rest[:i]
-	}
-	return rest
 }
 
 // runAudioConvert downloads a source file, then converts to target audio format.
@@ -462,7 +467,7 @@ func (e *Engine) runAudioConvert(ctx context.Context, id, url string, cfg Config
 		e.tracker.Update(id, downloaded.Add(n), 0)
 	}
 
-	if _, err := downloadFull(ctx, e.client, url, srcPath, cfg.StaleTimeout, cfg.Headers, onBytes); err != nil {
+	if _, err := downloadFull(ctx, e.client, url, srcPath, cfg.StaleTimeout, cfg.MaxFileSize, cfg.Headers, onBytes); err != nil {
 		return fmt.Errorf("source download: %w", err)
 	}
 
@@ -507,7 +512,7 @@ func (e *Engine) runSingle(ctx context.Context, id, url, output string, size int
 		e.tracker.Update(id, downloaded.Add(n), 0)
 	}
 
-	if _, err := downloadFull(ctx, e.client, url, part, cfg.StaleTimeout, cfg.Headers, onBytes); err != nil {
+	if _, err := downloadFull(ctx, e.client, url, part, cfg.StaleTimeout, cfg.MaxFileSize, cfg.Headers, onBytes); err != nil {
 		os.Remove(part)
 		return err
 	}
@@ -552,6 +557,12 @@ func (e *Engine) runChunked(ctx context.Context, id, url, output string, size in
 	// Escalator: after every 2 successful chunks, add a token (up to max).
 	escalateThreshold := int64(2)
 	go func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				e.log.Error("escalator goroutine panic recovered",
+					slog.String("task", id), slog.Any("panic", rec))
+			}
+		}()
 		var lastEscalated int64
 		for {
 			done := chunksDone.Load()
@@ -578,6 +589,12 @@ func (e *Engine) runChunked(ctx context.Context, id, url, output string, size in
 		wg.Add(1)
 		go func(c ChunkInfo) {
 			defer wg.Done()
+			defer func() {
+				if rec := recover(); rec != nil {
+					cancelChunks()
+					errCh <- fmt.Errorf("download: chunk %d worker panic: %v", c.Index, rec)
+				}
+			}()
 			// Acquire token (blocks until a slot is available).
 			select {
 			case <-tokens:

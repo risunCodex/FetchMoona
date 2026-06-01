@@ -99,13 +99,14 @@ All optional. Server runs with zero config.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HOST` | `127.0.0.1` | Bind address (loopback only) |
-| `PORT` | `8080` | Listen port |
+| `PORT` | `8010` | Listen port |
 | `LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
 | `LOG_FORMAT` | `pretty` | `pretty` (colored) / `json` (structured) |
 | `EXTRACT_TIMEOUT` | `60s` | Max time per extraction |
 | `DOWNLOAD_STALE_TIMEOUT` | `100s` | Abort download if idle (no bytes) this long |
-| `DOWNLOAD_CONCURRENCY` | `4` | Initial parallel chunks per download (escalates to 12) |
+| `DOWNLOAD_CONCURRENCY` | `8` | Initial parallel chunks per download (escalates to 12) |
 | `MAX_CONCURRENT_DOWNLOADS` | `6` | Server-wide max active downloads (tune to bandwidth) |
+| `MAX_FILE_SIZE_MB` | `892` | Max size of a single downloaded file (`0` = unlimited, max 10240) |
 | `DOWNLOAD_DIR` | `<temp>/fetchmoona` | Base directory for downloads |
 | `RATE_LIMIT_RPM` | `60` | Per-IP requests/min (`0` = disabled, max 1000) |
 | `BODY_SIZE_LIMIT_MB` | `10` | Max request body size (max 100) |
@@ -115,6 +116,10 @@ All optional. Server runs with zero config.
 | `TWITTER_BEARER_TOKEN` | (built-in) | Override Twitter API bearer token |
 | `YTDLP_PATH` | (PATH lookup) | Override yt-dlp binary location |
 | `INTERNAL_API_KEY` | (none) | API key for `/api/v1/cookies` endpoints. If unset, loopback-only access. |
+| `API_KEY` | _(required)_ | Client API key for server-to-server auth. Must match frontend. Set via env only. Empty + empty HMAC = auth disabled. |
+| `HMAC_SECRET` | _(required)_ | HMAC-SHA256 signing secret for server-to-server auth. Must match frontend. Set via env only. |
+| `ALLOWED_ORIGIN` | (empty) | Strict CORS origin. Empty = wildcard `*` (dev). |
+| `HMAC_MAX_AGE` | `5m` | Max age for HMAC request timestamps (anti-replay window). |
 
 ## Supported Platforms
 
@@ -145,21 +150,21 @@ remote access with `Authorization: Bearer <key>`.
 
 ```bash
 # Add (auto-detects format: JSON array, Netscape, or raw header)
-curl -X POST http://127.0.0.1:8080/api/v1/cookies \
+curl -X POST http://127.0.0.1:8010/api/v1/cookies \
   -H 'Content-Type: application/json' \
   -d '{"domain":"instagram.com","cookies":"sessionid=...; csrftoken=..."}'
 
 # With API key (if INTERNAL_API_KEY is set):
-curl -X POST http://127.0.0.1:8080/api/v1/cookies \
+curl -X POST http://127.0.0.1:8010/api/v1/cookies \
   -H 'Content-Type: application/json' \
   -H 'Authorization: Bearer your-secret-key' \
   -d '{"domain":"instagram.com","cookies":"sessionid=...; csrftoken=..."}'
 
 # List (values hidden)
-curl http://127.0.0.1:8080/api/v1/cookies
+curl http://127.0.0.1:8010/api/v1/cookies
 
 # Remove
-curl -X DELETE http://127.0.0.1:8080/api/v1/cookies/<id>
+curl -X DELETE http://127.0.0.1:8010/api/v1/cookies/<id>
 ```
 
 Get cookies from browser DevTools → Application → Cookies:
@@ -176,7 +181,6 @@ Get cookies from browser DevTools → Application → Cookies:
 | `POST` | `/api/v1/extract` | Extract media from URL |
 | `POST` | `/api/v1/download` | Start download task |
 | `GET` | `/api/v1/download/{id}` | Task status |
-| `GET` | `/api/v1/download/{id}/progress` | SSE progress stream |
 | `DELETE` | `/api/v1/download/{id}` | Cancel download |
 | `POST` | `/api/v1/merge` | Merge video + audio (requires ffmpeg) |
 | `POST` | `/api/v1/convert` | Convert format (requires ffmpeg) |

@@ -207,3 +207,65 @@ func TestRedactURL_PreservesNonSensitive(t *testing.T) {
 	result := RedactURL(input)
 	assert.Equal(t, input, result)
 }
+
+// --- SSRF Edge Cases ---
+
+func TestValidateURL_EmptyHostname(t *testing.T) {
+	err := ValidateURL("http:///path")
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "no hostname")
+}
+
+func TestValidateURL_InvalidURL(t *testing.T) {
+	err := ValidateURL(":invalid")
+	assert.Error(t, err)
+}
+
+func TestValidateURL_BroadcastIP(t *testing.T) {
+	err := ValidateURL("http://255.255.255.255/test")
+	// 255.255.255.255 is NOT in blocked CIDR list
+	assert.NoError(t, err, "255.255.255.255 is not a private IP")
+}
+
+func TestValidateURL_IPv4MappedIPv6(t *testing.T) {
+	// net.ParseIP converts ::ffff:127.0.0.1 to 127.0.0.1
+	// but URL hostname "::ffff:127.0.0.1" might be parsed differently.
+	// CheckDialAddr handles this at dial time.
+	err := CheckDialAddr("tcp", "[::ffff:127.0.0.1]:443")
+	assert.Error(t, err, "::ffff:127.0.0.1 should be blocked at dial time")
+}
+
+// --- CheckDialAddr ---
+
+func TestCheckDialAddr_BlockPrivate(t *testing.T) {
+	addrs := []string{
+		"127.0.0.1:443",
+		"10.0.0.1:80",
+		"192.168.1.1:8080",
+		"169.254.169.254:80",
+		"100.64.0.1:443",
+		"0.0.0.0:80",
+	}
+	for _, addr := range addrs {
+		err := CheckDialAddr("tcp", addr)
+		assert.Error(t, err, "dial to %s should be blocked", addr)
+	}
+}
+
+func TestCheckDialAddr_AllowPublic(t *testing.T) {
+	addrs := []string{
+		"8.8.8.8:443",
+		"1.1.1.1:53",
+		"104.16.132.229:80",
+	}
+	for _, addr := range addrs {
+		err := CheckDialAddr("tcp", addr)
+		assert.NoError(t, err, "dial to %s should be allowed", addr)
+	}
+}
+
+func TestCheckDialAddr_NonIP(t *testing.T) {
+	err := CheckDialAddr("tcp", "example.com:443")
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "not a literal IP")
+}

@@ -50,33 +50,44 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 	cookieH := newCookieHandler(s.pool, s.log)
 	mergeH := newMergeHandler(s.engine, s.log)
 
+	// Auth system (session token, nonce, challenge-response).
+	auth := NewAuthSystem(s.cfg, s.log)
+
 	mux.HandleFunc("GET /health", health.handle)
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/health", http.StatusFound)
 	})
 
-	mux.HandleFunc("POST /api/v1/extract", extractH.handle)
+	// Auth endpoints (challenge is public, session requires internal access).
+	mux.HandleFunc("GET /api/v1/auth/challenge", auth.ChallengeHandler())
+	mux.HandleFunc("GET /api/v1/auth/session", internalOnly(auth.SessionHandler()))
 
-	mux.HandleFunc("POST /api/v1/download", downloadH.start)
-	mux.HandleFunc("GET /api/v1/download/{id}", downloadH.status)
-	mux.HandleFunc("DELETE /api/v1/download/{id}", downloadH.cancel)
-	mux.HandleFunc("GET /api/v1/download/{id}/progress", downloadH.progress)
-	mux.HandleFunc("GET /api/v1/download/{id}/file", downloadH.file)
+	mux.HandleFunc("POST /api/v1/extract", TimedHandler(extractH.handle))
 
-	mux.HandleFunc("POST /api/v1/merge", mergeH.merge)
-	mux.HandleFunc("POST /api/v1/convert", mergeH.convert)
+	mux.HandleFunc("POST /api/v1/download", TimedHandler(downloadH.start))
+	mux.HandleFunc("GET /api/v1/download/{id}", TimedHandler(downloadH.status))
+	mux.HandleFunc("DELETE /api/v1/download/{id}", TimedHandler(downloadH.cancel))
+	mux.HandleFunc("GET /api/v1/download/{id}/file", TimedHandler(downloadH.file))
+
+	mux.HandleFunc("POST /api/v1/merge", TimedHandler(mergeH.merge))
+	mux.HandleFunc("POST /api/v1/convert", TimedHandler(mergeH.convert))
 
 	// Cookie management endpoints are internal-only.
-	mux.HandleFunc("POST /api/v1/cookies", internalOnly(cookieH.add))
-	mux.HandleFunc("GET /api/v1/cookies", internalOnly(cookieH.list))
-	mux.HandleFunc("DELETE /api/v1/cookies/{id}", internalOnly(cookieH.remove))
+	mux.HandleFunc("POST /api/v1/cookies", internalOnly(TimedHandler(cookieH.add)))
+	mux.HandleFunc("GET /api/v1/cookies", internalOnly(TimedHandler(cookieH.list)))
+	mux.HandleFunc("DELETE /api/v1/cookies/{id}", internalOnly(TimedHandler(cookieH.remove)))
 
 	return Chain(mux,
 		Recover(s.log),
 		RequestID(),
 		Logger(s.log),
-		CORS(),
-		BodyLimit(s.cfg.BodySizeLimitMB),
+		Compress(),
+		CORS(s.cfg.AllowedOrigin),
+		// RateLimit and BodyLimit run BEFORE auth so that pre-auth/unauthenticated
+		// requests are throttled and the body is capped before auth's HMAC step
+		// reads it (prevents unbounded-memory DoS via io.ReadAll on a large body).
 		RateLimit(ctx, s.cfg.RateLimitRPM),
+		BodyLimit(s.cfg.BodySizeLimitMB),
+		auth.Middleware(),
 	)
 }

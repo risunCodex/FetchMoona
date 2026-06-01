@@ -3,6 +3,7 @@ package extract
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -45,6 +46,11 @@ func (r *Registry) Extract(ctx context.Context, url string) (*Result, error) {
 	errCh := make(chan error, 1)
 
 	go func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				errCh <- fmt.Errorf("extract: %s extractor panic: %v", ext.Platform(), rec)
+			}
+		}()
 		result, err := ext.Extract(ctx, url)
 		if err != nil {
 			errCh <- err

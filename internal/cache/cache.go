@@ -2,23 +2,26 @@
 package cache
 
 import (
+	"container/list"
 	"crypto/sha256"
 	"encoding/hex"
 	"sync"
 	"time"
 )
 
-// entry holds a cached value with its expiration time.
+// entry holds a cached value with its expiration time and list pointer.
 type entry struct {
+	key       string
 	data      []byte
 	expiresAt time.Time
 }
 
 // Cache is a thread-safe in-memory LRU cache with TTL eviction.
+// Uses container/list for O(1) promote and evict operations.
 type Cache struct {
-	mu         sync.RWMutex
-	items      map[string]*entry
-	order      []string // LRU order: newest at end
+	mu         sync.Mutex
+	items      map[string]*list.Element
+	order      *list.List // front = most recent, back = least recent
 	ttl        time.Duration
 	maxEntries int
 }
@@ -33,8 +36,8 @@ func New(dir string, ttl time.Duration, maxEntries int) (*Cache, error) {
 		ttl = 5 * time.Minute
 	}
 	return &Cache{
-		items:      make(map[string]*entry, maxEntries),
-		order:      make([]string, 0, maxEntries),
+		items:      make(map[string]*list.Element, maxEntries),
+		order:      list.New(),
 		ttl:        ttl,
 		maxEntries: maxEntries,
 	}, nil
@@ -53,36 +56,28 @@ func Key(url, cookie string) string {
 
 // Get retrieves a cached value by key. Returns nil if not found or expired.
 func (c *Cache) Get(key string) []byte {
-	c.mu.RLock()
-	e, ok := c.items[key]
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	elem, ok := c.items[key]
 	if !ok {
-		c.mu.RUnlock()
 		return nil
 	}
+
+	e := elem.Value.(*entry)
 	if time.Now().After(e.expiresAt) {
-		c.mu.RUnlock()
-		c.mu.Lock()
-		// Re-check under write lock (may have been evicted already).
-		if _, still := c.items[key]; still {
-			delete(c.items, key)
-			c.removeOrder(key)
-		}
-		c.mu.Unlock()
+		// Expired — evict.
+		c.order.Remove(elem)
+		delete(c.items, key)
 		return nil
 	}
-	// Copy data while holding the read lock to prevent data race.
+
+	// Promote to front (most recently used).
+	c.order.MoveToFront(elem)
+
+	// Return a copy to prevent data races on the slice.
 	data := make([]byte, len(e.data))
 	copy(data, e.data)
-	c.mu.RUnlock()
-
-	// Promote to most-recently-used.
-	c.mu.Lock()
-	if _, still := c.items[key]; still {
-		c.removeOrder(key)
-		c.order = append(c.order, key)
-	}
-	c.mu.Unlock()
-
 	return data
 }
 
@@ -92,45 +87,37 @@ func (c *Cache) Set(key string, data []byte) {
 	defer c.mu.Unlock()
 
 	// Update existing.
-	if _, ok := c.items[key]; ok {
-		c.items[key] = &entry{data: data, expiresAt: time.Now().Add(c.ttl)}
-		c.removeOrder(key)
-		c.order = append(c.order, key)
+	if elem, ok := c.items[key]; ok {
+		e := elem.Value.(*entry)
+		e.data = data
+		e.expiresAt = time.Now().Add(c.ttl)
+		c.order.MoveToFront(elem)
 		return
 	}
 
-	// Evict LRU if at capacity.
-	for len(c.items) >= c.maxEntries && len(c.order) > 0 {
-		oldest := c.order[0]
-		c.order = c.order[1:]
-		delete(c.items, oldest)
+	// Evict LRU (back of list) if at capacity.
+	for len(c.items) >= c.maxEntries {
+		back := c.order.Back()
+		if back == nil {
+			break
+		}
+		evicted := back.Value.(*entry)
+		c.order.Remove(back)
+		delete(c.items, evicted.key)
 	}
 
-	// Compact the order slice if the underlying array is much larger than needed.
-	if cap(c.order) > len(c.order)*4 && cap(c.order) > 100 {
-		newOrder := make([]string, len(c.order))
-		copy(newOrder, c.order)
-		c.order = newOrder
-	}
-
-	c.items[key] = &entry{data: data, expiresAt: time.Now().Add(c.ttl)}
-	c.order = append(c.order, key)
+	// Insert new entry at front.
+	e := &entry{key: key, data: data, expiresAt: time.Now().Add(c.ttl)}
+	elem := c.order.PushFront(e)
+	c.items[key] = elem
 }
 
 // Evict removes a specific key from the cache.
 func (c *Cache) Evict(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.items, key)
-	c.removeOrder(key)
-}
-
-// removeOrder removes a key from the LRU order slice. Must be called with lock held.
-func (c *Cache) removeOrder(key string) {
-	for i, k := range c.order {
-		if k == key {
-			c.order = append(c.order[:i], c.order[i+1:]...)
-			return
-		}
+	if elem, ok := c.items[key]; ok {
+		c.order.Remove(elem)
+		delete(c.items, key)
 	}
 }

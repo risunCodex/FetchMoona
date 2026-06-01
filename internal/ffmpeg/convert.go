@@ -30,13 +30,9 @@ func Convert(ctx context.Context, cfg ConvertConfig) error {
 		}
 	}
 
-	format := cfg.Format
-	if format == "" {
-		if cfg.AudioOnly {
-			format = "mp3"
-		} else {
-			format = "mp4"
-		}
+	format, err := ValidateConvertFormat(cfg.Format, cfg.AudioOnly)
+	if err != nil {
+		return err
 	}
 
 	part := cfg.OutputPath + ".part"

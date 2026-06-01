@@ -1,5 +1,15 @@
 # AGENTS.md — FetchMoona-go v3
 
+## Multi Brain — Read First
+
+Before starting work, read `.multibrain/session.md` (parent repo workspace index).
+Open only the buckets relevant to your task under `.multibrain/indexes/`.
+After meaningful work, append a concise entry to the relevant bucket and update
+`session.md` if you created a new bucket. Full context goes in
+`.multibrain/context/` — keep sub-index entries short with `->` pointers.
+
+## Project
+
 Media extraction and download backend for DownAria. Local REST API with 7 native
 platform extractors + yt-dlp universal fallback, full Chrome HTTP/2 fingerprinting
 via bogdanfinn/tls-client, hardened against SSRF/injection/DoS.
@@ -33,17 +43,20 @@ gofmt -l .
 
 ```
 cmd/fetchmoona/main.go         wiring: workspace → cache → registry → engine → server
+cmd/gencontracts/main.go       generates contracts.gen.json (shared constants for frontend)
 internal/
-  api/                         router, middleware, handlers:
-                                 extract, download, merge, convert, cookies, health
-  cache/                       in-memory LRU cache with TTL for extract results
-  config/                      env-driven Config with defaults
+  api/                         router, middleware, handlers, auth system:
+                                 extract, download, merge, convert, cookies, health, auth
+                                 compress.go — gzip middleware (content-type gated)
+                                 handler.go — TimedHandler decorator, respondOK/respondErr
+  cache/                       in-memory LRU cache (container/list O(1)) with TTL
+  config/                      env-driven Config with defaults, secrets from env only
   download/                    chunked downloader: task, retry, progress, chunk, resume, engine
   extract/                     Result/MediaItem types, Extractor interface, Registry, ParseRegexInt64
-  ffmpeg/                      merge, convert, verify (ffprobe), cross-platform exec
+  ffmpeg/                      merge, convert, verify, format allowlist validation (single source)
   httpx/                       tls-client fluent HTTP (Chrome_146/Firefox_147 h2)
     cookie/                    cookie parser (JSON/Netscape/raw) + multi-account pool
-  media/                       shared utilities: format, quality, filename, probe, strings
+  media/                       shared utilities: format, quality, filename, probe, strings, cdn_headers
   platform/                    one package per platform extractor
     twitter/ facebook/ instagram/ tiktok/ threads/ pixiv/ pinterest/
     ytdlp/                     universal catch-all via yt-dlp subprocess (command, decode, errors)
@@ -101,18 +114,25 @@ registry when empty) vs `external.dlp` (set explicitly by the yt-dlp extractor).
 
 All responses: `{"ok": bool, "data": {...}, "error": "code", "message": "...", "response_time_ms": N}`
 
-### Public (client-facing)
+### Public (client-facing, requires server-to-server auth: API key + session + nonce + HMAC)
 
 | Method | Path                              | Purpose                        |
 |--------|-----------------------------------|--------------------------------|
-| GET    | /health                           | status, version, memory, uptime |
+| GET    | /health                           | status, version, memory, uptime (no auth) |
 | POST   | /api/v1/extract                   | `{url}` → media result (cached) |
 | POST   | /api/v1/download                  | `{url, filename?, author?, title?}` → task id |
 | GET    | /api/v1/download/{id}             | task status                    |
-| GET    | /api/v1/download/{id}/progress    | SSE progress events            |
 | DELETE | /api/v1/download/{id}             | cancel + cleanup               |
+| GET    | /api/v1/download/{id}/file        | stream completed file          |
 | POST   | /api/v1/merge                     | `{video_url, audio_url, format?}` → output |
 | POST   | /api/v1/convert                   | `{url, format, audio_only?}` → output |
+
+### Auth (public or internal)
+
+| Method | Path                              | Purpose                        |
+|--------|-----------------------------------|--------------------------------|
+| GET    | /api/v1/auth/challenge            | issue single-use challenge (public, no auth) |
+| GET    | /api/v1/auth/session              | get session token (internal/loopback only) |
 
 ### Internal (server management)
 
@@ -146,7 +166,7 @@ copies of string/URL/quality utilities.
 - **Never expose internal errors to clients** — log detailed error, return generic message
 - `httpx.WithAllowPrivate()` is **test-only**
 - Downloader stale timeout is **idle-based** (no bytes for N seconds)
-- Download concurrency **auto-escalates** from 4→12 workers per task (IDM-style ramp-up)
+- Download concurrency **auto-escalates** from the initial `DOWNLOAD_CONCURRENCY` (default 8) up to 12 workers per task (IDM-style ramp-up)
 - Server-wide download cap: `MAX_CONCURRENT_DOWNLOADS=6` (tuned for 300Mbps; queues beyond cap)
 - Config values are **range-clamped** (concurrency 1–64, RPM 0–1000, etc.)
 - CDN headers auto-detected per platform URL (`headersForURL` in `api/download.go`)
@@ -238,10 +258,49 @@ All outgoing requests pass through `security.ValidateURL` which blocks:
 
 ## Security
 
+### API Authentication (`internal/api/auth.go`)
+
+All client-facing endpoints (except `/health` and `/api/v1/auth/challenge`) require
+layers 1-4 to pass. Implemented in `AuthSystem.Middleware()`. This is a
+**server-to-server** control between the Nuxt proxy and this backend — it is NOT a
+public-browser protection. Layer 5 (challenge) is **optional** and only verified
+when challenge headers are present; normal routes do not send them.
+
+> Server-to-server auth does not protect against public API abuse. The Nuxt proxy
+> still needs its own browser-facing controls (session, CSRF, origin checks,
+> cost-based rate limit). Keep this backend **private** (loopback / internal
+> network) in production.
+
+| # | Layer | Header | Protection |
+|---|-------|--------|-----------|
+| 1 | API Key | `X-API-Key` | Static shared secret — blocks unknown callers |
+| 2 | Session Token | `X-Session-Token` | Generated on startup, rotates on restart — invalidates old tokens |
+| 3 | Nonce | `X-Nonce` | Unique per request (16 bytes hex) — blocks exact replay |
+| 4 | HMAC-SHA256 | `X-Signature` + `X-Timestamp` | Signs `METHOD:PATH:TIMESTAMP:NONCE:BODY` — blocks tampering |
+| 5 | Challenge-Response | `X-Challenge` + `X-Challenge-Solution` | **Optional** proof-of-liveness (SHA256 puzzle, 30s expiry); not used by normal routes |
+
+**Startup guard**: if `HOST` binds beyond loopback and `API_KEY`/`HMAC_SECRET` are
+empty, the server refuses to start (`config.ValidateStartupSecurity`).
+
+**Nonce store**: in-memory, max 50k entries, auto-purges expired (same TTL as HMAC max age).
+**Challenge store**: single-use, 30s expiry, purged on issue.
+**Session token**: crypto/rand 32 bytes, generated once via `sync.Once`.
+
+### CORS (`internal/api/middleware.go`)
+
+- `ALLOWED_ORIGIN` set → strict origin check (only that origin gets CORS headers)
+- `ALLOWED_ORIGIN` empty → wildcard `*` (dev mode, server is loopback-only anyway)
+- Allowed headers include all auth headers: `X-API-Key, X-Signature, X-Timestamp, X-Session-Token, X-Nonce, X-Challenge, X-Challenge-Solution`
+
+### Network & Transport
+
 - TLS: full Chrome h2 fingerprint (Akamai-verified, Cloudflare-bypass proven)
+- Server binds to `127.0.0.1` only — not reachable from network
 - SSRF: unified validation in `security.ValidateURL`, enforced in `httpx.Client`
   - Redirect validation: each hop validated (prevents open-redirect SSRF)
-  - DNS rebinding mitigation: redirect targets re-validated
+  - DNS rebinding mitigation: a dial-time `net.Dialer.Control` hook
+    (`security.CheckDialAddr`) re-checks the concrete IP at connect time, so the
+    validated IP and the connected IP are the same (closes the TOCTOU gap)
   - `audio_url` field validated same as primary URL
   - ffmpeg paths reject protocol prefixes (prevents `concat:`, `http://` injection)
 - Paths: `security.SafePath` + `security.SafeFilename` validate all output paths
@@ -253,11 +312,10 @@ All outgoing requests pass through `security.ValidateURL` which blocks:
 - Per-IP sliding-window rate limiting (uses `RemoteAddr` only, ignores XFF)
   - Fails closed when IP tracking exceeds capacity (100k IPs)
 - Cookie values never exposed in list endpoint responses
-- Internal endpoints (`/api/v1/cookies`) restricted:
+- Internal endpoints (`/api/v1/cookies`, `/api/v1/auth/session`) restricted:
   - Default: loopback-only (127.0.0.1, ::1)
   - With `INTERNAL_API_KEY`: Bearer token auth from any source
 - Request IDs sanitized (alphanumeric + dashes, max 64 chars)
-- SSE connections capped at 10 min duration, 10 subscribers per task
 - Download chunks verified on assembly (size mismatch = error, not silent corruption)
 - yt-dlp subprocess: URL scheme whitelist (http/https only), stdout capped, process group kill
 

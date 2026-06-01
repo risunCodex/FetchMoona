@@ -40,10 +40,18 @@ func main() {
 	cfg := config.Load()
 	logger := newLogger(cfg)
 	slog.SetDefault(logger)
+	if err := cfg.ValidateStartupSecurity(); err != nil {
+		logger.Error("unsafe production configuration", "error", err)
+		os.Exit(1)
+	}
 
 	// Shared HTTP client (uTLS browser emulation) and cookie pool.
 	step("TLS Client", "Chrome_146 + Firefox_147 h2 fingerprint")
 	client := httpx.NewClient(httpx.WithLogger(logger))
+	if client == nil {
+		logger.Error("TLS client init failed")
+		os.Exit(1)
+	}
 	pool := cookie.NewPool()
 
 	// Extractor registry with all platforms.
@@ -81,6 +89,11 @@ func main() {
 	dlCfg.Concurrency = cfg.DownloadConcurrency
 	dlCfg.StaleTimeout = cfg.DownloadStaleTimeout
 	dlCfg.OutputDir = workspace.Dir("downloads")
+	if cfg.MaxFileSizeMB == 0 {
+		dlCfg.MaxFileSize = 1<<62 - 1 // effectively unlimited
+	} else {
+		dlCfg.MaxFileSize = int64(cfg.MaxFileSizeMB) * 1024 * 1024
+	}
 	engine := download.NewEngine(client, dlCfg)
 
 	// Startup cleanup of orphaned temp files.
@@ -126,6 +139,9 @@ func main() {
 		Addr:              cfg.Addr(),
 		Handler:           server.Handler(serverCtx),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	runServer(srv, cfg, logger)

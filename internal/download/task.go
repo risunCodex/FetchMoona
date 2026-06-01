@@ -30,7 +30,7 @@ func (s Status) IsTerminal() bool {
 // Task holds the observable state of a single download.
 type Task struct {
 	ID          string    `json:"id"`
-	URL         string    `json:"url"`
+	URL         string    `json:"-"`
 	Status      Status    `json:"status"`
 	TotalSize   int64     `json:"total_size,omitempty"`
 	Downloaded  int64     `json:"downloaded"`

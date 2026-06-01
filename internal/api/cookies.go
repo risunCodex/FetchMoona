@@ -26,29 +26,27 @@ type cookieRequest struct {
 
 // add handles POST /api/v1/cookies.
 func (h *cookieHandler) add(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
-
 	var req cookieRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		WriteError(w, http.StatusBadRequest, "bad_request", "invalid JSON body", elapsed(start))
+		respondErr(r, w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return
 	}
 	if req.Domain == "" || req.Cookies == "" {
-		WriteError(w, http.StatusBadRequest, "bad_request", "domain and cookies are required", elapsed(start))
+		respondErr(r, w, http.StatusBadRequest, "bad_request", "domain and cookies are required")
 		return
 	}
 
 	id, err := h.pool.Add(req.Domain, req.Cookies)
 	if err != nil {
-		WriteError(w, http.StatusBadRequest, "bad_request", err.Error(), elapsed(start))
+		h.log.Warn("cookie add failed", slog.String("domain", req.Domain), slog.String("error", err.Error()))
+		respondErr(r, w, http.StatusBadRequest, "bad_request", "could not add cookies (invalid format or domain)")
 		return
 	}
-	WriteSuccess(w, map[string]string{"id": id, "domain": req.Domain}, elapsed(start))
+	respondOK(r, w, map[string]string{"id": id, "domain": req.Domain})
 }
 
 // list handles GET /api/v1/cookies, omitting raw cookie values.
 func (h *cookieHandler) list(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
 	accounts := h.pool.List()
 
 	type accountView struct {
@@ -71,16 +69,15 @@ func (h *cookieHandler) list(w http.ResponseWriter, r *http.Request) {
 			CreatedAt: a.CreatedAt,
 		})
 	}
-	WriteSuccess(w, views, elapsed(start))
+	respondOK(r, w, views)
 }
 
 // remove handles DELETE /api/v1/cookies/{id}.
 func (h *cookieHandler) remove(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
 	id := r.PathValue("id")
 	if !h.pool.Remove(id) {
-		WriteError(w, http.StatusNotFound, "not_found", "cookie account not found", elapsed(start))
+		respondErr(r, w, http.StatusNotFound, "not_found", "cookie account not found")
 		return
 	}
-	WriteSuccess(w, map[string]string{"id": id, "status": "removed"}, elapsed(start))
+	respondOK(r, w, map[string]string{"id": id, "status": "removed"})
 }

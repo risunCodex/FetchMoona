@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -127,11 +128,8 @@ func downloadChunk(ctx context.Context, client *httpx.Client, url string, chunk 
 	return n, nil
 }
 
-// maxDownloadSize is the maximum size for a single-stream download (2 GB).
-const maxDownloadSize = 2 << 30
-
 // downloadFull downloads an entire resource as a single stream to output.
-func downloadFull(ctx context.Context, client *httpx.Client, url, output string, staleTimeout time.Duration, headers map[string]string, onBytes progressFn) (int64, error) {
+func downloadFull(ctx context.Context, client *httpx.Client, url, output string, staleTimeout time.Duration, maxSize int64, headers map[string]string, onBytes progressFn) (int64, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -148,6 +146,13 @@ func downloadFull(ctx context.Context, client *httpx.Client, url, output string,
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		return 0, fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}
+	if maxSize > 0 {
+		if raw := resp.Header.Get("Content-Length"); raw != "" {
+			if contentLength, err := strconv.ParseInt(raw, 10, 64); err == nil && contentLength > maxSize {
+				return 0, fmt.Errorf("download: file too large: %d bytes (max %d)", contentLength, maxSize)
+			}
+		}
+	}
 
 	f, err := os.Create(output)
 	if err != nil {
@@ -155,8 +160,15 @@ func downloadFull(ctx context.Context, client *httpx.Client, url, output string,
 	}
 	defer f.Close()
 
-	// Wrap body with a size limit to prevent unbounded downloads.
-	reader := io.LimitReader(resp.Body, maxDownloadSize)
+	reader := resp.Body
+	if maxSize > 0 {
+		limited := &io.LimitedReader{R: resp.Body, N: maxSize + 1}
+		n, err := copyWithStale(ctx, cancel, f, limited, staleTimeout, onBytes)
+		if n > maxSize || limited.N == 0 {
+			return n, fmt.Errorf("download: file exceeded max size %d", maxSize)
+		}
+		return n, err
+	}
 
 	return copyWithStale(ctx, cancel, f, reader, staleTimeout, onBytes)
 }

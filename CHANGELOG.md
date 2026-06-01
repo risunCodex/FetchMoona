@@ -10,7 +10,7 @@
 - **Chunked download engine** — auto-escalating concurrency 4→12 workers, server-wide cap (default 6)
 - **Auto-merge** — `audio_url` field triggers parallel video+audio download → ffmpeg merge → mp4
 - **Audio convert** — `audio_only: true, format: "mp3"` → download → ffmpeg extract → target format
-- **SSE progress streaming** — real-time download progress via `/api/v1/download/{id}/progress`
+- **Progress polling** — real-time download progress via `GET /api/v1/download/{id}` status endpoint
 - **Cookie pool** — multi-account rotation for Instagram/Facebook, auto-detects JSON/Netscape/raw format
 - **Smart probe** — GET `Range: bytes=0-0` (no HEAD, more reliable across CDNs)
 - **CJK/Unicode filenames** — blacklist approach preserves all Unicode, only blocks dangerous chars
@@ -43,7 +43,6 @@
 - **Output path disclosure** — responses return `filepath.Base()` only
 
 #### MEDIUM fixes
-- SSE progress timeout (10 min max connection)
 - Subscriber cap (10 per task, prevents memory exhaustion)
 - Cache data race fix (copy under lock)
 - Cache LRU memory compaction

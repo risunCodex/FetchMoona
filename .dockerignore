@@ -21,12 +21,19 @@ docker-compose.yml
 
 # Env files (secrets)
 .env
+.env.*
+!.env.example
 
 # Test / dev artifacts
 coverage.out
 *_test.go
 scripts/
 docs/
+
+# Dev tooling — not needed in the runtime image (only ./cmd/fetchmoona is built).
+# contracts.gen.json is consumed by the Nuxt frontend, not the Go runtime.
+cmd/gencontracts/
+contracts.gen.json
 
 # Workspace dirs (local dev)
 downloads/

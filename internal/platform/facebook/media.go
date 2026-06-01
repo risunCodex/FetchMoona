@@ -144,8 +144,13 @@ func parseMetadata(body string, result *extract.Result) {
 		}
 	}
 	if result.Author == "" && result.Title != "" {
-		// og:title often has format "Author Name - description" or "Author Name | Facebook"
+		// og:title often has format "engagement | caption | PageName"
 		result.Author = extractAuthorFromTitle(result.Title)
+	}
+
+	// Clean title: strip engagement prefix and author suffix from og:title
+	if result.Title != "" {
+		result.Title = cleanTitle(result.Title, result.Author)
 	}
 
 	if m := reOwnerID.FindStringSubmatch(body); len(m) >= 2 {
@@ -213,18 +218,95 @@ func firstInt64(re interface{ FindStringSubmatch(string) []string }, body string
 // extractAuthorFromTitle pulls the author name from og:title patterns like:
 // "Author Name - some description"
 // "Author Name | Facebook"
-// "Author Name posted a reel"
+// "57K views · 4.4K reactions | caption text | PageName" (engagement | caption | author)
 func extractAuthorFromTitle(title string) string {
 	// Try " - " separator first (most common)
 	if i := strings.Index(title, " - "); i > 0 && i < 60 {
-		return strings.TrimSpace(title[:i])
-	}
-	// Try " | " separator
-	if i := strings.Index(title, " | "); i > 0 && i < 60 {
 		candidate := strings.TrimSpace(title[:i])
-		if strings.ToLower(candidate) != "facebook" {
+		if !looksLikeEngagement(candidate) {
 			return candidate
 		}
 	}
+
+	// Split by " | " and analyze segments
+	parts := strings.Split(title, " | ")
+	if len(parts) >= 3 {
+		// Pattern: "engagement | caption | author"
+		first := strings.TrimSpace(parts[0])
+		last := strings.TrimSpace(parts[len(parts)-1])
+
+		if looksLikeEngagement(first) && last != "" && !strings.EqualFold(last, "facebook") {
+			return last
+		}
+	}
+	if len(parts) == 2 {
+		left := strings.TrimSpace(parts[0])
+		right := strings.TrimSpace(parts[1])
+
+		// If left is engagement, author is right
+		if looksLikeEngagement(left) && right != "" && !strings.EqualFold(right, "facebook") {
+			return right
+		}
+		// Otherwise author is left (unless it's "Facebook")
+		if !strings.EqualFold(left, "facebook") && !looksLikeEngagement(left) {
+			return left
+		}
+	}
 	return ""
+}
+
+// looksLikeEngagement returns true if the string looks like engagement stats
+// (e.g. "57K views · 4.4K reactions", "1.2M views", "100 likes").
+func looksLikeEngagement(s string) bool {
+	lower := strings.ToLower(s)
+	engagementWords := []string{"view", "reaction", "like", "comment", "share", "follower"}
+	for _, w := range engagementWords {
+		if strings.Contains(lower, w) {
+			return true
+		}
+	}
+	// Pattern: starts with number and contains middot separator (e.g. "57K · 4.4K")
+	if len(s) > 0 && s[0] >= '0' && s[0] <= '9' && strings.Contains(s, "·") {
+		return true
+	}
+	return false
+}
+
+// cleanTitle strips engagement prefix and author suffix from og:title.
+// Input: "57K views · 4.4K reactions | Mommy Ren caption... | Youmi侯"
+// Output: "Mommy Ren caption..."
+func cleanTitle(title, author string) string {
+	parts := strings.Split(title, " | ")
+
+	if len(parts) >= 3 {
+		// Remove first part if engagement, remove last part if it matches author
+		start := 0
+		end := len(parts)
+
+		if looksLikeEngagement(strings.TrimSpace(parts[0])) {
+			start = 1
+		}
+		if author != "" && strings.TrimSpace(parts[end-1]) == author {
+			end--
+		}
+
+		if start < end {
+			cleaned := strings.Join(parts[start:end], " | ")
+			return strings.TrimSpace(cleaned)
+		}
+	}
+
+	if len(parts) == 2 {
+		left := strings.TrimSpace(parts[0])
+		right := strings.TrimSpace(parts[1])
+
+		if looksLikeEngagement(left) {
+			return right
+		}
+		if author != "" && right == author {
+			return left
+		}
+	}
+
+	return title
 }

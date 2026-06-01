@@ -42,47 +42,46 @@ type convertRequest struct {
 }
 
 type mergeResponse struct {
-	OutputPath string `json:"output_path"`
+	OutputPath string `json:"-"`
 	Format     string `json:"format"`
 	Size       int64  `json:"size"`
 }
 
 // merge handles POST /api/v1/merge — downloads video+audio, merges with ffmpeg.
 func (h *mergeHandler) merge(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
-
 	var req mergeRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		WriteError(w, http.StatusBadRequest, "bad_request", "invalid JSON body", elapsed(start))
+		respondErr(r, w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return
 	}
 	if req.VideoURL == "" || req.AudioURL == "" {
-		WriteError(w, http.StatusBadRequest, "bad_request", "video_url and audio_url are required", elapsed(start))
+		respondErr(r, w, http.StatusBadRequest, "bad_request", "video_url and audio_url are required")
 		return
 	}
 	if err := security.ValidateURL(req.VideoURL); err != nil {
-		WriteError(w, http.StatusBadRequest, "bad_request", "invalid video URL", elapsed(start))
+		respondErr(r, w, http.StatusBadRequest, "bad_request", "invalid video URL")
 		return
 	}
 	if err := security.ValidateURL(req.AudioURL); err != nil {
-		WriteError(w, http.StatusBadRequest, "bad_request", "invalid audio URL", elapsed(start))
+		respondErr(r, w, http.StatusBadRequest, "bad_request", "invalid audio URL")
 		return
 	}
 
 	if !ffmpeg.Available() {
-		WriteError(w, http.StatusServiceUnavailable, "ffmpeg_unavailable", "ffmpeg is not installed", elapsed(start))
+		respondErr(r, w, http.StatusServiceUnavailable, "ffmpeg_unavailable", "ffmpeg is not installed")
 		return
 	}
 
-	format := req.Format
-	if format == "" {
-		format = "mp4"
+	format, err := ffmpeg.ValidateMergeFormat(req.Format)
+	if err != nil {
+		respondErr(r, w, http.StatusBadRequest, "bad_request", "unsupported merge format")
+		return
 	}
 
 	// Create workspace for this merge.
 	workDir, err := workspace.TempDir("merge_")
 	if err != nil {
-		WriteError(w, http.StatusInternalServerError, "internal_error", "failed to create workspace", elapsed(start))
+		respondErr(r, w, http.StatusInternalServerError, "internal_error", "failed to create workspace")
 		return
 	}
 	defer os.RemoveAll(workDir)
@@ -93,7 +92,7 @@ func (h *mergeHandler) merge(w http.ResponseWriter, r *http.Request) {
 	videoPath, audioPath, err := h.downloadPair(ctx, req.VideoURL, req.AudioURL, workDir)
 	if err != nil {
 		slog.Error("merge download failed", "error", err)
-		WriteError(w, http.StatusBadGateway, "download_failed", "failed to download media files", elapsed(start))
+		respondErr(r, w, http.StatusBadGateway, "download_failed", "failed to download media files")
 		return
 	}
 
@@ -106,7 +105,7 @@ func (h *mergeHandler) merge(w http.ResponseWriter, r *http.Request) {
 	outputDir := workspace.Dir("output")
 	outputPath, err := security.SafePath(outputDir, filename)
 	if err != nil {
-		WriteError(w, http.StatusBadRequest, "bad_request", "invalid output filename", elapsed(start))
+		respondErr(r, w, http.StatusBadRequest, "bad_request", "invalid output filename")
 		return
 	}
 
@@ -118,41 +117,47 @@ func (h *mergeHandler) merge(w http.ResponseWriter, r *http.Request) {
 		Format:     format,
 	}); err != nil {
 		slog.Error("ffmpeg merge failed", "error", err)
-		WriteError(w, http.StatusInternalServerError, "merge_failed", "failed to merge media files", elapsed(start))
+		respondErr(r, w, http.StatusInternalServerError, "merge_failed", "failed to merge media files")
 		return
 	}
 
-	h.log.Info("merge ok", slog.String("output", filename), slog.Duration("duration", time.Since(start)))
-	WriteSuccess(w, mergeResponse{OutputPath: filepath.Base(outputPath), Format: format}, elapsed(start))
+	h.log.Info("merge ok", slog.String("output", filename), slog.Duration("duration", time.Since(startTimeFromCtx(r.Context()))))
+	respondOK(r, w, mergeResponse{OutputPath: filepath.Base(outputPath), Format: format})
 }
 
 // convert handles POST /api/v1/convert — downloads file, converts with ffmpeg.
 func (h *mergeHandler) convert(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
-
 	var req convertRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		WriteError(w, http.StatusBadRequest, "bad_request", "invalid JSON body", elapsed(start))
+		respondErr(r, w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return
 	}
 	if req.URL == "" || req.Format == "" {
-		WriteError(w, http.StatusBadRequest, "bad_request", "url and format are required", elapsed(start))
+		respondErr(r, w, http.StatusBadRequest, "bad_request", "url and format are required")
 		return
 	}
 	if err := security.ValidateURL(req.URL); err != nil {
-		WriteError(w, http.StatusBadRequest, "bad_request", "invalid URL", elapsed(start))
+		respondErr(r, w, http.StatusBadRequest, "bad_request", "invalid URL")
 		return
 	}
 
 	if !ffmpeg.Available() {
-		WriteError(w, http.StatusServiceUnavailable, "ffmpeg_unavailable", "ffmpeg is not installed", elapsed(start))
+		respondErr(r, w, http.StatusServiceUnavailable, "ffmpeg_unavailable", "ffmpeg is not installed")
+		return
+	}
+
+	// Validate format BEFORE downloading so an invalid format fails fast
+	// instead of wasting a full source download.
+	format, err := ffmpeg.ValidateConvertFormat(req.Format, req.AudioOnly)
+	if err != nil {
+		respondErr(r, w, http.StatusBadRequest, "bad_request", "unsupported convert format")
 		return
 	}
 
 	// Create workspace.
 	workDir, err := workspace.TempDir("convert_")
 	if err != nil {
-		WriteError(w, http.StatusInternalServerError, "internal_error", "failed to create workspace", elapsed(start))
+		respondErr(r, w, http.StatusInternalServerError, "internal_error", "failed to create workspace")
 		return
 	}
 	defer os.RemoveAll(workDir)
@@ -164,20 +169,20 @@ func (h *mergeHandler) convert(w http.ResponseWriter, r *http.Request) {
 	inputPath := filepath.Join(workDir, "input."+ext)
 	if err := h.downloadFile(ctx, req.URL, inputPath); err != nil {
 		slog.Error("convert download failed", "error", err)
-		WriteError(w, http.StatusBadGateway, "download_failed", "failed to download source file", elapsed(start))
+		respondErr(r, w, http.StatusBadGateway, "download_failed", "failed to download source file")
 		return
 	}
 
 	// Determine output.
 	filename := req.Filename
 	if filename == "" {
-		filename = "converted." + req.Format
+		filename = "converted." + format
 	}
 	filename = media.SafeFilename(filename)
 	outputDir := workspace.Dir("output")
 	outputPath, err := security.SafePath(outputDir, filename)
 	if err != nil {
-		WriteError(w, http.StatusBadRequest, "bad_request", "invalid output filename", elapsed(start))
+		respondErr(r, w, http.StatusBadRequest, "bad_request", "invalid output filename")
 		return
 	}
 
@@ -185,16 +190,16 @@ func (h *mergeHandler) convert(w http.ResponseWriter, r *http.Request) {
 	if err := ffmpeg.Convert(ctx, ffmpeg.ConvertConfig{
 		InputPath:  inputPath,
 		OutputPath: outputPath,
-		Format:     req.Format,
+		Format:     format,
 		AudioOnly:  req.AudioOnly,
 	}); err != nil {
 		slog.Error("ffmpeg convert failed", "error", err)
-		WriteError(w, http.StatusInternalServerError, "convert_failed", "failed to convert media file", elapsed(start))
+		respondErr(r, w, http.StatusInternalServerError, "convert_failed", "failed to convert media file")
 		return
 	}
 
-	h.log.Info("convert ok", slog.String("output", filename), slog.String("format", req.Format), slog.Duration("duration", time.Since(start)))
-	WriteSuccess(w, mergeResponse{OutputPath: filepath.Base(outputPath), Format: req.Format}, elapsed(start))
+	h.log.Info("convert ok", slog.String("output", filename), slog.String("format", format), slog.Duration("duration", time.Since(startTimeFromCtx(r.Context()))))
+	respondOK(r, w, mergeResponse{OutputPath: filepath.Base(outputPath), Format: format})
 }
 
 // downloadPair downloads video and audio to workDir concurrently.
@@ -235,31 +240,28 @@ func (h *mergeHandler) downloadFile(ctx context.Context, url, output string) err
 		return err
 	}
 
-	// Use channel-based completion notification instead of polling.
-	ch := h.engine.Subscribe(id)
+	// Poll task status until terminal.
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
 			h.engine.Cancel(id)
 			return ctx.Err()
-		case ev, ok := <-ch:
-			if !ok {
-				// Channel closed — task finished; check final state.
-				task, exists := h.engine.GetTask(id)
-				if !exists || task.Status == download.StatusCompleted {
-					return nil
-				}
-				if task.Status == download.StatusFailed {
-					return fmt.Errorf("%s", task.Error)
-				}
+		case <-ticker.C:
+			task, exists := h.engine.GetTask(id)
+			if !exists {
 				return nil
 			}
-			if ev.Status == download.StatusCompleted {
+			if task.Status == download.StatusCompleted {
 				return nil
 			}
-			if ev.Status == download.StatusFailed {
-				task, _ := h.engine.GetTask(id)
+			if task.Status == download.StatusFailed {
 				return fmt.Errorf("%s", task.Error)
+			}
+			if task.Status == download.StatusCancelled {
+				return fmt.Errorf("download cancelled")
 			}
 		}
 	}

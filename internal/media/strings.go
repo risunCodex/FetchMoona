@@ -2,6 +2,7 @@ package media
 
 import (
 	"encoding/json"
+	"html"
 	"strings"
 )
 
@@ -18,15 +19,9 @@ func UnescapeJSON(s string) string {
 	return s
 }
 
-// HTMLUnescape decodes common HTML entities.
+// HTMLUnescape decodes all HTML entities (named, decimal, and hex).
 func HTMLUnescape(s string) string {
-	s = strings.ReplaceAll(s, "&amp;", "&")
-	s = strings.ReplaceAll(s, "&lt;", "<")
-	s = strings.ReplaceAll(s, "&gt;", ">")
-	s = strings.ReplaceAll(s, "&quot;", `"`)
-	s = strings.ReplaceAll(s, "&#039;", "'")
-	s = strings.ReplaceAll(s, "&#x27;", "'")
-	return s
+	return html.UnescapeString(s)
 }
 
 // Dedupe flattens regex submatches into a unique ordered slice of group 1.

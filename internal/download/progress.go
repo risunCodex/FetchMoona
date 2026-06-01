@@ -2,12 +2,13 @@ package download
 
 import (
 	"fmt"
+	"path/filepath"
 	"sort"
 	"sync"
 	"time"
 )
 
-// ProgressEvent is broadcast to subscribers as a download advances.
+// ProgressEvent represents the current state of a download task.
 type ProgressEvent struct {
 	TaskID     string  `json:"task_id"`
 	Downloaded int64   `json:"downloaded"`
@@ -17,16 +18,15 @@ type ProgressEvent struct {
 	Status     Status  `json:"status"`
 }
 
-// trackerEntry holds a task plus its live subscribers and rate state.
+// trackerEntry holds a task and its rate state.
 type trackerEntry struct {
-	task        Task
-	subscribers []chan ProgressEvent
-	lastBytes   int64
-	lastTime    time.Time
-	speed       float64
+	task      Task
+	lastBytes int64
+	lastTime  time.Time
+	speed     float64
 }
 
-// ProgressTracker stores task state, broadcasts progress, and evicts old tasks.
+// ProgressTracker stores task state and evicts old tasks.
 type ProgressTracker struct {
 	mu      sync.RWMutex
 	entries map[string]*trackerEntry
@@ -47,12 +47,13 @@ func (t *ProgressTracker) Register(task Task) {
 	}
 }
 
-// Update records new progress and broadcasts an event to subscribers.
+// Update records new progress for a task.
 func (t *ProgressTracker) Update(id string, downloaded int64, chunksDone int) {
 	t.mu.Lock()
+	defer t.mu.Unlock()
+
 	e, ok := t.entries[id]
 	if !ok {
-		t.mu.Unlock()
 		return
 	}
 
@@ -72,11 +73,6 @@ func (t *ProgressTracker) Update(id string, downloaded int64, chunksDone int) {
 	e.task.Downloaded = downloaded
 	e.task.ChunksDone = chunksDone
 	e.task.Status = StatusDownloading
-
-	event := t.eventLocked(e)
-	t.mu.Unlock()
-
-	t.broadcast(id, event)
 }
 
 // SetTotal records the total size and chunk count once known.
@@ -89,18 +85,13 @@ func (t *ProgressTracker) SetTotal(id string, total int64, chunksTotal int) {
 	}
 }
 
-// SetStatus updates a task's status and broadcasts the change.
+// SetStatus updates a task's status.
 func (t *ProgressTracker) SetStatus(id string, status Status) {
 	t.mu.Lock()
-	e, ok := t.entries[id]
-	if !ok {
-		t.mu.Unlock()
-		return
+	defer t.mu.Unlock()
+	if e, ok := t.entries[id]; ok {
+		e.task.Status = status
 	}
-	e.task.Status = status
-	event := t.eventLocked(e)
-	t.mu.Unlock()
-	t.broadcast(id, event)
 }
 
 // Complete marks a task as completed.
@@ -125,64 +116,25 @@ func (t *ProgressTracker) Cancel(id string) error {
 	return nil
 }
 
-// finish applies a terminal status, broadcasts a final event, and closes subs.
+// finish applies a terminal status to a task.
 func (t *ProgressTracker) finish(id string, status Status, outputPath, errMsg string) {
-	t.mu.Lock()
-	e, ok := t.entries[id]
-	if !ok {
-		t.mu.Unlock()
-		return
-	}
-	e.task.Status = status
-	e.task.CompletedAt = time.Now()
-	if outputPath != "" {
-		e.task.OutputPath = outputPath
-	}
-	if errMsg != "" {
-		e.task.Error = errMsg
-	}
-	event := t.eventLocked(e)
-	subs := e.subscribers
-	e.subscribers = nil
-	t.mu.Unlock()
-
-	for _, ch := range subs {
-		select {
-		case ch <- event:
-		default:
-		}
-		close(ch)
-	}
-}
-
-// maxSubscribers is the maximum number of concurrent subscribers per task.
-const maxSubscribers = 10
-
-// Subscribe returns a channel that receives progress events for a task.
-// The channel is closed when the task reaches a terminal state.
-// Returns a closed channel if the subscriber limit is reached.
-func (t *ProgressTracker) Subscribe(id string) <-chan ProgressEvent {
-	ch := make(chan ProgressEvent, 16)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	e, ok := t.entries[id]
 	if !ok {
-		close(ch)
-		return ch
+		return
 	}
-	if e.task.Status.IsTerminal() {
-		ch <- t.eventLocked(e)
-		close(ch)
-		return ch
+	e.task.Status = status
+	e.task.CompletedAt = time.Now()
+	if outputPath != "" {
+		// Store only the base filename — never expose absolute server paths
+		// in API responses (the file handler resolves base→full internally).
+		e.task.OutputPath = filepath.Base(outputPath)
 	}
-	// Reject if too many subscribers already.
-	if len(e.subscribers) >= maxSubscribers {
-		close(ch)
-		return ch
+	if errMsg != "" {
+		e.task.Error = errMsg
 	}
-	e.subscribers = append(e.subscribers, ch)
-	return ch
 }
 
 // GetTask returns a copy of a task's current state.
@@ -194,38 +146,6 @@ func (t *ProgressTracker) GetTask(id string) (Task, bool) {
 		return Task{}, false
 	}
 	return e.task, true
-}
-
-// broadcast sends an event to all current subscribers without blocking.
-func (t *ProgressTracker) broadcast(id string, event ProgressEvent) {
-	t.mu.RLock()
-	e, ok := t.entries[id]
-	if !ok {
-		t.mu.RUnlock()
-		return
-	}
-	subs := make([]chan ProgressEvent, len(e.subscribers))
-	copy(subs, e.subscribers)
-	t.mu.RUnlock()
-
-	for _, ch := range subs {
-		select {
-		case ch <- event:
-		default:
-		}
-	}
-}
-
-// eventLocked builds a ProgressEvent from an entry. Caller must hold the lock.
-func (t *ProgressTracker) eventLocked(e *trackerEntry) ProgressEvent {
-	return ProgressEvent{
-		TaskID:     e.task.ID,
-		Downloaded: e.task.Downloaded,
-		TotalSize:  e.task.TotalSize,
-		Speed:      e.speed,
-		ChunksDone: e.task.ChunksDone,
-		Status:     e.task.Status,
-	}
 }
 
 // DownloadStats holds aggregate download statistics for the health endpoint.

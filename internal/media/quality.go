@@ -43,22 +43,31 @@ func QualityLabel(width, height int, isVideo bool) string {
 	return fmt.Sprintf("%dp", h)
 }
 
+// qualityURLPattern maps a precomputed URL substring to its quality label.
+// Built once at package init to avoid per-call string/slice allocation.
+type qualityURLPattern struct {
+	pattern string
+	label   string
+}
+
+var qualityURLPatterns = func() []qualityURLPattern {
+	out := make([]qualityURLPattern, 0, len(resolutionTiers)*4)
+	for _, tier := range resolutionTiers {
+		hs := strconv.Itoa(tier.Height)
+		for _, p := range []string{"_" + hs + "p", "_" + hs + "w", "/" + hs + "x", "x" + hs + "/"} {
+			out = append(out, qualityURLPattern{pattern: p, label: tier.Label})
+		}
+	}
+	return out
+}()
+
 // QualityFromURL tries to extract a quality label from common URL patterns.
 // Looks for patterns like /720x1280/, _720p, _1080w, etc.
 func QualityFromURL(rawURL string) string {
 	lower := strings.ToLower(rawURL)
-	for _, tier := range resolutionTiers {
-		hs := strconv.Itoa(tier.Height)
-		patterns := []string{
-			"_" + hs + "p",
-			"_" + hs + "w",
-			"/" + hs + "x",
-			"x" + hs + "/",
-		}
-		for _, p := range patterns {
-			if strings.Contains(lower, p) {
-				return tier.Label
-			}
+	for _, qp := range qualityURLPatterns {
+		if strings.Contains(lower, qp.pattern) {
+			return qp.label
 		}
 	}
 	return ""

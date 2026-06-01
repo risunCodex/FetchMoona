@@ -3,7 +3,8 @@
 param(
     [Parameter(Mandatory=$true, Position=0)][string]$Url,
     [int]$Index = 0,
-    [string]$Server = "http://127.0.0.1:9090"
+    [string]$Server = "http://127.0.0.1:9090",
+    [string]$OutDir = "."
 )
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -65,11 +66,24 @@ if (-not $filename) {
     $filename = "$($data.author)_$($data.title).$($selected.ext)"
 }
 
-Write-Host "  Downloading: $filename" -ForegroundColor Cyan
+# Check if merge is needed (YouTube 4K, etc.)
+$needsMerge = $selected.needs_merge -eq $true
+$audioUrl = $selected.audio_url
+
+if ($needsMerge -and $audioUrl) {
+    Write-Host "  Downloading + Merging: $filename" -ForegroundColor Cyan
+    Write-Host "  (video + audio -> mp4)" -ForegroundColor DarkGray
+} else {
+    Write-Host "  Downloading: $filename" -ForegroundColor Cyan
+}
 Write-Host ""
 
 # --- Download with progress ---
-$dlBody = @{ url = $downloadUrl; filename = $filename } | ConvertTo-Json
+$dlPayload = @{ url = $downloadUrl; filename = $filename }
+if ($needsMerge -and $audioUrl) {
+    $dlPayload.audio_url = $audioUrl
+}
+$dlBody = $dlPayload | ConvertTo-Json
 $dlBytes = [System.Text.Encoding]::UTF8.GetBytes($dlBody)
 
 try {
@@ -128,7 +142,21 @@ while ($true) {
         $elapsed = [math]::Round(((Get-Date) - $startTime).TotalSeconds, 1)
         $speed = if ($elapsed -gt 0) { [math]::Round($sizeMB / $elapsed, 1) } else { 0 }
         Write-Host "  $sizeMB MB in ${elapsed}s ($speed MB/s)" -ForegroundColor Green
-        Write-Host "  $($s.output_path)" -ForegroundColor White
+        Write-Host ""
+
+        # --- Download file to local ---
+        $localPath = Join-Path (Resolve-Path $OutDir) $filename
+        Write-Host "  Saving to local: $localPath" -ForegroundColor Yellow -NoNewline
+        try {
+            $wc = New-Object System.Net.WebClient
+            $wc.DownloadFile("$Server/api/v1/download/$taskId/file", $localPath)
+            $wc.Dispose()
+            $localSize = [math]::Round((Get-Item -LiteralPath $localPath).Length / 1MB, 2)
+            Write-Host " OK ($localSize MB)" -ForegroundColor Green
+        } catch {
+            Write-Host " FAILED" -ForegroundColor Red
+            Write-Host "  $_" -ForegroundColor Red
+        }
         Write-Host ""
         break
     }

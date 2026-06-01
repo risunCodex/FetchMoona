@@ -31,9 +31,9 @@ func Merge(ctx context.Context, cfg MergeConfig) error {
 		}
 	}
 
-	format := cfg.Format
-	if format == "" {
-		format = "mp4"
+	format, err := ValidateMergeFormat(cfg.Format)
+	if err != nil {
+		return err
 	}
 
 	// Write to .part first, then atomic rename

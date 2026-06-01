@@ -86,7 +86,7 @@ func TestRequestID_Generated(t *testing.T) {
 }
 
 func TestCORS_Preflight(t *testing.T) {
-	handler := CORS()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := CORS("")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	req := httptest.NewRequest(http.MethodOptions, "/", nil)

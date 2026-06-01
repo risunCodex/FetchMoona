@@ -121,3 +121,27 @@ func isPrivateIP(ip net.IP) bool {
 	}
 	return false
 }
+
+// CheckDialAddr validates a dial address (host:port) at connection time.
+//
+// It is intended for use as a net.Dialer.Control hook to mitigate DNS-rebinding
+// SSRF (TOCTOU): ValidateURL resolves DNS once up front, but the actual
+// connection performs its own resolution later. This re-checks the concrete IP
+// that is about to be dialed against the blocked ranges, so a hostname that
+// resolved to a public IP during validation but to a private/metadata IP at
+// connect time is still blocked. It also catches octal/hex/decimal IP literals
+// that only normalize to a private address at resolution time.
+func CheckDialAddr(network, address string) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		host = address
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return fmt.Errorf("ssrf: dial address %q is not a literal IP", address)
+	}
+	if isPrivateIP(ip) {
+		return fmt.Errorf("ssrf: blocked dial to private/blocked IP %s", host)
+	}
+	return nil
+}

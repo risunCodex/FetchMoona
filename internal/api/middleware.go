@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/subtle"
 	"log/slog"
 	"net"
 	"net/http"
@@ -28,16 +29,28 @@ func Chain(h http.Handler, mws ...Middleware) http.Handler {
 	return h
 }
 
-// CORS allows all origins for local development use.
-// NOTE: This is acceptable because the server binds exclusively to 127.0.0.1 (loopback).
-// External origins cannot reach this server regardless of CORS policy, since the
-// listening socket is not accessible from non-loopback interfaces.
-func CORS() Middleware {
+// CORS restricts cross-origin access to the configured allowed origin.
+// If no origin is configured, defaults to loopback-only access pattern.
+// In development (no ALLOWED_ORIGIN set), allows all origins for convenience.
+func CORS(allowedOrigin string) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Access-Control-Allow-Origin", "*")
+			origin := r.Header.Get("Origin")
+
+			if allowedOrigin != "" {
+				// Production: strict origin check.
+				if origin == allowedOrigin {
+					w.Header().Set("Access-Control-Allow-Origin", allowedOrigin)
+					w.Header().Set("Vary", "Origin")
+				}
+				// If origin doesn't match, no CORS headers = browser blocks it.
+			} else {
+				// Dev mode: allow all (server is loopback-only anyway).
+				w.Header().Set("Access-Control-Allow-Origin", "*")
+			}
+
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-ID")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-ID, X-API-Key, X-Signature, X-Timestamp, X-Session-Token, X-Nonce, X-Challenge, X-Challenge-Solution")
 			if r.Method == http.MethodOptions {
 				w.WriteHeader(http.StatusNoContent)
 				return
@@ -281,16 +294,19 @@ func internalOnly(next http.HandlerFunc) http.HandlerFunc {
 		// Check API key if configured.
 		if key := os.Getenv("INTERNAL_API_KEY"); key != "" {
 			auth := r.Header.Get("Authorization")
-			if auth != "Bearer "+key {
+			expected := "Bearer " + key
+			// Constant-time comparison to avoid timing side-channels (this
+			// endpoint is reachable from any source when INTERNAL_API_KEY is set).
+			if subtle.ConstantTimeCompare([]byte(auth), []byte(expected)) != 1 {
 				WriteError(w, http.StatusUnauthorized, "unauthorized", "invalid or missing API key", 0)
 				return
 			}
 			next(w, r)
 			return
 		}
-		// No key configured — only allow loopback.
+		// No key configured — only allow loopback (RemoteAddr host is a numeric IP).
 		host, _, _ := net.SplitHostPort(r.RemoteAddr)
-		if host != "127.0.0.1" && host != "::1" && host != "localhost" {
+		if host != "127.0.0.1" && host != "::1" {
 			WriteError(w, http.StatusForbidden, "forbidden", "internal endpoints require loopback access", 0)
 			return
 		}

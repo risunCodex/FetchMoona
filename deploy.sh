@@ -37,6 +37,7 @@ rsync -avz --delete \
   --exclude='downloads/' \
   --exclude='workspace/' \
   --exclude='.env' \
+  --exclude='.env.*' \
   --exclude='coverage.out' \
   --exclude='.vscode/' \
   --exclude='.idea/' \
@@ -66,6 +67,6 @@ ssh "$VPS_HOST" "cd $REMOTE_DIR && docker compose ps"
 
 echo ""
 echo "==> Deploy complete!"
-echo "    API: http://$VPS_HOST:8080/api/v1/health"
+echo "    API: http://$VPS_HOST:8080/health"
 echo "    Logs: ssh $VPS_HOST 'cd $REMOTE_DIR && docker compose logs -f'"
 echo "    Stop: ssh $VPS_HOST 'cd $REMOTE_DIR && docker compose down'"

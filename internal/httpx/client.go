@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/url"
 	"strings"
+	"syscall"
 	"time"
 
 	fhttp "github.com/bogdanfinn/fhttp"
@@ -102,6 +104,18 @@ func NewClient(opts ...ClientOption) *Client {
 		tls_client.WithCookieJar(jar),
 		tls_client.WithNotFollowRedirects(),
 	}
+	// Unless private access is explicitly allowed (tests), install a dial-time
+	// Control hook that re-validates the concrete IP being connected to. This
+	// closes the DNS-rebinding TOCTOU gap between security.ValidateURL (which
+	// resolves up front) and the actual connection (which resolves again).
+	if !c.allowPrivate {
+		tlsOpts = append(tlsOpts, tls_client.WithDialer(net.Dialer{
+			Timeout: time.Duration(timeout) * time.Second,
+			Control: func(network, address string, _ syscall.RawConn) error {
+				return security.CheckDialAddr(network, address)
+			},
+		}))
+	}
 
 	inner, err := tls_client.NewHttpClient(tls_client.NewNoopLogger(), tlsOpts...)
 	if err != nil {
@@ -110,6 +124,14 @@ func NewClient(opts ...ClientOption) *Client {
 			tls_client.WithTimeoutSeconds(timeout),
 			tls_client.WithCookieJar(jar),
 			tls_client.WithNotFollowRedirects(),
+		}
+		if !c.allowPrivate {
+			fallbackOpts = append(fallbackOpts, tls_client.WithDialer(net.Dialer{
+				Timeout: time.Duration(timeout) * time.Second,
+				Control: func(network, address string, _ syscall.RawConn) error {
+					return security.CheckDialAddr(network, address)
+				},
+			}))
 		}
 		inner, err = tls_client.NewHttpClient(tls_client.NewNoopLogger(), fallbackOpts...)
 		if err != nil {
@@ -139,11 +161,6 @@ func (c *Client) Get(url string) *Request {
 // Post creates a POST request builder.
 func (c *Client) Post(url string) *Request {
 	return &Request{client: c, method: fhttp.MethodPost, url: url, headers: make(map[string]string)}
-}
-
-// Head creates a HEAD request builder.
-func (c *Client) Head(url string) *Request {
-	return &Request{client: c, method: fhttp.MethodHead, url: url, headers: make(map[string]string)}
 }
 
 // Header sets a custom header on the request.
@@ -334,11 +351,6 @@ func (r *Request) FetchJSON(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("read body: %w", err)
 	}
 	return string(body), nil
-}
-
-// redactURL returns a URL with sensitive query parameters redacted for logging.
-func redactURL(rawURL string) string {
-	return security.RedactURL(rawURL)
 }
 
 // hostFromURL extracts just the hostname from a URL for compact logging.
