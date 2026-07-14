@@ -87,9 +87,10 @@ func (h *mergeHandler) merge(w http.ResponseWriter, r *http.Request) {
 	defer os.RemoveAll(workDir)
 
 	ctx := r.Context()
+	ip := clientIP(r)
 
 	// Download video and audio concurrently.
-	videoPath, audioPath, err := h.downloadPair(ctx, req.VideoURL, req.AudioURL, workDir)
+	videoPath, audioPath, err := h.downloadPair(ctx, req.VideoURL, req.AudioURL, workDir, ip)
 	if err != nil {
 		slog.Error("merge download failed", "error", err)
 		respondErr(r, w, http.StatusBadGateway, "download_failed", "failed to download media files")
@@ -163,11 +164,12 @@ func (h *mergeHandler) convert(w http.ResponseWriter, r *http.Request) {
 	defer os.RemoveAll(workDir)
 
 	ctx := r.Context()
+	ip := clientIP(r)
 
 	// Download source.
 	ext := media.ExtOrDefault(req.URL, "mp4")
 	inputPath := filepath.Join(workDir, "input."+ext)
-	if err := h.downloadFile(ctx, req.URL, inputPath); err != nil {
+	if err := h.downloadFile(ctx, req.URL, inputPath, ip); err != nil {
 		slog.Error("convert download failed", "error", err)
 		respondErr(r, w, http.StatusBadGateway, "download_failed", "failed to download source file")
 		return
@@ -203,7 +205,7 @@ func (h *mergeHandler) convert(w http.ResponseWriter, r *http.Request) {
 }
 
 // downloadPair downloads video and audio to workDir concurrently.
-func (h *mergeHandler) downloadPair(ctx context.Context, videoURL, audioURL, workDir string) (string, string, error) {
+func (h *mergeHandler) downloadPair(ctx context.Context, videoURL, audioURL, workDir, clientIP string) (string, string, error) {
 	videoExt := media.ExtOrDefault(videoURL, "mp4")
 	audioExt := media.ExtOrDefault(audioURL, "m4a")
 	videoPath := filepath.Join(workDir, "video."+videoExt)
@@ -216,11 +218,11 @@ func (h *mergeHandler) downloadPair(ctx context.Context, videoURL, audioURL, wor
 	ch := make(chan result, 2)
 
 	go func() {
-		err := h.downloadFile(ctx, videoURL, videoPath)
+		err := h.downloadFile(ctx, videoURL, videoPath, clientIP)
 		ch <- result{err: err, path: videoPath}
 	}()
 	go func() {
-		err := h.downloadFile(ctx, audioURL, audioPath)
+		err := h.downloadFile(ctx, audioURL, audioPath, clientIP)
 		ch <- result{err: err, path: audioPath}
 	}()
 
@@ -234,8 +236,9 @@ func (h *mergeHandler) downloadPair(ctx context.Context, videoURL, audioURL, wor
 }
 
 // downloadFile downloads a URL to a local path using the download engine's client.
-func (h *mergeHandler) downloadFile(ctx context.Context, url, output string) error {
-	id, err := h.engine.Start(ctx, url, download.Config{Filename: filepath.Base(output), OutputDir: filepath.Dir(output)})
+// clientIP is used for per-IP concurrent limiting.
+func (h *mergeHandler) downloadFile(ctx context.Context, url, output, clientIP string) error {
+	id, err := h.engine.Start(ctx, url, download.Config{Filename: filepath.Base(output), OutputDir: filepath.Dir(output)}, clientIP)
 	if err != nil {
 		return err
 	}

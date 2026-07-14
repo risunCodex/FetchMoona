@@ -1,5 +1,13 @@
 # AGENTS.md — FetchMoona-go v3
 
+## Ports
+
+| Component | Port | Notes |
+|---|---|---|
+| Backend server | **8080** | Dev default. Configurable via `PORT` env or `.env` |
+| Nuxt frontend | 3010 | `devServer.port` in nuxt.config.ts |
+| Nuxt → Backend | 8080 | `FETCHMOONA_URL` in DownAria-nx/.env |
+
 ## Multi Brain — Read First
 
 Before starting work, read `.multibrain/session.md` (parent repo workspace index).
@@ -48,7 +56,8 @@ internal/
   api/                         router, middleware, handlers, auth system:
                                  extract, download, merge, convert, cookies, health, auth
                                  compress.go — gzip middleware (content-type gated)
-                                 handler.go — TimedHandler decorator, respondOK/respondErr
+                                 handler.go — TimedHandler decorator
+                                 response.go — respondOK/respondErr
   cache/                       in-memory LRU cache (container/list O(1)) with TTL
   config/                      env-driven Config with defaults, secrets from env only
   download/                    chunked downloader: task, retry, progress, chunk, resume, engine
@@ -127,12 +136,12 @@ All responses: `{"ok": bool, "data": {...}, "error": "code", "message": "...", "
 | POST   | /api/v1/merge                     | `{video_url, audio_url, format?}` → output |
 | POST   | /api/v1/convert                   | `{url, format, audio_only?}` → output |
 
-### Auth (public or internal)
+### Nuxt upstream (server-to-server)
 
-| Method | Path                              | Purpose                        |
-|--------|-----------------------------------|--------------------------------|
-| GET    | /api/v1/auth/challenge            | issue single-use challenge (public, no auth) |
-| GET    | /api/v1/auth/session              | get session token (internal/loopback only) |
+| Method | Path | Purpose |
+|--------|------|---------|
+| * | /api/v1/web/* | HMAC V2-authenticated browser-web proxy operations |
+| * | /api/v1/internal/operator/* | HMAC V2-authenticated canonical runtime monitoring |
 
 ### Internal (server management)
 
@@ -258,39 +267,28 @@ All outgoing requests pass through `security.ValidateURL` which blocks:
 
 ## Security
 
-### API Authentication (`internal/api/auth.go`)
+### Server-to-server HMAC (`internal/api/auth.go`)
 
-All client-facing endpoints (except `/health` and `/api/v1/auth/challenge`) require
-layers 1-4 to pass. Implemented in `AuthSystem.Middleware()`. This is a
-**server-to-server** control between the Nuxt proxy and this backend — it is NOT a
-public-browser protection. Layer 5 (challenge) is **optional** and only verified
-when challenge headers are present; normal routes do not send them.
+Only Nuxt-facing `/api/v1/web/*` and `/api/v1/internal/operator/*` routes require internal authentication. Nuxt sends an HMAC V2-SHA256 signature over the method, escaped path, canonical query, timestamp, nonce, raw-body hash, trusted web channel, account ID, and operator role where applicable. The backend verifies the signature before atomically consuming the one-time nonce.
 
-> Server-to-server auth does not protect against public API abuse. The Nuxt proxy
-> still needs its own browser-facing controls (session, CSRF, origin checks,
-> cost-based rate limit). Keep this backend **private** (loopback / internal
-> network) in production.
+| Header | Protection |
+|---|---|
+| `X-Timestamp` | Rejects requests outside `HMAC_MAX_AGE` |
+| `X-Nonce` | 16 random bytes encoded as 32 lowercase hex; rejects replays |
+| `X-Signature` | Binds method, path, query, and exact request body to `HMAC_SECRET` |
 
-| # | Layer | Header | Protection |
-|---|-------|--------|-----------|
-| 1 | API Key | `X-API-Key` | Static shared secret — blocks unknown callers |
-| 2 | Session Token | `X-Session-Token` | Generated on startup, rotates on restart — invalidates old tokens |
-| 3 | Nonce | `X-Nonce` | Unique per request (16 bytes hex) — blocks exact replay |
-| 4 | HMAC-SHA256 | `X-Signature` + `X-Timestamp` | Signs `METHOD:PATH:TIMESTAMP:NONCE:BODY` — blocks tampering |
-| 5 | Challenge-Response | `X-Challenge` + `X-Challenge-Solution` | **Optional** proof-of-liveness (SHA256 puzzle, 30s expiry); not used by normal routes |
+Direct public `/api/v1/*` media routes intentionally do not require internal HMAC headers. They use optional `X-User-API-Key` or the guest quota. The browser-facing Nuxt layer retains its own session, CSRF, origin, challenge, and rate-limit protections.
 
-**Startup guard**: if `HOST` binds beyond loopback and `API_KEY`/`HMAC_SECRET` are
-empty, the server refuses to start (`config.ValidateStartupSecurity`).
+**Startup guard**: if `HOST` binds beyond loopback and `HMAC_SECRET` is empty, the server refuses to start (`config.ValidateStartupSecurity`).
 
-**Nonce store**: in-memory, max 50k entries, auto-purges expired (same TTL as HMAC max age).
-**Challenge store**: single-use, 30s expiry, purged on issue.
-**Session token**: crypto/rand 32 bytes, generated once via `sync.Once`.
+**Nonce store**: in-memory, max 50k entries, auto-purges after `HMAC_MAX_AGE`, and fails closed at capacity. It protects one active Go instance; a multi-replica deployment requires a shared atomic nonce store.
+
 
 ### CORS (`internal/api/middleware.go`)
 
 - `ALLOWED_ORIGIN` set → strict origin check (only that origin gets CORS headers)
 - `ALLOWED_ORIGIN` empty → wildcard `*` (dev mode, server is loopback-only anyway)
-- Allowed headers include all auth headers: `X-API-Key, X-Signature, X-Timestamp, X-Session-Token, X-Nonce, X-Challenge, X-Challenge-Solution`
+- Allowed public headers include `X-User-API-Key` and standard request headers. Internal HMAC headers are server-to-server only and are not exposed through browser CORS.
 
 ### Network & Transport
 
@@ -312,7 +310,7 @@ empty, the server refuses to start (`config.ValidateStartupSecurity`).
 - Per-IP sliding-window rate limiting (uses `RemoteAddr` only, ignores XFF)
   - Fails closed when IP tracking exceeds capacity (100k IPs)
 - Cookie values never exposed in list endpoint responses
-- Internal endpoints (`/api/v1/cookies`, `/api/v1/auth/session`) restricted:
+- Cookie-management endpoints (`/api/v1/cookies`) remain restricted:
   - Default: loopback-only (127.0.0.1, ::1)
   - With `INTERNAL_API_KEY`: Bearer token auth from any source
 - Request IDs sanitized (alphanumeric + dashes, max 64 chars)

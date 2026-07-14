@@ -16,24 +16,44 @@ var gzipPool = sync.Pool{
 	},
 }
 
+// compressibilityCache caches Content-Type → compressible decisions.
+// Avoids repeated string.ToLower/TrimSpace/IndexByte ops per request.
+var compressibilityCache sync.Map
+
+// minGzipSize is the minimum response body size before enabling gzip.
+// Gzip has ~20 bytes of header overhead; compressing tiny responses wastes CPU.
+const minGzipSize = 1024 // 1KB
+
 // compressibleType reports whether a Content-Type should be gzip-compressed.
-// Already-compressed media (octet-stream, images, audio, video) is skipped so
-// file streaming is never double-compressed (wasted CPU + breaks Content-Length).
+// Results are cached in compressibilityCache for O(1) lookup on repeated types.
 func compressibleType(contentType string) bool {
+	if contentType == "" {
+		return false
+	}
+
+	// Check cache first (O(1) after first call for each Content-Type)
+	if cached, ok := compressibilityCache.Load(contentType); ok {
+		return cached.(bool)
+	}
+
+	// Slow path: parse and check
 	ct := strings.ToLower(strings.TrimSpace(contentType))
 	if i := strings.IndexByte(ct, ';'); i >= 0 {
 		ct = strings.TrimSpace(ct[:i])
 	}
+
+	var result bool
 	switch {
 	case ct == "application/json",
 		ct == "application/javascript",
 		ct == "application/xml",
 		ct == "image/svg+xml",
 		strings.HasPrefix(ct, "text/"):
-		return true
-	default:
-		return false
+		result = true
 	}
+
+	compressibilityCache.Store(contentType, result)
+	return result
 }
 
 // gzipResponseWriter buffers the decision to compress until the first write,

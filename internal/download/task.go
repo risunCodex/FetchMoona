@@ -47,7 +47,9 @@ type Config struct {
 	ChunkSize              int64             // bytes per chunk (default 2MB)
 	Concurrency            int               // initial parallel chunk goroutines (default 4)
 	MaxConcurrency         int               // max parallel after escalation (default 12)
-	MaxConcurrentDownloads int               // server-wide max active downloads (default 6)
+	MaxConcurrentDownloads int               // server-wide max active downloads (default 20)
+	MaxConcurrentPerIP     int               // max concurrent downloads per IP (default 3)
+	QueueTimeout           time.Duration     // timeout for queue wait (default 10s)
 	StaleTimeout           time.Duration     // abort if no data flows for this long (default 100s)
 	MaxFileSize            int64             // reject downloads larger than this (default 892MB)
 	OutputDir              string            // base directory for output files
@@ -56,16 +58,20 @@ type Config struct {
 	AudioURL               string            // if set, download + merge with video (auto-merge)
 	AudioOnly              bool              // if true, convert downloaded source to audio format
 	Format                 string            // target format for audio_only conversion (mp3, m4a, aac)
+	MinDiskSpaceGB         int               // minimum free disk space in GB (default 5)
 }
 
 // DefaultConfig returns sensible download defaults.
 func DefaultConfig() Config {
 	return Config{
-		ChunkSize:      2 * 1024 * 1024,
-		Concurrency:    4,
-		MaxConcurrency: 12,
-		StaleTimeout:   100 * time.Second,
-		MaxFileSize:    892 * 1024 * 1024,
+		ChunkSize:              2 * 1024 * 1024,
+		Concurrency:            4,
+		MaxConcurrency:         12,
+		MaxConcurrentDownloads: 20,
+		MaxConcurrentPerIP:     3,
+		QueueTimeout:           10 * time.Second,
+		StaleTimeout:           100 * time.Second,
+		MaxFileSize:            892 * 1024 * 1024,
 	}
 }
 

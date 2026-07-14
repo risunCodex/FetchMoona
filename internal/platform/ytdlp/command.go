@@ -1,4 +1,4 @@
-// Package ytdlp provides a universal media extractor via yt-dlp subprocess.
+﻿// Package ytdlp provides a universal media extractor via yt-dlp subprocess.
 // It handles any URL not claimed by native platform extractors.
 package ytdlp
 
@@ -11,7 +11,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
+	"fetchmoona/internal/extract"
 	"fetchmoona/internal/workspace"
 )
 
@@ -20,7 +23,18 @@ const (
 	maxCookieBytes   = 16 << 10 // 16 KB max cookie file
 	socketTimeout    = "30"
 	extractorRetries = "3"
-	retrySleep       = "extractor:1"
+	retrySleep         = "extractor:1"
+	poolAcquireTimeout = 30 * time.Second
+)
+
+// ytdlpPool limits concurrent yt-dlp processes to prevent OOM.
+// Buffered channel acts as a semaphore: fill to acquire, drain to release.
+var ytdlpPool = make(chan struct{}, 8)
+
+// Cached yt-dlp binary path â€” resolved once on first use.
+var (
+	ytdlpBinaryPath string
+	ytdlpBinaryOnce sync.Once
 )
 
 // CommandOptions configures the yt-dlp subprocess invocation.
@@ -60,6 +74,16 @@ func validateURL(rawURL string) error {
 func runCommand(ctx context.Context, opts CommandOptions) ([]byte, error) {
 	if err := validateURL(opts.URL); err != nil {
 		return nil, err
+	}
+
+	// Acquire process pool slot with timeout to limit concurrent yt-dlp processes.
+	select {
+	case ytdlpPool <- struct{}{}:
+		defer func() { <-ytdlpPool }() // Release slot on exit
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(poolAcquireTimeout):
+		return nil, extract.Upstream("yt-dlp: too many concurrent processes, try again later", nil)
 	}
 
 	binary, err := findBinary()
@@ -121,21 +145,45 @@ func runCommand(ctx context.Context, opts CommandOptions) ([]byte, error) {
 	return out, nil
 }
 
-// findBinary locates the yt-dlp executable.
+// findBinary locates the yt-dlp executable (cached after first successful lookup).
 func findBinary() (string, error) {
+	// If already cached, return immediately.
+	if ytdlpBinaryPath != "" {
+		return ytdlpBinaryPath, nil
+	}
+
+	// Try to find the binary.
+	var path string
+	var err error
+
 	// Check env override.
 	if p := os.Getenv("YTDLP_PATH"); p != "" {
-		if _, err := os.Stat(p); err == nil {
-			return p, nil
+		if _, statErr := os.Stat(p); statErr == nil {
+			path = p
 		}
 	}
-	// PATH lookup.
-	for _, name := range []string{"yt-dlp", "yt-dlp.exe"} {
-		if p, err := exec.LookPath(name); err == nil {
-			return p, nil
+
+	// PATH lookup if not found via env.
+	if path == "" {
+		for _, name := range []string{"yt-dlp", "yt-dlp.exe"} {
+			if p, lookErr := exec.LookPath(name); lookErr == nil {
+				path = p
+				break
+			}
 		}
 	}
-	return "", fmt.Errorf("ytdlp: yt-dlp not found in PATH (install from https://github.com/yt-dlp/yt-dlp)")
+
+	// If found, cache it.
+	if path != "" {
+		ytdlpBinaryOnce.Do(func() {
+			ytdlpBinaryPath = path
+		})
+		return ytdlpBinaryPath, nil
+	}
+
+	// Not found â€” don't cache the failure, return error.
+	err = fmt.Errorf("ytdlp: yt-dlp not found in PATH (install from https://github.com/yt-dlp/yt-dlp)")
+	return "", err
 }
 
 // writeCookieFile writes a Netscape-format cookie file from a raw Cookie header.

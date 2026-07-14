@@ -1,5 +1,37 @@
 # Changelog
 
+## v3.1.0 — 2026-07-14
+
+### Breaking changes
+
+- **Legacy Console JSON authority removed from active account, API-key, quota, activity, task, and event paths.** PostgreSQL is now the canonical authority; normal request handling never falls back to a JSON store.
+- **Internal ingress is HMAC V2 only.** Nuxt must use the timestamped, single-use canonical request signatures for `/api/v1/web/*` and `/api/v1/internal/operator/*`; legacy HMAC/session-token ingress is rejected.
+- **Cooldown is no longer a billing mechanism.** Account/API-key operations use the canonical global daily allowance and retain explicit concurrency, disk, and rate/resource limits.
+
+### Features
+
+- **Public programmatic API** — new `X-User-API-Key` header for external users on media endpoints (extract, download, merge, convert). Optional; without it, requests count against the IP-based guest tier.
+- **Console-issued programmatic keys** — DownAria console creates and manages the `X-User-API-Key` credentials used by external API consumers; raw keys are returned once only.
+- **Canonical account allowance** — authenticated web, API-key, and linked Telegram work share one PostgreSQL UTC daily entitlement. The database-backed guest policy is seeded at 20 usage units/day; extract costs 1, download costs 1, merge costs 0, and validated cached extracts cost 0.
+- **OpenAPI spec endpoint** — `GET /api/v1/openapi.json` returns the full OpenAPI 3.0 schema for SDK generation / client tooling.
+- **HMAC Nuxt ingress** — `/api/v1/web/*` and `/api/v1/internal/operator/*` accept only timestamped, single-use, canonical HMAC V2-signed Nuxt requests.
+
+### Operations
+
+- **Dedicated Telegram bot runtime** — adds webhook production mode, explicit local polling mode, localized commands, one-time Console linking, Redis-backed callback/guest state, and shared account allowance.
+- **Canonical runtime projection** — PostgreSQL-backed task/event/metric projections provide truthful operator monitoring with moderator/admin boundaries.
+- **Production readiness** — liveness/readiness separation, production dependency validation, and fail-closed PostgreSQL/Redis/HMAC/webhook configuration.
+
+### Security
+
+- **Separated trust boundaries** — the server-only `HMAC_SECRET` authenticates Nuxt ingress; `X-User-API-Key` is the distinct per-user credential used by programmatic clients.
+- **Shared-state quota safety** — PostgreSQL is canonical for accounts/quota while Redis coordinates replica-safe ephemeral state; dependencies fail closed in production.
+- **Quotas reset daily** — canonical PostgreSQL allowance windows reset at 00:00 UTC.
+
+### Configuration
+
+- Public OpenAPI documents only active public routes and canonical quota/cache semantics; removed legacy `/api/v1/auth/quota` and per-key quota schema.
+
 ## v3.0.0 — 2026-05-31
 
 ### Features

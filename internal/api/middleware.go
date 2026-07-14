@@ -17,6 +17,12 @@ import (
 type ctxKey string
 
 const requestIDKey ctxKey = "request_id"
+const costKey ctxKey = "cost"
+const userIDKey ctxKey = "user_id"
+const apiKeyIDKey ctxKey = "api_key_id"
+const internalChannelKey ctxKey = "internal_channel"
+const internalAccountIDKey ctxKey = "internal_account_id"
+const internalOperatorRoleKey ctxKey = "internal_operator_role"
 
 // Middleware wraps an http.Handler with extra behaviour.
 type Middleware func(http.Handler) http.Handler
@@ -50,7 +56,7 @@ func CORS(allowedOrigin string) Middleware {
 			}
 
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-ID, X-API-Key, X-Signature, X-Timestamp, X-Session-Token, X-Nonce, X-Challenge, X-Challenge-Solution")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-ID, X-User-API-Key")
 			if r.Method == http.MethodOptions {
 				w.WriteHeader(http.StatusNoContent)
 				return
@@ -170,24 +176,32 @@ func Recover(log *slog.Logger) Middleware {
 	}
 }
 
-// rateLimiter implements a per-IP sliding-window rate limiter.
+// tokenBucket represents a rate limit bucket for a single IP.
+type tokenBucket struct {
+	tokens     float64   // current token count
+	lastRefill time.Time // last time tokens were added
+}
+
+// rateLimiter implements a per-IP token bucket rate limiter.
+// O(1) per request instead of O(n) sliding window.
 type rateLimiter struct {
 	mu              sync.Mutex
-	window          time.Duration
-	limit           int
+	buckets         map[string]*tokenBucket
+	rate            float64 // tokens per second
+	burst           int     // max tokens (bucket size)
 	maxIPs          int
-	requests        map[string][]time.Time
 	overflowWarning sync.Once
 }
 
-// RateLimit enforces a per-IP request budget per minute.
+// RateLimit enforces a per-IP request budget per minute using token bucket algorithm with cost differentiation.
+// Expensive routes (extract, download, merge, convert) consume more tokens than lightweight routes (polling, health).
 // Accepts a context to allow stopping the background cleanup goroutine.
 func RateLimit(ctx context.Context, rpm int) Middleware {
 	rl := &rateLimiter{
-		window:   time.Minute,
-		limit:    rpm,
-		maxIPs:   100000,
-		requests: make(map[string][]time.Time),
+		buckets: make(map[string]*tokenBucket),
+		rate:    float64(rpm) / 60.0, // convert RPM to tokens per second
+		burst:   rpm,                 // allow burst up to full minute's worth
+		maxIPs:  100000,
 	}
 
 	// Periodic cleanup of stale buckets, stops when context is cancelled.
@@ -206,12 +220,13 @@ func RateLimit(ctx context.Context, rpm int) Middleware {
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if rl.limit <= 0 {
+			if rl.burst <= 0 {
 				next.ServeHTTP(w, r)
 				return
 			}
 			ip := clientIP(r)
-			if !rl.allow(ip) {
+			cost := routeCost(r.Method, r.URL.Path)
+			if !rl.allowWithCost(ip, cost) {
 				WriteError(w, http.StatusTooManyRequests, "rate_limited", "too many requests", 0)
 				return
 			}
@@ -220,16 +235,61 @@ func RateLimit(ctx context.Context, rpm int) Middleware {
 	}
 }
 
-// allow reports whether an IP may make another request within the window.
+// routeCost returns the token cost for a given route based on computational expense.
+// Heavy routes (extract, download, merge, convert) cost more to prevent abuse.
+// Lightweight routes (polling, health) cost less to allow high-frequency status checks.
+func routeCost(method, path string) float64 {
+	// Extract routes: expensive (calls external APIs, parses HTML)
+	if method == http.MethodPost && path == "/api/v1/extract" {
+		return 5.0
+	}
+
+	// Download initiation: very expensive (starts background goroutines, disk I/O)
+	if method == http.MethodPost && path == "/api/v1/download" {
+		return 10.0
+	}
+
+	// Download polling: cheap (just reads task status from memory)
+	if method == http.MethodGet && strings.HasPrefix(path, "/api/v1/download/") && !strings.HasSuffix(path, "/file") {
+		return 0.5
+	}
+
+	// Download file streaming: expensive (disk I/O, network bandwidth)
+	if method == http.MethodGet && strings.HasSuffix(path, "/file") {
+		return 8.0
+	}
+
+	// Merge/Convert: very expensive (ffmpeg subprocess, CPU intensive)
+	if method == http.MethodPost && (path == "/api/v1/merge" || path == "/api/v1/convert") {
+		return 15.0
+	}
+
+	// Health check and other GET: free/cheap
+	if method == http.MethodGet && path == "/health" {
+		return 0.0
+	}
+
+	// Default cost for all other routes
+	return 1.0
+}
+
+// allow reports whether an IP may make another request.
+// O(1) complexity: calculate tokens to add, check if >= 1, consume.
 func (rl *rateLimiter) allow(ip string) bool {
+	return rl.allowWithCost(ip, 1.0)
+}
+
+// allowWithCost reports whether an IP may make another request with a specific token cost.
+// O(1) complexity: calculate tokens to add, check if >= cost, consume.
+func (rl *rateLimiter) allowWithCost(ip string, cost float64) bool {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
 	// Fail-closed if too many unique IPs tracked (prevent OOM under DDoS).
-	if len(rl.requests) > rl.maxIPs {
+	if len(rl.buckets) > rl.maxIPs {
 		rl.overflowWarning.Do(func() {
 			slog.Warn("rate limiter: IP table overflow, denying new IPs",
-				slog.Int("tracked_ips", len(rl.requests)),
+				slog.Int("tracked_ips", len(rl.buckets)),
 				slog.Int("max_ips", rl.maxIPs),
 			)
 		})
@@ -237,40 +297,44 @@ func (rl *rateLimiter) allow(ip string) bool {
 	}
 
 	now := time.Now()
-	cutoff := now.Add(-rl.window)
-
-	times := rl.requests[ip]
-	kept := times[:0]
-	for _, t := range times {
-		if t.After(cutoff) {
-			kept = append(kept, t)
+	bucket, exists := rl.buckets[ip]
+	if !exists {
+		// New IP: start with full bucket
+		bucket = &tokenBucket{
+			tokens:     float64(rl.burst),
+			lastRefill: now,
 		}
+		rl.buckets[ip] = bucket
 	}
 
-	if len(kept) >= rl.limit {
-		rl.requests[ip] = kept
+	// Refill tokens based on elapsed time
+	elapsed := now.Sub(bucket.lastRefill).Seconds()
+	bucket.tokens += elapsed * rl.rate
+	if bucket.tokens > float64(rl.burst) {
+		bucket.tokens = float64(rl.burst)
+	}
+	bucket.lastRefill = now
+
+	// Check if we have enough tokens for this cost
+	if bucket.tokens < cost {
 		return false
 	}
 
-	rl.requests[ip] = append(kept, now)
+	// Consume tokens based on cost
+	bucket.tokens -= cost
 	return true
 }
 
-// cleanup drops buckets with no recent activity.
+// cleanup drops buckets with no recent activity (stale for > 2x window).
 func (rl *rateLimiter) cleanup() {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-	cutoff := time.Now().Add(-rl.window)
-	for ip, times := range rl.requests {
-		fresh := false
-		for _, t := range times {
-			if t.After(cutoff) {
-				fresh = true
-				break
-			}
-		}
-		if !fresh {
-			delete(rl.requests, ip)
+
+	// Remove buckets that haven't been used in 2 minutes (2x the 1-minute window)
+	cutoff := time.Now().Add(-2 * time.Minute)
+	for ip, bucket := range rl.buckets {
+		if bucket.lastRefill.Before(cutoff) {
+			delete(rl.buckets, ip)
 		}
 	}
 }
@@ -313,3 +377,73 @@ func internalOnly(next http.HandlerFunc) http.HandlerFunc {
 		next(w, r)
 	}
 }
+
+// InternalChannelFromContext returns Nuxt's HMAC-verified ingress channel.
+func InternalChannelFromContext(ctx context.Context) string {
+	channel, _ := ctx.Value(internalChannelKey).(string)
+	return channel
+}
+
+// InternalAccountIDFromContext returns Nuxt's HMAC-verified canonical account UUID.
+// It is empty for unauthenticated web guests and all V1 console requests.
+func InternalAccountIDFromContext(ctx context.Context) string {
+	accountID, _ := ctx.Value(internalAccountIDKey).(string)
+	return accountID
+}
+
+// InternalOperatorRoleFromContext returns the HMAC-verified operator role
+// ("moderator" or "admin") set by Nuxt Nitro RBAC. It is empty when the
+// caller is not an operator.
+func InternalOperatorRoleFromContext(ctx context.Context) string {
+	role, _ := ctx.Value(internalOperatorRoleKey).(string)
+	return role
+}
+
+// InternalOperatorAuth is a middleware that gates internal operator routes.
+// It requires that the request has passed InternalHMACAuth AND carries a
+// verified operator role from the HMAC-signed context. A public API key or
+// browser-provided role header is never sufficient.
+func InternalOperatorAuth() Middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if InternalChannelFromContext(r.Context()) != "web" {
+				WriteError(w, http.StatusUnauthorized, "unauthorized", "unauthorized", 0)
+				return
+			}
+			role := InternalOperatorRoleFromContext(r.Context())
+			if role != "moderator" && role != "admin" {
+				WriteError(w, http.StatusForbidden, "forbidden", "operator role required", 0)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// UserIDFromContext extracts the user ID from a request context.
+func UserIDFromContext(ctx context.Context) string {
+	if id, ok := ctx.Value(userIDKey).(string); ok {
+		return id
+	}
+	return ""
+}
+
+// KeyIDFromContext extracts the API key ID from a request context.
+func KeyIDFromContext(ctx context.Context) string {
+	if id, ok := ctx.Value(apiKeyIDKey).(string); ok {
+		return id
+	}
+	return ""
+}
+
+// withUserID returns a context with the user ID added.
+func withUserID(ctx context.Context, userID string) context.Context {
+	return context.WithValue(ctx, userIDKey, userID)
+}
+
+// withKeyID returns a context with the API key ID added.
+func withKeyID(ctx context.Context, keyID string) context.Context {
+	return context.WithValue(ctx, apiKeyIDKey, keyID)
+}
+
+

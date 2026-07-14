@@ -11,6 +11,7 @@ import (
 
 // ProbeResult holds metadata from a remote file probe (HEAD/Range).
 type ProbeResult struct {
+	StatusCode   int
 	Size         int64  // content-length in bytes, 0 if unknown
 	AcceptRanges bool   // server supports byte-range requests
 	ContentType  string // MIME from Content-Type header
@@ -48,9 +49,10 @@ func Probe(ctx context.Context, client *httpx.Client, url string, opts ...ProbeO
 	if err != nil {
 		return result, err
 	}
-	io.Copy(io.Discard, resp.Body)
+	_, _ = io.CopyN(io.Discard, resp.Body, 1)
 	resp.Body.Close()
 
+	result.StatusCode = resp.StatusCode
 	result.ContentType = resp.Header.Get("Content-Type")
 
 	// Parse Content-Disposition for filename.

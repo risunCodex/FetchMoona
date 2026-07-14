@@ -24,18 +24,71 @@ const (
 
 // extractHandler handles POST /api/v1/extract.
 type extractHandler struct {
-	registry *extract.Registry
-	cache    *cache.Cache
-	client   *httpx.Client
-	log      *slog.Logger
+	registry       *extract.Registry
+	cache          *cache.Cache
+	client         *httpx.Client
+	log            *slog.Logger
+	circuitBreaker *CircuitBreaker
 }
 
-func newExtractHandler(registry *extract.Registry, c *cache.Cache, client *httpx.Client, log *slog.Logger) *extractHandler {
-	return &extractHandler{registry: registry, cache: c, client: client, log: log}
+func newExtractHandler(registry *extract.Registry, c *cache.Cache, client *httpx.Client, log *slog.Logger, cb *CircuitBreaker) *extractHandler {
+	return &extractHandler{registry: registry, cache: c, client: client, log: log, circuitBreaker: cb}
 }
 
 type extractRequest struct {
 	URL string `json:"url"`
+}
+
+type cachedExtractContextKey struct{}
+
+func (h *extractHandler) prepareValidCache(r *http.Request) bool {
+	var req extractRequest
+	if decodeBillableRequest(r, &req) != nil || h.cache == nil {
+		return false
+	}
+	cacheKey := cache.Key(req.URL, "")
+	cached := h.cache.Get(cacheKey)
+	if cached == nil {
+		return false
+	}
+	var result extract.Result
+	if json.Unmarshal(cached, &result) != nil || !h.cachedMediaUsable(r.Context(), &result) {
+		h.cache.Evict(cacheKey)
+		return false
+	}
+	*r = *r.WithContext(context.WithValue(r.Context(), cachedExtractContextKey{}, &result))
+	return true
+}
+
+func (h *extractHandler) cachedMediaUsable(ctx context.Context, result *extract.Result) bool {
+	urls := make([]string, 0, len(result.Media)*2)
+	for _, item := range result.Media {
+		if item.URL == "" {
+			return false
+		}
+		urls = append(urls, item.URL)
+		if item.AudioURL != "" {
+			urls = append(urls, item.AudioURL)
+		}
+	}
+	if len(urls) == 0 {
+		return false
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	usable := make(chan bool, len(urls))
+	for _, rawURL := range urls {
+		go func() {
+			probe, err := media.Probe(probeCtx, h.client, rawURL, media.ProbeOptsForURL(rawURL)...)
+			usable <- err == nil && (probe.StatusCode == http.StatusOK || probe.StatusCode == http.StatusPartialContent)
+		}()
+	}
+	for range urls {
+		if !<-usable {
+			return false
+		}
+	}
+	return true
 }
 
 func (h *extractHandler) handle(w http.ResponseWriter, r *http.Request) {
@@ -53,16 +106,39 @@ func (h *extractHandler) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check cache first.
+	// Detect platform for circuit breaker
+	ext, ok := h.registry.Detect(req.URL)
+	if !ok {
+		respondErr(r, w, http.StatusBadRequest, "bad_request", "unsupported URL")
+		return
+	}
+	platform := ext.Platform()
+
+	// Check circuit breaker
+	if err := h.circuitBreaker.Allow(platform); err != nil {
+		h.log.Warn("circuit breaker open",
+			slog.String("platform", platform),
+			slog.String("url", security.RedactURL(req.URL)),
+		)
+		respondErr(r, w, http.StatusServiceUnavailable, "circuit_open", "platform temporarily unavailable")
+		return
+	}
+
 	cacheKey := cache.Key(req.URL, "")
-	if h.cache != nil {
-		if cached := h.cache.Get(cacheKey); cached != nil {
-			var result extract.Result
-			if err := json.Unmarshal(cached, &result); err == nil {
-				h.log.Debug("cache hit", slog.String("url", security.RedactURL(req.URL)))
-				respondOK(r, w, &result)
-				return
-			}
+	if result, ok := r.Context().Value(cachedExtractContextKey{}).(*extract.Result); ok {
+		h.log.Debug("validated cache hit", slog.String("url", security.RedactURL(req.URL)))
+		h.circuitBreaker.RecordSuccess(platform)
+		respondOK(r, w, result)
+		return
+	}
+	// Non-billed callers still receive cache behavior, but only after the same
+	// bounded freshness validation used by account billing.
+	if h.prepareValidCache(r) {
+		if result, ok := r.Context().Value(cachedExtractContextKey{}).(*extract.Result); ok {
+			h.log.Debug("validated cache hit", slog.String("url", security.RedactURL(req.URL)))
+			h.circuitBreaker.RecordSuccess(platform)
+			respondOK(r, w, result)
+			return
 		}
 	}
 
@@ -75,6 +151,7 @@ func (h *extractHandler) handle(w http.ResponseWriter, r *http.Request) {
 			slog.String("detail", err.Error()),
 			slog.Duration("duration", time.Since(startTimeFromCtx(r.Context()))),
 		)
+		h.circuitBreaker.RecordFailure(platform)
 		respondErr(r, w, status, code, extractClientMessage(code))
 		return
 	}
@@ -82,9 +159,12 @@ func (h *extractHandler) handle(w http.ResponseWriter, r *http.Request) {
 	// Enrich media items: parallel HEAD probe for filesize + generate filenames.
 	h.enrichMedia(r.Context(), result)
 
-	// Cache successful result.
+	// Single marshal: marshal once for both cache and response
+	var data []byte
 	if h.cache != nil {
-		if data, err := json.Marshal(result); err == nil {
+		var err error
+		data, err = json.Marshal(result)
+		if err == nil {
 			h.cache.Set(cacheKey, data)
 		}
 	}
@@ -94,7 +174,15 @@ func (h *extractHandler) handle(w http.ResponseWriter, r *http.Request) {
 		slog.Int("media", len(result.Media)),
 		slog.Duration("duration", time.Since(startTimeFromCtx(r.Context()))),
 	)
-	respondOK(r, w, result)
+
+	h.circuitBreaker.RecordSuccess(platform)
+
+	// If we already marshaled for cache, reuse the bytes to avoid double marshal
+	if data != nil {
+		respondRawJSON(r, w, http.StatusOK, data)
+	} else {
+		respondOK(r, w, result)
+	}
 }
 
 // enrichMedia performs parallel HEAD probes for file sizes and generates filenames.

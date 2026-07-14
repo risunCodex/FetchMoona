@@ -3,6 +3,7 @@ package cookie
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -10,8 +11,8 @@ import (
 
 // HealthStats tracks cookie account health
 type HealthStats struct {
-	Successes int       `json:"successes"`
-	Failures  int       `json:"failures"`
+	Successes int64     `json:"successes"`
+	Failures  int64     `json:"failures"`
 	LastFail  time.Time `json:"last_fail,omitempty"`
 }
 
@@ -125,7 +126,7 @@ func (p *Pool) RecordSuccess(id string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if acc, ok := p.accounts[id]; ok {
-		acc.Health.Successes++
+		atomic.AddInt64(&acc.Health.Successes, 1)
 	}
 }
 
@@ -134,7 +135,7 @@ func (p *Pool) RecordFailure(id string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if acc, ok := p.accounts[id]; ok {
-		acc.Health.Failures++
+		atomic.AddInt64(&acc.Health.Failures, 1)
 		acc.Health.LastFail = time.Now()
 	}
 }

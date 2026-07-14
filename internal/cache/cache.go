@@ -3,8 +3,8 @@ package cache
 
 import (
 	"container/list"
-	"crypto/sha256"
 	"encoding/hex"
+	"hash/fnv"
 	"sync"
 	"time"
 )
@@ -45,7 +45,7 @@ func New(dir string, ttl time.Duration, maxEntries int) (*Cache, error) {
 
 // Key builds a deterministic cache key from a URL and optional cookie string.
 func Key(url, cookie string) string {
-	h := sha256.New()
+	h := fnv.New64a()
 	h.Write([]byte(url))
 	if cookie != "" {
 		h.Write([]byte("|"))

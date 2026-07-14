@@ -21,14 +21,23 @@ import (
 
 // Engine orchestrates downloads: probing, chunk planning, execution, assembly.
 type Engine struct {
-	client  *httpx.Client
-	tracker *ProgressTracker
-	config  Config
-	log     *slog.Logger
-	slots   chan struct{} // server-wide download concurrency limiter
+	client      *httpx.Client
+	tracker     *ProgressTracker
+	config      Config
+	log         *slog.Logger
+	slots       chan struct{} // server-wide download concurrency limiter
+	diskChecker DiskSpaceChecker
 
 	mu      sync.Mutex
 	cancels map[string]context.CancelFunc
+
+	// Per-IP download limiter
+	ipTrackerMu sync.RWMutex
+	ipTracker   map[string]*atomic.Int32 // IP -> active download count
+	maxPerIP    int                      // max concurrent downloads per IP
+
+	// Disk quota settings
+	minDiskSpaceGB int
 }
 
 // NewEngine creates a download engine with the given client and base config.
@@ -37,13 +46,21 @@ func NewEngine(client *httpx.Client, cfg Config) *Engine {
 	if maxDL <= 0 {
 		maxDL = 6
 	}
+	maxPerIP := cfg.MaxConcurrentPerIP
+	if maxPerIP <= 0 {
+		maxPerIP = 3
+	}
 	return &Engine{
-		client:  client,
-		tracker: NewTracker(),
-		config:  cfg.withDefaults(),
-		log:     slog.Default(),
-		slots:   make(chan struct{}, maxDL),
-		cancels: make(map[string]context.CancelFunc),
+		client:         client,
+		tracker:        NewTracker(),
+		config:         cfg.withDefaults(),
+		log:            slog.Default(),
+		slots:          make(chan struct{}, maxDL),
+		cancels:        make(map[string]context.CancelFunc),
+		ipTracker:      make(map[string]*atomic.Int32),
+		maxPerIP:       maxPerIP,
+		minDiskSpaceGB: cfg.MinDiskSpaceGB,
+		diskChecker:    &DefaultDiskSpaceChecker{},
 	}
 }
 
@@ -83,9 +100,100 @@ func (e *Engine) CancelAll() {
 	e.mu.Unlock()
 }
 
+// acquireIPSlot checks and increments the per-IP download counter.
+// Returns error if the IP has reached its concurrent limit.
+func (e *Engine) acquireIPSlot(ip string) error {
+	e.ipTrackerMu.Lock()
+	defer e.ipTrackerMu.Unlock()
+
+	counter, exists := e.ipTracker[ip]
+	if !exists {
+		counter = &atomic.Int32{}
+		e.ipTracker[ip] = counter
+	}
+
+	current := counter.Load()
+	if int(current) >= e.maxPerIP {
+		return fmt.Errorf("too many concurrent downloads from your IP (max %d)", e.maxPerIP)
+	}
+
+	counter.Add(1)
+	return nil
+}
+
+// releaseIPSlot decrements the per-IP download counter.
+func (e *Engine) releaseIPSlot(ip string) {
+	e.ipTrackerMu.RLock()
+	counter, exists := e.ipTracker[ip]
+	e.ipTrackerMu.RUnlock()
+
+	if !exists {
+		return
+	}
+
+	newVal := counter.Add(-1)
+	// Cleanup if counter reaches 0 to prevent memory leak
+	if newVal <= 0 {
+		e.ipTrackerMu.Lock()
+		// Double-check under write lock
+		if counter.Load() <= 0 {
+			delete(e.ipTracker, ip)
+		}
+		e.ipTrackerMu.Unlock()
+	}
+}
+
+// GetActiveIPCount returns the number of active downloads for a specific IP.
+func (e *Engine) GetActiveIPCount(ip string) int {
+	e.ipTrackerMu.RLock()
+	defer e.ipTrackerMu.RUnlock()
+
+	if counter, exists := e.ipTracker[ip]; exists {
+		return int(counter.Load())
+	}
+	return 0
+}
+
+// checkDiskSpace verifies there's enough free disk space before starting a download.
+// Returns error if available space is below the configured minimum.
+func (e *Engine) checkDiskSpace() error {
+	if e.minDiskSpaceGB <= 0 {
+		return nil // Disk quota check disabled
+	}
+
+	available, err := e.diskChecker.GetAvailableSpace(e.config.OutputDir)
+	if err != nil {
+		return fmt.Errorf("failed to check disk space: %w", err)
+	}
+
+	minBytes := int64(e.minDiskSpaceGB) * 1024 * 1024 * 1024
+	if available < minBytes {
+		return fmt.Errorf("insufficient disk space: %.2fGB available, need %dGB",
+			float64(available)/(1024*1024*1024), e.minDiskSpaceGB)
+	}
+
+	return nil
+}
+
 // Start begins an async download and returns its task ID immediately.
-func (e *Engine) Start(ctx context.Context, url string, override Config) (string, error) {
+// clientIP is used for per-IP concurrent limiting.
+func (e *Engine) Start(ctx context.Context, url string, override Config, clientIP string) (string, error) {
 	cfg := e.mergeConfig(override)
+
+	// Check per-IP limit BEFORE registering task or acquiring slots
+	if clientIP != "" {
+		if err := e.acquireIPSlot(clientIP); err != nil {
+			return "", err
+		}
+	}
+
+	// Check disk space before starting download
+	if err := e.checkDiskSpace(); err != nil {
+		if clientIP != "" {
+			e.releaseIPSlot(clientIP)
+		}
+		return "", fmt.Errorf("disk space check failed: %w", err)
+	}
 
 	id := uuid.New().String()
 	task := Task{
@@ -112,13 +220,24 @@ func (e *Engine) Start(ctx context.Context, url string, override Config) (string
 			delete(e.cancels, id)
 			e.mu.Unlock()
 			cancel()
+			if clientIP != "" {
+				e.releaseIPSlot(clientIP)
+			}
 		}()
 
-		// Acquire server-wide download slot (blocks if at capacity).
+		// Acquire server-wide download slot (timeout from config).
+		queueTimeout := e.config.QueueTimeout
+		if queueTimeout == 0 {
+			queueTimeout = 10 * time.Second
+		}
+		
 		select {
 		case e.slots <- struct{}{}:
 		case <-runCtx.Done():
 			e.tracker.Fail(id, "cancelled while queued")
+			return
+		case <-time.After(queueTimeout):
+			e.tracker.Fail(id, "download queue full, try again later")
 			return
 		}
 		defer func() { <-e.slots }()
@@ -555,31 +674,9 @@ func (e *Engine) runChunked(ctx context.Context, id, url, output string, size in
 	}
 
 	// Escalator: after every 2 successful chunks, add a token (up to max).
+	// Driven by the chunk completion callback instead of a polling goroutine.
 	escalateThreshold := int64(2)
-	go func() {
-		defer func() {
-			if rec := recover(); rec != nil {
-				e.log.Error("escalator goroutine panic recovered",
-					slog.String("task", id), slog.Any("panic", rec))
-			}
-		}()
-		var lastEscalated int64
-		for {
-			done := chunksDone.Load()
-			if done > 0 && done/escalateThreshold > lastEscalated {
-				lastEscalated = done / escalateThreshold
-				select {
-				case tokens <- struct{}{}:
-				default:
-				}
-			}
-			select {
-			case <-chunkCtx.Done():
-				return
-			case <-time.After(200 * time.Millisecond):
-			}
-		}
-	}()
+	var lastEscalated atomic.Int64
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, len(chunks))
@@ -618,8 +715,18 @@ func (e *Engine) runChunked(ctx context.Context, id, url, output string, size in
 				errCh <- fmt.Errorf("chunk %d: %w", c.Index, err)
 				return
 			}
-			chunksDone.Add(1)
-			e.tracker.Update(id, downloaded.Load(), int(chunksDone.Load()))
+			done := chunksDone.Add(1)
+			e.tracker.Update(id, downloaded.Load(), int(done))
+
+			// Callback-driven escalation: after every N completed chunks,
+			// try to add a concurrency token (up to MaxConcurrency).
+			if done > 0 && done/escalateThreshold > lastEscalated.Load() {
+				lastEscalated.Store(done / escalateThreshold)
+				select {
+				case tokens <- struct{}{}:
+				default:
+				}
+			}
 		}(chunk)
 	}
 

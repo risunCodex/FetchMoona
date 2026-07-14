@@ -21,6 +21,11 @@ func NewRegistry(timeout time.Duration, extractors ...Extractor) *Registry {
 	}
 }
 
+// Len returns the number of registered extractors.
+func (r *Registry) Len() int {
+	return len(r.extractors)
+}
+
 // Detect finds the first extractor that can handle the URL
 func (r *Registry) Detect(url string) (Extractor, bool) {
 	for _, ext := range r.extractors {

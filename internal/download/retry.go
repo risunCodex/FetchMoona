@@ -2,6 +2,7 @@ package download
 
 import (
 	"context"
+	"math/rand"
 	"time"
 )
 
@@ -11,6 +12,17 @@ type RetryStrategy struct {
 	InitialDelay  time.Duration
 	MaxDelay      time.Duration
 	BackoffFactor float64
+}
+
+// addJitter adds random jitter up to 25% of the base delay to prevent
+// thundering herd when multiple clients retry simultaneously.
+func addJitter(delay time.Duration) time.Duration {
+	maxJitter := int64(delay / 4)
+	if maxJitter <= 0 {
+		return delay
+	}
+	jitter := time.Duration(rand.Int63n(maxJitter))
+	return delay + jitter
 }
 
 // DefaultStrategy returns the default retry policy: 5 retries, 500ms initial,
@@ -37,7 +49,7 @@ func (s RetryStrategy) delayFor(attempt int) time.Duration {
 	if delay > s.MaxDelay {
 		return s.MaxDelay
 	}
-	return delay
+	return addJitter(delay)
 }
 
 // WithRetries runs fn with exponential backoff until it succeeds, the context

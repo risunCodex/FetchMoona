@@ -52,8 +52,8 @@ func (h *cookieHandler) list(w http.ResponseWriter, r *http.Request) {
 	type accountView struct {
 		ID        string    `json:"id"`
 		Domain    string    `json:"domain"`
-		Successes int       `json:"successes"`
-		Failures  int       `json:"failures"`
+		Successes int64     `json:"successes"`
+		Failures  int64     `json:"failures"`
 		LastUsed  time.Time `json:"last_used"`
 		CreatedAt time.Time `json:"created_at"`
 	}

@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"fetchmoona/internal/accounts"
 	"fetchmoona/internal/api"
 	"fetchmoona/internal/cache"
 	"fetchmoona/internal/config"
@@ -32,7 +33,7 @@ import (
 	"github.com/lmittmann/tint"
 )
 
-const version = "3.0.0"
+const version = "3.1.0"
 
 func main() {
 	printBanner()
@@ -43,6 +44,28 @@ func main() {
 	if err := cfg.ValidateStartupSecurity(); err != nil {
 		logger.Error("unsafe production configuration", "error", err)
 		os.Exit(1)
+	}
+	if err := cfg.ValidateProduction(); err != nil {
+		logger.Error("invalid production configuration", "error", err)
+		os.Exit(1)
+	}
+
+	var accountStore *accounts.Store
+	if cfg.AccountsEnabled {
+		if err := cfg.ValidateAccounts(); err != nil {
+			logger.Error("invalid account platform configuration", "error", err)
+			os.Exit(1)
+		}
+		startupCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+		store, err := openAccountStore(startupCtx, cfg)
+		cancel()
+		if err != nil {
+			logger.Error("canonical account platform unavailable", "error", err)
+			os.Exit(1)
+		}
+		accountStore = store
+		defer accountStore.Close()
+		step("Accounts", "PostgreSQL migrations applied")
 	}
 
 	// Shared HTTP client (uTLS browser emulation) and cookie pool.
@@ -132,19 +155,45 @@ func main() {
 	fmt.Println()
 
 	// HTTP server.
-	server := api.NewServer(cfg, logger, registry, engine, pool, extractCache, client, version)
+	var server *api.Server
+	if accountStore == nil {
+		server = api.NewServer(cfg, logger, registry, engine, pool, extractCache, client, version)
+	} else {
+		server = api.NewServer(cfg, logger, registry, engine, pool, extractCache, client, version, accountStore)
+	}
 	serverCtx, serverCancel := context.WithCancel(context.Background())
 	defer serverCancel()
 	srv := &http.Server{
 		Addr:              cfg.Addr(),
 		Handler:           server.Handler(serverCtx),
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
+		ReadTimeout:       cfg.ReadTimeout,
+		WriteTimeout:      cfg.WriteTimeout,
+		IdleTimeout:       cfg.IdleTimeout,
 		MaxHeaderBytes:    1 << 20,
 	}
 
 	runServer(srv, cfg, logger)
+}
+
+func openAccountStore(ctx context.Context, cfg config.Config) (*accounts.Store, error) {
+	pool, err := accounts.NewPoolWithConfig(ctx, cfg.DatabaseURL, int32(cfg.DatabaseMaxConns), int32(cfg.DatabaseMinConns))
+	if err != nil {
+		return nil, err
+	}
+	store, err := accounts.NewStore(pool, accounts.Options{
+		LinkCodeTTL:     cfg.AccountLinkCodeTTL,
+		TelemetryPepper: cfg.AccountTelemetryPepper,
+	})
+	if err != nil {
+		pool.Close()
+		return nil, err
+	}
+	if err := store.Migrate(ctx); err != nil {
+		store.Close()
+		return nil, err
+	}
+	return store, nil
 }
 
 // newLogger builds a slog logger based on config (pretty via tint, or JSON).
@@ -200,7 +249,7 @@ func runServer(srv *http.Server, cfg config.Config, logger *slog.Logger) {
 	select {
 	case err := <-errCh:
 		logger.Error("server failed", "error", err)
-		os.Exit(1)
+		return
 	case <-quit:
 		logger.Info("shutting down")
 		ctx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)

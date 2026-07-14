@@ -1,390 +1,458 @@
 package api
 
 import (
+	"bytes"
+	"context"
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"fetchmoona/internal/config"
+
+	"github.com/google/uuid"
 )
 
-// sessionToken is generated once on server startup and rotates on restart.
-// Clients must fetch it via the internal /api/v1/auth/session endpoint.
-var (
-	sessionToken     string
-	sessionTokenOnce sync.Once
+const (
+	canonicalRequestVersionV2 = "DOWNARIA-HMAC-V2"
+	defaultHMACMaxAge         = 5 * time.Minute
 )
+const nonceStoreCapacity = 50_000
+const nonceShardCount = 16
 
-// initSessionToken generates a cryptographically random session token.
-// crypto/rand failure is fatal — a predictable session token would undermine
-// the entire auth layer, so we never fall back to a guessable value.
-func initSessionToken() string {
-	sessionTokenOnce.Do(func() {
-		b := make([]byte, 32)
-		if _, err := rand.Read(b); err != nil {
-			panic(fmt.Sprintf("auth: crypto/rand failed generating session token: %v", err))
-		}
-		sessionToken = hex.EncodeToString(b)
-	})
-	return sessionToken
+type nonceShard struct {
+	mu   sync.Mutex
+	seen map[string]time.Time
 }
 
-// GetSessionToken returns the current session token (for internal use).
-func GetSessionToken() string {
-	return initSessionToken()
-}
-
-// nonceStore tracks recently seen nonces to prevent replay attacks.
+// nonceStore records accepted nonces for one HMAC validity window. It is
+// sharded to reduce lock contention and remains bounded across all shards.
 type nonceStore struct {
-	mu        sync.Mutex
-	seen      map[string]time.Time
-	maxSize   int
-	maxAge    time.Duration
-	lastPurge time.Time
+	shards   [nonceShardCount]nonceShard
+	capacity int
+	count    int
+	maxAge   time.Duration
+	mu       sync.Mutex // protects count; acquired after an individual shard lock
 }
 
-func newNonceStore(maxSize int, maxAge time.Duration) *nonceStore {
-	return &nonceStore{
-		seen:      make(map[string]time.Time),
-		maxSize:   maxSize,
-		maxAge:    maxAge,
-		lastPurge: time.Now(),
+func newNonceStore(capacity int, maxAge time.Duration) *nonceStore {
+	ns := &nonceStore{capacity: capacity, maxAge: maxAge}
+	for i := range ns.shards {
+		ns.shards[i].seen = make(map[string]time.Time)
 	}
+	return ns
 }
 
-// check returns true if the nonce is fresh (not seen before).
-// Returns false if it's a replay.
-func (ns *nonceStore) check(nonce string) bool {
+func (ns *nonceStore) shardIndex(nonce string) uint8 {
+	var h uint32 = 2166136261
+	for i := 0; i < len(nonce) && i < 16; i++ {
+		h ^= uint32(nonce[i])
+		h *= 16777619
+	}
+	return uint8(h % nonceShardCount)
+}
+
+// consume atomically records a nonce after its HMAC has been verified. It
+// returns false for replays and when the bounded store is at capacity.
+func (ns *nonceStore) consume(nonce string) bool {
+	shard := &ns.shards[ns.shardIndex(nonce)]
+	shard.mu.Lock()
+
+	ns.mu.Lock()
+	ns.purgeShardLocked(shard, time.Now())
+	if _, exists := shard.seen[nonce]; exists {
+		ns.mu.Unlock()
+		shard.mu.Unlock()
+		return false
+	}
+	if ns.count < ns.capacity {
+		shard.seen[nonce] = time.Now()
+		ns.count++
+		ns.mu.Unlock()
+		shard.mu.Unlock()
+		return true
+	}
+	ns.mu.Unlock()
+	shard.mu.Unlock()
+
+	// Entries in another shard may have expired. Perform a complete cleanup
+	// before failing closed at capacity.
+	ns.purgeAllShards()
+
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
-
-	// Periodic purge of expired nonces.
-	if time.Since(ns.lastPurge) > time.Minute {
-		ns.purge()
-		ns.lastPurge = time.Now()
-	}
-
-	// Reject if already seen.
-	if _, exists := ns.seen[nonce]; exists {
+	ns.purgeShardLocked(shard, time.Now())
+	if _, exists := shard.seen[nonce]; exists || ns.count >= ns.capacity {
 		return false
 	}
-
-	// Fail-closed if store is full (possible DoS, but safe).
-	if len(ns.seen) >= ns.maxSize {
-		ns.purge()
-		if len(ns.seen) >= ns.maxSize {
-			return false
-		}
-	}
-
-	ns.seen[nonce] = time.Now()
+	shard.seen[nonce] = time.Now()
+	ns.count++
 	return true
 }
 
-func (ns *nonceStore) purge() {
-	cutoff := time.Now().Add(-ns.maxAge)
-	for k, t := range ns.seen {
-		if t.Before(cutoff) {
-			delete(ns.seen, k)
+// purgeShardLocked removes entries past the replay window. The caller holds
+// both shard.mu and ns.mu.
+func (ns *nonceStore) purgeShardLocked(shard *nonceShard, now time.Time) {
+	cutoff := now.Add(-ns.maxAge)
+	for nonce, usedAt := range shard.seen {
+		if usedAt.Before(cutoff) {
+			delete(shard.seen, nonce)
+			ns.count--
 		}
 	}
 }
 
-// challengeStore manages single-use challenges for challenge-response auth.
-type challengeStore struct {
-	mu         sync.Mutex
-	challenges map[string]time.Time
-	maxAge     time.Duration
-}
-
-func newChallengeStore(maxAge time.Duration) *challengeStore {
-	return &challengeStore{
-		challenges: make(map[string]time.Time),
-		maxAge:     maxAge,
+func (ns *nonceStore) purgeAllShards() {
+	now := time.Now()
+	for i := range ns.shards {
+		shard := &ns.shards[i]
+		shard.mu.Lock()
+		ns.mu.Lock()
+		ns.purgeShardLocked(shard, now)
+		ns.mu.Unlock()
+		shard.mu.Unlock()
 	}
 }
 
-// issue creates a new challenge and returns it.
-func (cs *challengeStore) issue() string {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		panic(fmt.Sprintf("auth: crypto/rand failed generating challenge: %v", err))
-	}
-	challenge := hex.EncodeToString(b)
-
-	cs.mu.Lock()
-	defer cs.mu.Unlock()
-
-	// Purge expired challenges.
-	cutoff := time.Now().Add(-cs.maxAge)
-	for k, t := range cs.challenges {
-		if t.Before(cutoff) {
-			delete(cs.challenges, k)
-		}
-	}
-
-	cs.challenges[challenge] = time.Now()
-	return challenge
-}
-
-// verify checks and consumes a challenge. Returns true if valid.
-func (cs *challengeStore) verify(challenge string) bool {
-	cs.mu.Lock()
-	defer cs.mu.Unlock()
-
-	created, exists := cs.challenges[challenge]
-	if !exists {
-		return false
-	}
-
-	// Check expiry.
-	if time.Since(created) > cs.maxAge {
-		delete(cs.challenges, challenge)
-		return false
-	}
-
-	// Consume (single-use).
-	delete(cs.challenges, challenge)
-	return true
-}
-
-// AuthSystem holds all authentication state.
+// AuthSystem owns the state needed to authenticate Nuxt-originated ingress.
 type AuthSystem struct {
-	cfg        config.Config
-	log        *slog.Logger
-	nonces     *nonceStore
-	challenges *challengeStore
+	secret []byte
+	maxAge time.Duration
+	log    *slog.Logger
+	nonces *nonceStore
 }
 
-// NewAuthSystem initializes the full auth system.
-func NewAuthSystem(cfg config.Config, log *slog.Logger) *AuthSystem {
-	// Initialize session token on creation.
-	initSessionToken()
-
-	log.Info("auth system initialized",
-		slog.Bool("api_key", cfg.APIKey != ""),
-		slog.Bool("hmac", cfg.HMACSecret != ""),
-		slog.Bool("session_token", true),
-		slog.Bool("nonce_replay", true),
-		slog.Bool("challenge_response", true),
-	)
-
-	return &AuthSystem{
-		cfg:        cfg,
-		log:        log,
-		nonces:     newNonceStore(50000, cfg.HMACMaxAge),
-		challenges: newChallengeStore(30 * time.Second), // challenges expire in 30s
+// NewAuthSystem initializes the HMAC verifier and expiry cleanup. Internal
+// routes fail closed when HMAC_SECRET is absent.
+func NewAuthSystem(ctx context.Context, cfg config.Config, log *slog.Logger) *AuthSystem {
+	maxAge := cfg.HMACMaxAge
+	if maxAge <= 0 {
+		maxAge = defaultHMACMaxAge
 	}
+	auth := &AuthSystem{
+		secret: []byte(cfg.HMACSecret),
+		maxAge: maxAge,
+		log:    log,
+		nonces: newNonceStore(nonceStoreCapacity, maxAge),
+	}
+
+	cleanupEvery := maxAge / 2
+	if cleanupEvery <= 0 {
+		cleanupEvery = time.Second
+	}
+	go func() {
+		ticker := time.NewTicker(cleanupEvery)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				auth.nonces.purgeAllShards()
+			}
+		}
+	}()
+
+	log.Info("internal HMAC auth initialized", slog.Bool("hmac_configured", len(auth.secret) > 0), slog.Bool("nonce_replay", true))
+	return auth
 }
 
-// ChallengeHandler returns a new challenge for challenge-response auth.
-// GET /api/v1/auth/challenge
-func (a *AuthSystem) ChallengeHandler() http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		challenge := a.challenges.issue()
-		WriteSuccess(w, map[string]string{"challenge": challenge}, 0)
-	}
-}
-
-// SessionHandler returns the current session token (internal-only endpoint).
-// GET /api/v1/auth/session
-func (a *AuthSystem) SessionHandler() http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		WriteSuccess(w, map[string]string{"session_token": sessionToken}, 0)
-	}
-}
-
-// Middleware returns the full auth middleware stack.
-// Validates in order: API Key → Session Token → Nonce → HMAC → Challenge-Response
-func (a *AuthSystem) Middleware() Middleware {
-	apiKey := a.cfg.APIKey
-	hmacSecret := a.cfg.HMACSecret
-
-	// If no API key configured, skip auth entirely (dev mode without key).
-	if apiKey == "" && hmacSecret == "" {
-		a.log.Warn("api auth: no API_KEY or HMAC_SECRET configured — auth disabled")
-		return func(next http.Handler) http.Handler { return next }
-	}
-
+// InternalHMACAuth authenticates Nuxt-facing web and operator ingress. It
+// restores the original raw body for handlers after verification.
+func (a *AuthSystem) InternalHMACAuth() Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Public endpoints exempt from auth.
-			if r.URL.Path == "/health" ||
-				r.URL.Path == "/api/v1/auth/challenge" ||
-				r.URL.Path == "/api/v1/auth/session" {
-				next.ServeHTTP(w, r)
+			timestamp, nonce, signature, ok := internalSigningHeaders(r)
+			if !ok || !validNonce(nonce) || !validSignature(signature) {
+				authorized(w)
 				return
 			}
 
-			// --- Step 1: Validate API Key ---
-			if apiKey != "" {
-				clientKey := r.Header.Get("X-API-Key")
-				if clientKey == "" {
-					a.log.Warn("auth: missing X-API-Key",
-						slog.String("path", r.URL.Path),
-						slog.String("ip", clientIP(r)),
-					)
-					WriteError(w, http.StatusUnauthorized, "unauthorized", "missing API key", 0)
-					return
-				}
-				if subtle.ConstantTimeCompare([]byte(clientKey), []byte(apiKey)) != 1 {
-					a.log.Warn("auth: invalid X-API-Key",
-						slog.String("path", r.URL.Path),
-						slog.String("ip", clientIP(r)),
-					)
-					WriteError(w, http.StatusUnauthorized, "unauthorized", "invalid API key", 0)
-					return
-				}
-			}
-
-			// --- Step 2: Validate Session Token ---
-			clientSession := r.Header.Get("X-Session-Token")
-			if clientSession == "" {
-				a.log.Warn("auth: missing X-Session-Token",
-					slog.String("path", r.URL.Path),
-					slog.String("ip", clientIP(r)),
-				)
-				WriteError(w, http.StatusUnauthorized, "unauthorized", "missing session token", 0)
+			ts, err := strconv.ParseInt(timestamp, 10, 64)
+			if err != nil || strconv.FormatInt(ts, 10) != timestamp {
+				authorized(w)
 				return
 			}
-			if subtle.ConstantTimeCompare([]byte(clientSession), []byte(sessionToken)) != 1 {
-				a.log.Warn("auth: invalid session token (server may have restarted)",
-					slog.String("path", r.URL.Path),
-					slog.String("ip", clientIP(r)),
-				)
-				WriteError(w, http.StatusUnauthorized, "unauthorized", "invalid session token", 0)
+			requestTime := time.Unix(ts, 0)
+			now := time.Now()
+			if requestTime.Before(now.Add(-a.maxAge)) || requestTime.After(now.Add(a.maxAge)) {
+				authorized(w)
+				return
+			}
+			if len(a.secret) == 0 {
+				a.log.Warn("internal HMAC rejected", slog.String("path", r.URL.Path), slog.String("category", "secret_unconfigured"))
+				authorized(w)
 				return
 			}
 
-			// --- Step 3: Validate Nonce (anti-replay) ---
-			nonce := r.Header.Get("X-Nonce")
-			if nonce == "" {
-				WriteError(w, http.StatusUnauthorized, "unauthorized", "missing nonce", 0)
+			rawBody, err := readAndRestoreBody(r)
+			if err != nil {
+				a.log.Warn("internal HMAC rejected", slog.String("path", r.URL.Path), slog.String("category", "body_read"))
+				authorized(w)
 				return
 			}
-			if len(nonce) < 8 || len(nonce) > 64 {
-				WriteError(w, http.StatusUnauthorized, "unauthorized", "invalid nonce format", 0)
+			query, err := canonicalQueryFromRaw(r.URL.RawQuery)
+			if err != nil {
+				a.log.Warn("internal HMAC rejected", slog.String("path", r.URL.Path), slog.String("category", "query_parse"))
+				authorized(w)
 				return
 			}
-			if !a.nonces.check(nonce) {
-				a.log.Warn("auth: nonce replay detected",
-					slog.String("path", r.URL.Path),
-					slog.String("ip", clientIP(r)),
-					slog.String("nonce", nonce[:8]),
-				)
-				WriteError(w, http.StatusUnauthorized, "unauthorized", "nonce already used", 0)
+			path := r.URL.EscapedPath()
+			if path == "" || !strings.HasPrefix(path, "/") {
+				authorized(w)
 				return
 			}
 
-			// --- Step 4: Validate HMAC Signature (includes nonce in payload) ---
-			if hmacSecret != "" {
-				signature := r.Header.Get("X-Signature")
-				timestamp := r.Header.Get("X-Timestamp")
-
-				if signature == "" || timestamp == "" {
-					WriteError(w, http.StatusUnauthorized, "unauthorized", "missing signature headers", 0)
-					return
-				}
-
-				// Validate timestamp freshness.
-				ts, err := strconv.ParseInt(timestamp, 10, 64)
-				if err != nil {
-					WriteError(w, http.StatusUnauthorized, "unauthorized", "invalid timestamp", 0)
-					return
-				}
-				requestTime := time.Unix(ts, 0)
-				age := time.Since(requestTime)
-				if age < 0 {
-					age = -age
-				}
-				if age > a.cfg.HMACMaxAge {
-					a.log.Warn("auth: timestamp expired",
-						slog.String("path", r.URL.Path),
-						slog.Duration("age", age),
-					)
-					WriteError(w, http.StatusUnauthorized, "unauthorized", "request expired", 0)
-					return
-				}
-
-				// Read body for signature verification.
-				var body []byte
-				if r.Body != nil {
-					body, err = io.ReadAll(r.Body)
-					if err != nil {
-						WriteError(w, http.StatusBadRequest, "bad_request", "cannot read body", 0)
-						return
-					}
-					r.Body = io.NopCloser(strings.NewReader(string(body)))
-				}
-
-				// Payload now includes nonce for binding.
-				// FORMAT: METHOD:PATH:TIMESTAMP:NONCE:BODY
-				payload := fmt.Sprintf("%s:%s:%s:%s:%s", r.Method, r.URL.Path, timestamp, nonce, string(body))
-				expectedSig := computeHMAC(payload, hmacSecret)
-
-				if !hmac.Equal([]byte(signature), []byte(expectedSig)) {
-					a.log.Warn("auth: invalid HMAC signature",
-						slog.String("path", r.URL.Path),
-						slog.String("ip", clientIP(r)),
-					)
-					WriteError(w, http.StatusUnauthorized, "unauthorized", "invalid signature", 0)
-					return
-				}
+			canonical, ok := canonicalRequestForIngress(r, path, query, timestamp, nonce, rawBody)
+			if !ok {
+				authorized(w)
+				return
+			}
+			mac := hmac.New(sha256.New, a.secret)
+			_, _ = mac.Write([]byte(canonical))
+			expected := hex.EncodeToString(mac.Sum(nil))
+			if !hmac.Equal([]byte(signature), []byte(expected)) {
+				a.log.Warn("internal HMAC rejected", slog.String("path", r.URL.Path), slog.String("category", "signature"), slog.String("ip", clientIP(r)))
+				authorized(w)
+				return
+			}
+			if !a.nonces.consume(nonce) {
+				a.log.Warn("internal HMAC rejected", slog.String("path", r.URL.Path), slog.String("category", "replay_or_capacity"), slog.String("ip", clientIP(r)))
+				authorized(w)
+				return
 			}
 
-			// --- Step 5: Challenge-Response (optional, for sensitive endpoints) ---
-			// If X-Challenge and X-Challenge-Solution headers are present, verify them.
-			// This is optional — not all requests need it, but it adds extra proof-of-liveness.
-			challenge := r.Header.Get("X-Challenge")
-			solution := r.Header.Get("X-Challenge-Solution")
-			if challenge != "" && solution != "" {
-				// Verify the challenge is valid (was issued by us).
-				if !a.challenges.verify(challenge) {
-					a.log.Warn("auth: invalid or expired challenge",
-						slog.String("path", r.URL.Path),
-						slog.String("ip", clientIP(r)),
-					)
-					WriteError(w, http.StatusUnauthorized, "unauthorized", "invalid challenge", 0)
-					return
-				}
-
-				// Verify solution: SHA256(challenge + hmacSecret + timestamp)
-				timestamp := r.Header.Get("X-Timestamp")
-				expectedSolution := sha256Hex(challenge + hmacSecret + timestamp)
-				if subtle.ConstantTimeCompare([]byte(solution), []byte(expectedSolution)) != 1 {
-					a.log.Warn("auth: invalid challenge solution",
-						slog.String("path", r.URL.Path),
-						slog.String("ip", clientIP(r)),
-					)
-					WriteError(w, http.StatusUnauthorized, "unauthorized", "invalid challenge solution", 0)
-					return
-				}
+			if strings.HasPrefix(path, "/api/v1/web/") {
+				channel, accountID, _ := webAttributionHeaders(r)
+				ctx := context.WithValue(r.Context(), internalChannelKey, channel)
+				ctx = context.WithValue(ctx, internalAccountIDKey, accountID)
+				r = r.WithContext(ctx)
 			}
-
+			if strings.HasPrefix(path, "/api/v1/internal/operator/") {
+				channel, accountID, _ := webAttributionHeaders(r)
+				operatorRole := operatorRoleHeader(r)
+				ctx := context.WithValue(r.Context(), internalChannelKey, channel)
+				ctx = context.WithValue(ctx, internalAccountIDKey, accountID)
+				ctx = context.WithValue(ctx, internalOperatorRoleKey, operatorRole)
+				r = r.WithContext(ctx)
+			}
 			next.ServeHTTP(w, r)
 		})
 	}
 }
 
-// computeHMAC generates HMAC-SHA256 hex digest for the given payload.
-func computeHMAC(payload, secret string) string {
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte(payload))
-	return hex.EncodeToString(mac.Sum(nil))
+func authorized(w http.ResponseWriter) {
+	WriteError(w, http.StatusUnauthorized, "unauthorized", "unauthorized", 0)
 }
 
-// sha256Hex returns the SHA-256 hex digest of a string.
-func sha256Hex(s string) string {
-	h := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(h[:])
+func internalSigningHeaders(r *http.Request) (timestamp, nonce, signature string, ok bool) {
+	timestampValues := r.Header.Values("X-Timestamp")
+	nonceValues := r.Header.Values("X-Nonce")
+	signatureValues := r.Header.Values("X-Signature")
+	if len(timestampValues) != 1 || len(nonceValues) != 1 || len(signatureValues) != 1 {
+		return "", "", "", false
+	}
+	timestamp, nonce, signature = timestampValues[0], nonceValues[0], signatureValues[0]
+	return timestamp, nonce, signature, timestamp != "" && nonce != "" && signature != ""
+}
+
+func validNonce(nonce string) bool {
+	if len(nonce) != 32 {
+		return false
+	}
+	for i := range nonce {
+		if !((nonce[i] >= '0' && nonce[i] <= '9') || (nonce[i] >= 'a' && nonce[i] <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func validSignature(signature string) bool {
+	if len(signature) != sha256.Size*2 {
+		return false
+	}
+	for i := range signature {
+		if !((signature[i] >= '0' && signature[i] <= '9') || (signature[i] >= 'a' && signature[i] <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func readAndRestoreBody(r *http.Request) ([]byte, error) {
+	if r.Body == nil {
+		return nil, nil
+	}
+	original := r.Body
+	rawBody, err := io.ReadAll(original)
+	closeErr := original.Close()
+	if err != nil {
+		return nil, err
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	r.Body = io.NopCloser(bytes.NewReader(rawBody))
+	return rawBody, nil
+}
+
+// CanonicalRequestV2 creates the canonical HMAC input for Nuxt web ingress.
+// Channel and accountID are server-resolved attribution values, never accepted
+// from a public programmatic route. operatorRole is empty for web routes.
+func CanonicalRequestV2(method, escapedPath, canonicalQuery, timestamp, nonce, channel, accountID string, rawBody []byte) string {
+	return canonicalRequest(canonicalRequestVersionV2, method, escapedPath, canonicalQuery, timestamp, nonce, channel, accountID, "", rawBody)
+}
+
+// CanonicalRequestV2Operator creates the canonical HMAC input for internal
+// operator routes. It binds the Nuxt-resolved operator role so Go can verify
+// it was HMAC-signed rather than trusting a bare header.
+func CanonicalRequestV2Operator(method, escapedPath, canonicalQuery, timestamp, nonce, channel, accountID, operatorRole string, rawBody []byte) string {
+	return canonicalRequest(canonicalRequestVersionV2, method, escapedPath, canonicalQuery, timestamp, nonce, channel, accountID, operatorRole, rawBody)
+}
+
+func canonicalRequest(version, method, escapedPath, canonicalQuery, timestamp, nonce, channel, accountID, operatorRole string, rawBody []byte) string {
+	bodyHash := sha256.Sum256(rawBody)
+	const lineCount = 10
+	var canonical strings.Builder
+	canonical.Grow(len(version) + len(method) + len(escapedPath) + len(canonicalQuery) + len(timestamp) + len(nonce) + len(channel) + len(accountID) + len(operatorRole) + hex.EncodedLen(sha256.Size) + lineCount)
+	canonical.WriteString(version)
+	canonical.WriteByte('\n')
+	canonical.WriteString(strings.ToUpper(method))
+	canonical.WriteByte('\n')
+	canonical.WriteString(escapedPath)
+	canonical.WriteByte('\n')
+	canonical.WriteString(canonicalQuery)
+	canonical.WriteByte('\n')
+	canonical.WriteString(timestamp)
+	canonical.WriteByte('\n')
+	canonical.WriteString(nonce)
+	canonical.WriteByte('\n')
+	canonical.WriteString(channel)
+	canonical.WriteByte('\n')
+	canonical.WriteString(accountID)
+	canonical.WriteByte('\n')
+	canonical.WriteString(operatorRole)
+	canonical.WriteByte('\n')
+	canonical.WriteString(hex.EncodeToString(bodyHash[:]))
+	return canonical.String()
+}
+
+func canonicalRequestForIngress(r *http.Request, escapedPath, canonicalQuery, timestamp, nonce string, rawBody []byte) (string, bool) {
+	switch {
+	case strings.HasPrefix(escapedPath, "/api/v1/web/"):
+		channel, accountID, ok := webAttributionHeaders(r)
+		if !ok {
+			return "", false
+		}
+		return CanonicalRequestV2(r.Method, escapedPath, canonicalQuery, timestamp, nonce, channel, accountID, rawBody), true
+	case strings.HasPrefix(escapedPath, "/api/v1/internal/operator/"):
+		channel, accountID, ok := webAttributionHeaders(r)
+		if !ok {
+			return "", false
+		}
+		operatorRole := operatorRoleHeader(r)
+		return CanonicalRequestV2Operator(r.Method, escapedPath, canonicalQuery, timestamp, nonce, channel, accountID, operatorRole, rawBody), true
+	default:
+		return "", false
+	}
+}
+
+// webAttributionHeaders accepts the Nuxt-signed, server-resolved web channel.
+// Account attribution is optional for guests and canonicalized when present.
+func webAttributionHeaders(r *http.Request) (channel, accountID string, ok bool) {
+	channelValues := r.Header.Values("X-DA-Channel")
+	if len(channelValues) != 1 || channelValues[0] != "web" {
+		return "", "", false
+	}
+	accountValues := r.Header.Values("X-DA-Account-ID")
+	if len(accountValues) > 1 {
+		return "", "", false
+	}
+	if len(accountValues) == 0 || accountValues[0] == "" {
+		return "web", "", true
+	}
+	account, err := uuid.Parse(accountValues[0])
+	if err != nil {
+		return "", "", false
+	}
+	return "web", account.String(), true
+}
+
+// operatorRoleHeader extracts the Nuxt-signed operator role from the request.
+// It returns an empty string when no operator role is present. The value is
+// always signed through the HMAC and cannot be forged by the client.
+func operatorRoleHeader(r *http.Request) string {
+	roleValues := r.Header.Values("X-DA-Operator-Role")
+	if len(roleValues) != 1 {
+		return ""
+	}
+	role := roleValues[0]
+	if role != "moderator" && role != "admin" {
+		return ""
+	}
+	return role
+}
+
+func canonicalQueryFromRaw(rawQuery string) (string, error) {
+	values, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return "", err
+	}
+	return CanonicalQuery(values), nil
+}
+
+// CanonicalQuery RFC 3986-encodes each parsed query pair, preserves duplicate
+// and value-less pairs, then sorts by encoded key and encoded value.
+func CanonicalQuery(values url.Values) string {
+	type pair struct{ key, value string }
+	pairs := make([]pair, 0, len(values))
+	for key, values := range values {
+		for _, value := range values {
+			pairs = append(pairs, pair{rfc3986Encode(key), rfc3986Encode(value)})
+		}
+	}
+	sort.Slice(pairs, func(i, j int) bool {
+		if pairs[i].key == pairs[j].key {
+			return pairs[i].value < pairs[j].value
+		}
+		return pairs[i].key < pairs[j].key
+	})
+
+	var canonical strings.Builder
+	for i, pair := range pairs {
+		if i > 0 {
+			canonical.WriteByte('&')
+		}
+		canonical.WriteString(pair.key)
+		canonical.WriteByte('=')
+		canonical.WriteString(pair.value)
+	}
+	return canonical.String()
+}
+
+func rfc3986Encode(value string) string {
+	const hexChars = "0123456789ABCDEF"
+	var encoded strings.Builder
+	encoded.Grow(len(value))
+	for _, b := range []byte(value) {
+		if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~' {
+			encoded.WriteByte(b)
+			continue
+		}
+		encoded.WriteByte('%')
+		encoded.WriteByte(hexChars[b>>4])
+		encoded.WriteByte(hexChars[b&0x0f])
+	}
+	return encoded.String()
 }

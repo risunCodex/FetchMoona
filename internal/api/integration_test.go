@@ -28,6 +28,9 @@ func setupTestServer(t *testing.T) http.Handler {
 	workspace.SetRoot(dir)
 
 	cfg := config.Config{
+		DownloadDir:     dir,
+		HMACSecret:      testHMACSecret,
+		HMACMaxAge:      5 * time.Minute,
 		RateLimitRPM:    0,
 		BodySizeLimitMB: 10,
 	}
@@ -39,20 +42,63 @@ func setupTestServer(t *testing.T) http.Handler {
 	engine := download.NewEngine(client, dlCfg)
 	c, _ := cache.New(dir+"/cache", 5*time.Minute, 10)
 
-	srv := NewServer(cfg, slog.Default(), registry, engine, pool, c, client, "test")
-	return srv.Handler(context.Background())
+	srv := NewServer(cfg, slog.Default(), registry, engine, pool, c, client, "test", &testAccountStore{})
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	return srv.Handler(ctx)
 }
 
 func TestHealth(t *testing.T) {
 	handler := setupTestServer(t)
+
+	// Legacy /health still works
 	req := httptest.NewRequest(http.MethodGet, "/health", nil)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-
 	assert.Equal(t, http.StatusOK, rec.Code)
 	var resp Response
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
 	assert.True(t, resp.OK)
+
+	// Liveness always returns 200
+	req = httptest.NewRequest(http.MethodGet, "/health/live", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	// Readiness returns structured component status wrapped in Response envelope.
+	// With an empty extractor registry, extractors report down.
+	req = httptest.NewRequest(http.MethodGet, "/health/ready", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	var healthResp Response
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &healthResp))
+	assert.False(t, healthResp.OK)
+
+	// The inner data is the ReadinessReport.
+	dataJSON, _ := json.Marshal(healthResp.Data)
+	var report ReadinessReport
+	require.NoError(t, json.Unmarshal(dataJSON, &report))
+	assert.False(t, report.OK)
+	// Storage should be up (temp dir is writable).
+	assert.Equal(t, "up", report.Components["storage"].Status)
+	// Extractors report down with an empty registry.
+	assert.Equal(t, "down", report.Components["extractors"].Status)
+	// Postgres reports up when no pool is configured.
+	assert.Equal(t, "up", report.Components["postgres"].Status)
+}
+
+func TestOperatorRuntimeIngressUsesHMACMux(t *testing.T) {
+	handler := setupTestServer(t)
+
+	// The operator prefix must enter the HMAC-protected Nuxt mux. A missing
+	// signature is therefore rejected as 401; a root-mux 404 would mean the
+	// route is unreachable even for a correctly authenticated operator.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/internal/operator/runtime/tasks", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusUnauthorized, rec.Code)
 }
 
 func TestExtract_BadRequest(t *testing.T) {
@@ -85,7 +131,7 @@ func TestExtract_UnsupportedPlatform(t *testing.T) {
 
 	var resp Response
 	json.Unmarshal(rec.Body.Bytes(), &resp)
-	assert.Equal(t, "unsupported_platform", resp.Error)
+	assert.Equal(t, "bad_request", resp.Error)
 }
 
 func TestExtract_SSRFBlocked(t *testing.T) {
@@ -192,4 +238,49 @@ func TestDownload_StatusNotFound(t *testing.T) {
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusNotFound, rec.Code)
+}
+
+func TestIngressContracts_ProgrammaticRoutesNeedNoInternalHeaders(t *testing.T) {
+	handler := setupTestServer(t)
+
+	// Guest programmatic traffic reaches the public handler without an internal
+	// signature. A bad media request proves it was not rejected by auth first.
+	guest := httptest.NewRequest(http.MethodPost, "/api/v1/extract", bytes.NewBufferString(`{"url":""}`))
+	guest.Header.Set("Content-Type", "application/json")
+	guestRec := httptest.NewRecorder()
+	handler.ServeHTTP(guestRec, guest)
+	assert.Equal(t, http.StatusBadRequest, guestRec.Code)
+
+	// Programmatic API key traffic reaches the public handler without
+	// internal headers. With an API key present, the canonical billing
+	// middleware validates (or rejects) it but does not require HMAC.
+	programmatic := httptest.NewRequest(http.MethodPost, "/api/v1/extract", bytes.NewBufferString(`{"url":""}`))
+	programmatic.Header.Set("Content-Type", "application/json")
+	programmatic.Header.Set("X-User-API-Key", "any-api-key")
+	programmaticRec := httptest.NewRecorder()
+	handler.ServeHTTP(programmaticRec, programmatic)
+	// The canonical billing middleware must reject an unknown API key
+	// with 401, proving auth middleware ran without requiring HMAC headers.
+	assert.Equal(t, http.StatusUnauthorized, programmaticRec.Code)
+}
+
+func TestIngressContracts_UnsignedNuxtRoutesAreRejected(t *testing.T) {
+	handler := setupTestServer(t)
+	for _, test := range []struct {
+		name   string
+		method string
+		path   string
+		body   string
+	}{
+		{name: "web", method: http.MethodPost, path: "/api/v1/web/extract", body: `{"url":""}`},
+		{name: "operator", method: http.MethodGet, path: "/api/v1/internal/operator/runtime/tasks"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			req := httptest.NewRequest(test.method, test.path, bytes.NewBufferString(test.body))
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusUnauthorized, rec.Code)
+			assert.Contains(t, rec.Body.String(), `"message":"unauthorized"`)
+		})
+	}
 }

@@ -70,7 +70,162 @@ func TestLoadFromEnv(t *testing.T) {
 	assert.Equal(t, "/tmp/custom", cfg.DownloadDir)
 }
 
+func TestLoadReadsEnvWhenLocalOverrideIsMissing(t *testing.T) {
+	t.Chdir(t.TempDir())
+	assert.NoError(t, os.WriteFile(".env", []byte("HMAC_SECRET=from-standard-env\nPORT=8181\n"), 0o600))
+	for _, key := range []string{"HMAC_SECRET", "PORT"} {
+		t.Setenv(key, "")
+		assert.NoError(t, os.Unsetenv(key))
+	}
+
+	cfg := Load()
+
+	assert.Equal(t, "from-standard-env", cfg.HMACSecret)
+	assert.Equal(t, "8181", cfg.Port)
+}
+
 func TestAddr(t *testing.T) {
 	cfg := Config{Host: "192.168.1.1", Port: "3000"}
 	assert.Equal(t, "192.168.1.1:3000", cfg.Addr())
+}
+
+// ---- Environment matrix ----
+
+func TestValidateProductionDevPermitsEmptyRedis(t *testing.T) {
+	cfg := Config{Environment: "development"}
+	assert.NoError(t, cfg.ValidateProduction())
+}
+
+func TestValidateProductionRequiresRedis(t *testing.T) {
+	cfg := Config{Environment: "production", HMACSecret: "secret"}
+	err := cfg.ValidateProduction()
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "REDIS_URL")
+}
+
+func TestValidateProductionRequiresHMAC(t *testing.T) {
+	cfg := Config{Environment: "production", RedisURL: "redis://localhost:6379"}
+	err := cfg.ValidateProduction()
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "HMAC_SECRET")
+}
+
+func TestValidateProductionRequiresDatabaseWhenAccountsEnabled(t *testing.T) {
+	cfg := Config{
+		Environment:  "production",
+		HMACSecret:   "secret",
+		RedisURL:     "redis://localhost:6379",
+		AccountsEnabled: true,
+	}
+	err := cfg.ValidateProduction()
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "DATABASE_URL")
+}
+
+func TestValidateProductionRequiresTelemetryPepperWhenAccountsEnabled(t *testing.T) {
+	cfg := Config{
+		Environment:          "production",
+		HMACSecret:           "secret",
+		RedisURL:             "redis://localhost:6379",
+		AccountsEnabled:      true,
+		DatabaseURL:          "postgres://localhost:5432/db",
+	}
+	err := cfg.ValidateProduction()
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "ACCOUNT_TELEMETRY_PEPPER")
+}
+
+func TestValidateProductionRequiresTelegramRedisWhenBotTokenSet(t *testing.T) {
+	cfg := Config{
+		Environment:      "production",
+		HMACSecret:       "secret",
+		RedisURL:         "redis://localhost:6379",
+		TelegramBotToken: "123:abc",
+	}
+	err := cfg.ValidateProduction()
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "TELEGRAM_REDIS_URL")
+}
+
+func TestValidateProductionPassesWithAllDeps(t *testing.T) {
+	cfg := Config{
+		Environment:             "production",
+		HMACSecret:              "secret",
+		RedisURL:                "redis://localhost:6379",
+		AccountsEnabled:         true,
+		DatabaseURL:             "postgres://localhost:5432/db",
+		AccountTelemetryPepper:  "pepper",
+		TelegramBotToken:        "123:abc",
+		TelegramRedisURL:        "redis://localhost:6379/1",
+	}
+	assert.NoError(t, cfg.ValidateProduction())
+}
+
+func TestValidateProductionPassesMinimal(t *testing.T) {
+	cfg := Config{
+		Environment: "production",
+		HMACSecret:  "secret",
+		RedisURL:    "redis://localhost:6379",
+	}
+	assert.NoError(t, cfg.ValidateProduction())
+}
+
+func TestValidateAccountsRequiresDatabase(t *testing.T) {
+	cfg := Config{AccountsEnabled: true}
+	err := cfg.ValidateAccounts()
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "DATABASE_URL")
+}
+
+func TestValidateAccountsRequiresPepper(t *testing.T) {
+	cfg := Config{AccountsEnabled: true, DatabaseURL: "postgres://localhost:5432/db"}
+	err := cfg.ValidateAccounts()
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "ACCOUNT_TELEMETRY_PEPPER")
+}
+
+func TestValidateAccountsMinConnsGtMaxConns(t *testing.T) {
+	cfg := Config{
+		AccountsEnabled: true,
+		DatabaseURL:     "postgres://localhost:5432/db",
+		DatabaseMinConns: 10,
+		DatabaseMaxConns: 5,
+	}
+	err := cfg.ValidateAccounts()
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "DATABASE_MIN_CONNS")
+}
+
+func TestValidateAccountsPasses(t *testing.T) {
+	cfg := Config{
+		AccountsEnabled:        true,
+		DatabaseURL:            "postgres://localhost:5432/db",
+		AccountTelemetryPepper: "pepper",
+	}
+	assert.NoError(t, cfg.ValidateAccounts())
+}
+
+func TestIsProduction(t *testing.T) {
+	assert.True(t, Config{Environment: "production"}.IsProduction())
+	assert.False(t, Config{Environment: "development"}.IsProduction())
+	assert.False(t, Config{}.IsProduction())
+}
+
+func TestIsDevelopment(t *testing.T) {
+	assert.True(t, Config{Environment: "development"}.IsDevelopment())
+	assert.False(t, Config{Environment: "production"}.IsDevelopment())
+	assert.False(t, Config{}.IsDevelopment())
+}
+
+func TestRedisMinConnsExceedsMaxConns(t *testing.T) {
+	cfg := Config{
+		Environment:   "production",
+		HMACSecret:    "secret",
+		RedisURL:      "redis://localhost:6379",
+		RedisMinConns: 10,
+		RedisMaxConns: 5,
+	}
+	err := cfg.ValidateProduction()
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "REDIS_MIN_CONNS")
 }

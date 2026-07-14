@@ -76,7 +76,7 @@ func TestEngine_ChunkedDownload(t *testing.T) {
 	dir := t.TempDir()
 	engine := newTestEngine(t, dir)
 
-	id, err := engine.Start(context.Background(), srv.URL+"/video.mp4", Config{})
+	id, err := engine.Start(context.Background(), srv.URL+"/video.mp4", Config{}, "127.0.0.1")
 	require.NoError(t, err)
 
 	task := waitForTerminal(t, engine, id, 15*time.Second)
@@ -99,7 +99,7 @@ func TestEngine_SingleStream(t *testing.T) {
 	dir := t.TempDir()
 	engine := newTestEngine(t, dir)
 
-	id, err := engine.Start(context.Background(), srv.URL+"/file.bin", Config{})
+	id, err := engine.Start(context.Background(), srv.URL+"/file.bin", Config{}, "127.0.0.1")
 	require.NoError(t, err)
 
 	task := waitForTerminal(t, engine, id, 10*time.Second)

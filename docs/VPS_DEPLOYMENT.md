@@ -20,13 +20,16 @@ cd /opt/fetchmoona
 ## Endpoints
 
 ```
-Health:   GET  https://request-ate-efficiently-learn.trycloudflare.com/health
-Extract:  POST https://request-ate-efficiently-learn.trycloudflare.com/api/v1/extract
-Download: POST https://request-ate-efficiently-learn.trycloudflare.com/api/v1/download
-Status:   GET  https://request-ate-efficiently-learn.trycloudflare.com/api/v1/download/{id}
-Merge:    POST https://request-ate-efficiently-learn.trycloudflare.com/api/v1/merge
-Convert:  POST https://request-ate-efficiently-learn.trycloudflare.com/api/v1/convert
-Cookies:  POST https://request-ate-efficiently-learn.trycloudflare.com/api/v1/cookies (internal)
+Health:    GET    https://request-ate-efficiently-learn.trycloudflare.com/health
+OpenAPI:   GET    https://request-ate-efficiently-learn.trycloudflare.com/api/v1/openapi.json
+Extract:   POST   https://request-ate-efficiently-learn.trycloudflare.com/api/v1/extract
+Download:  POST   https://request-ate-efficiently-learn.trycloudflare.com/api/v1/download
+Status:    GET    https://request-ate-efficiently-learn.trycloudflare.com/api/v1/download/{id}
+File:      GET    https://request-ate-efficiently-learn.trycloudflare.com/api/v1/download/{id}/file
+Cancel:    DELETE https://request-ate-efficiently-learn.trycloudflare.com/api/v1/download/{id}
+Merge:     POST   https://request-ate-efficiently-learn.trycloudflare.com/api/v1/merge
+Convert:   POST   https://request-ate-efficiently-learn.trycloudflare.com/api/v1/convert
+Cookies:   POST   https://request-ate-efficiently-learn.trycloudflare.com/api/v1/cookies (internal)
 ```
 
 ## Quick Commands (VPS)
