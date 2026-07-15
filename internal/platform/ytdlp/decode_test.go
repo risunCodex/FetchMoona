@@ -51,14 +51,14 @@ func TestDecodeDump_Empty(t *testing.T) {
 
 func TestMapToResult(t *testing.T) {
 	d := &Dump{
-		ID:         "vid123",
-		Title:      "My Video",
-		Uploader:   "Author",
-		Extractor:  "youtube",
-		ViewCount:  5000,
-		LikeCount:  200,
-		Thumbnail:  "https://img.example.com/thumb.jpg",
-		Duration:   300,
+		ID:        "vid123",
+		Title:     "My Video",
+		Uploader:  "Author",
+		Extractor: "youtube",
+		ViewCount: 5000,
+		LikeCount: 200,
+		Thumbnail: "https://img.example.com/thumb.jpg",
+		Duration:  300,
 		Formats: []Format{
 			{
 				URL:        "https://cdn.example.com/progressive.mp4",
@@ -99,19 +99,19 @@ func TestMapToResult_DASHVideoNeedsMerge(t *testing.T) {
 		Extractor: "youtube",
 		Formats: []Format{
 			{
-				URL:    "https://cdn.example.com/video_dash.mp4",
-				Ext:    "mp4",
-				VCodec: "h264",
-				ACodec: "none",
-				Width:  1920,
-				Height: 1080,
+				URL:      "https://cdn.example.com/video_dash.mp4",
+				Ext:      "mp4",
+				VCodec:   "h264",
+				ACodec:   "none",
+				Width:    1920,
+				Height:   1080,
 				Protocol: "https",
 			},
 			{
-				URL:    "https://cdn.example.com/audio.m4a",
-				Ext:    "m4a",
-				VCodec: "none",
-				ACodec: "mp4a.40.2",
+				URL:      "https://cdn.example.com/audio.m4a",
+				Ext:      "m4a",
+				VCodec:   "none",
+				ACodec:   "mp4a.40.2",
 				Protocol: "https",
 			},
 		},
@@ -136,13 +136,13 @@ func TestMapToResult_DASHVideoNeedsMerge(t *testing.T) {
 
 func TestMapToResult_NoFormats(t *testing.T) {
 	d := &Dump{
-		ID:       "noformat",
-		Title:    "No Format",
-		Uploader: "Test",
+		ID:        "noformat",
+		Title:     "No Format",
+		Uploader:  "Test",
 		Extractor: "generic",
-		URL:      "https://fallback.example.com/media.mp4",
-		Ext:      "mp4",
-		Formats:  []Format{},
+		URL:       "https://fallback.example.com/media.mp4",
+		Ext:       "mp4",
+		Formats:   []Format{},
 	}
 
 	result := mapToResult(d)

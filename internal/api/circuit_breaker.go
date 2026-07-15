@@ -17,27 +17,27 @@ const (
 
 // CircuitBreaker implements the circuit breaker pattern to prevent cascade failures
 type CircuitBreaker struct {
-	mu                sync.RWMutex
-	failures          map[string]*platformState
-	failureThreshold  int           // Number of failures before opening circuit
-	successThreshold  int           // Number of successes in half-open to close circuit
-	timeout           time.Duration // Time to wait before trying half-open
+	mu               sync.RWMutex
+	failures         map[string]*platformState
+	failureThreshold int           // Number of failures before opening circuit
+	successThreshold int           // Number of successes in half-open to close circuit
+	timeout          time.Duration // Time to wait before trying half-open
 }
 
 type platformState struct {
-	state         CircuitState
-	failureCount  int
-	successCount  int
-	lastFailure   time.Time
-	openedAt      time.Time
+	state        CircuitState
+	failureCount int
+	successCount int
+	lastFailure  time.Time
+	openedAt     time.Time
 }
 
 // NewCircuitBreaker creates a new circuit breaker with default configuration
 func NewCircuitBreaker() *CircuitBreaker {
 	return &CircuitBreaker{
 		failures:         make(map[string]*platformState),
-		failureThreshold: 5,              // Open circuit after 5 consecutive failures
-		successThreshold: 2,              // Close circuit after 2 successes in half-open
+		failureThreshold: 5,                // Open circuit after 5 consecutive failures
+		successThreshold: 2,                // Close circuit after 2 successes in half-open
 		timeout:          30 * time.Second, // Wait 30s before trying half-open
 	}
 }

@@ -46,7 +46,7 @@ func TestOperatorRuntimeListTasks(t *testing.T) {
 			Tasks: []accounts.RuntimeTask{
 				{
 					ID:          "task-1",
-					AccountID:   &accountID,
+					UserID:      accountID,
 					Channel:     accounts.ChannelWeb,
 					Operation:   "download",
 					Status:      accounts.TaskStatusCompleted,
@@ -58,7 +58,7 @@ func TestOperatorRuntimeListTasks(t *testing.T) {
 					ID:        "task-2",
 					Channel:   accounts.ChannelAPI,
 					Operation: "extract",
-					Status:    accounts.TaskStatusRunning,
+					Status:    accounts.TaskStatusActive,
 					SafeLabel: "extract result",
 					CreatedAt: now,
 				},
@@ -165,9 +165,9 @@ func TestOperatorRuntimeListEvents(t *testing.T) {
 				{
 					ID:         1,
 					TaskID:     "task-1",
-					AccountID:  &accountID,
-					EventType:  accounts.EventTaskCompleted,
-					Severity:   accounts.SeverityInfo,
+					UserID:     accountID,
+					EventType:  accounts.TaskEventCompleted,
+					Severity:   accounts.EventSeverityInfo,
 					SafeDetail: "operation=download channel=web status=completed",
 					OccurredAt: now,
 				},

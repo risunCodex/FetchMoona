@@ -16,11 +16,11 @@ import (
 )
 
 type fakeAccountStore struct {
-	identity      accounts.TelegramIdentity
-	account       accounts.Account
-	consume       accounts.ConsumeResult
-	err           error
-	calls         int
+	identity         accounts.TelegramIdentity
+	account          accounts.User
+	consume          accounts.ConsumeResult
+	err              error
+	calls            int
 	linkCodeIdentity accounts.TelegramIdentity
 	linkCodeErr      error
 	resolveIdentity  accounts.TelegramIdentity
@@ -34,7 +34,7 @@ func (s *fakeAccountStore) UpsertTelegramIdentity(context.Context, accounts.Tele
 	return s.identity, nil
 }
 
-func (s *fakeAccountStore) GetAccount(context.Context, string) (accounts.Account, error) {
+func (s *fakeAccountStore) GetUser(context.Context, string) (accounts.User, error) {
 	return s.account, nil
 }
 
@@ -115,8 +115,8 @@ func TestAccountQuotaAdapterBoundsDevelopmentGuest(t *testing.T) {
 func TestAccountQuotaAdapterChargesLinkedIdentity(t *testing.T) {
 	const accountID = "427fcece-4e41-401a-8f7c-4f8d89b2bf4f"
 	store := &fakeAccountStore{
-		identity: accounts.TelegramIdentity{TelegramID: 42, AccountID: accountID},
-		account:  accounts.Account{ID: accountID, Plan: accounts.PlanPremium},
+		identity: accounts.TelegramIdentity{TelegramID: 42, UserID: accountID},
+		account:  accounts.User{ID: accountID, Plan: accounts.PlanPremium},
 		consume:  accounts.ConsumeResult{Allowed: true, Remaining: 17, ResetAt: time.Date(2026, 7, 12, 0, 0, 0, 0, time.UTC)},
 	}
 	adapter := newAccountQuotaAdapter(store, 1, time.Now)
@@ -182,11 +182,11 @@ func TestLinkIdentitySucceedsWithValidCode(t *testing.T) {
 	store := &fakeAccountStore{
 		linkCodeIdentity: accounts.TelegramIdentity{
 			TelegramID: 42,
-			AccountID:  accountID,
+			UserID:     accountID,
 			ChatID:     99,
 			Status:     accounts.TelegramActive,
 		},
-		account: accounts.Account{ID: accountID, Plan: accounts.PlanFree, Status: accounts.AccountActive},
+		account: accounts.User{ID: accountID, Plan: accounts.PlanFree, Status: accounts.UserActive},
 	}
 	adapter := newAccountQuotaAdapter(store, 3, time.Now)
 
@@ -261,7 +261,7 @@ func TestLinkIdentityRejectsAlreadyLinkedTelegram(t *testing.T) {
 
 func TestLinkIdentityRejectsAlreadyLinkedAccount(t *testing.T) {
 	store := &fakeAccountStore{
-		linkCodeErr: accounts.ErrAccountAlreadyLinked,
+		linkCodeErr: accounts.ErrUserAlreadyLinked,
 	}
 	adapter := newAccountQuotaAdapter(store, 3, time.Now)
 
@@ -285,7 +285,7 @@ func TestUnlinkIdentitySucceedsWhenLinked(t *testing.T) {
 	store := &fakeAccountStore{
 		resolveIdentity: accounts.TelegramIdentity{
 			TelegramID: 42,
-			AccountID:  accountID,
+			UserID:     accountID,
 			ChatID:     99,
 			Status:     accounts.TelegramActive,
 		},
@@ -312,7 +312,7 @@ func TestUnlinkIdentityNoOpWhenAlreadyUnlinked(t *testing.T) {
 	store := &fakeAccountStore{
 		resolveIdentity: accounts.TelegramIdentity{
 			TelegramID: 42,
-			AccountID:  "",
+			UserID:     "",
 			ChatID:     99,
 		},
 	}
@@ -329,11 +329,11 @@ func TestStatusReturnsLinkedQuota(t *testing.T) {
 	store := &fakeAccountStore{
 		identity: accounts.TelegramIdentity{
 			TelegramID: 42,
-			AccountID:  accountID,
+			UserID:     accountID,
 			ChatID:     99,
 			Status:     accounts.TelegramActive,
 		},
-		account: accounts.Account{ID: accountID, Plan: accounts.PlanPremium, Status: accounts.AccountActive, DailyQuotaLimit: 50},
+		account: accounts.User{ID: accountID, Plan: accounts.PlanPremium, Status: accounts.UserActive, DailyQuotaLimit: 50},
 		usage:   accounts.DailyUsage{Remaining: 37, ResetAt: resetAt},
 	}
 	adapter := newAccountQuotaAdapter(store, 3, time.Now)
@@ -352,7 +352,7 @@ func TestStatusReturnsGuestQuotaWhenNotLinked(t *testing.T) {
 	store := &fakeAccountStore{
 		identity: accounts.TelegramIdentity{
 			TelegramID: 42,
-			AccountID:  "",
+			UserID:     "",
 			ChatID:     99,
 		},
 	}
@@ -372,11 +372,11 @@ func TestStatusReturnsUnavailableForBannedIdentity(t *testing.T) {
 	store := &fakeAccountStore{
 		identity: accounts.TelegramIdentity{
 			TelegramID: 42,
-			AccountID:  accountID,
+			UserID:     accountID,
 			ChatID:     99,
 			Status:     accounts.TelegramBanned,
 		},
-		account: accounts.Account{ID: accountID, Plan: accounts.PlanFree, Status: accounts.AccountActive},
+		account: accounts.User{ID: accountID, Plan: accounts.PlanFree, Status: accounts.UserActive},
 	}
 	adapter := newAccountQuotaAdapter(store, 3, time.Now)
 
@@ -392,7 +392,7 @@ func TestStatusFallsBackToGuestWhenUnlinked(t *testing.T) {
 	store := &fakeAccountStore{
 		identity: accounts.TelegramIdentity{
 			TelegramID: 42,
-			AccountID:  "some-account",
+			UserID:     "some-account",
 			ChatID:     99,
 			UnlinkedAt: &unlinkedAt,
 			Status:     accounts.TelegramActive,
@@ -432,8 +432,8 @@ func TestMapLinkErrorReturnsDescriptiveErrors(t *testing.T) {
 		{"consumed", accounts.ErrLinkCodeConsumed, "already used"},
 		{"banned", accounts.ErrTelegramBanned, "banned"},
 		{"conflict_tg", accounts.ErrTelegramAlreadyLinked, "already linked"},
-		{"conflict_account", accounts.ErrAccountAlreadyLinked, "active"},
-		{"suspended", accounts.ErrAccountSuspended, "unavailable"},
+		{"conflict_account", accounts.ErrUserAlreadyLinked, "active"},
+		{"suspended", accounts.ErrUserSuspended, "unavailable"},
 		{"unknown", fmt.Errorf("some error"), "failed"},
 	}
 	for _, tt := range tests {

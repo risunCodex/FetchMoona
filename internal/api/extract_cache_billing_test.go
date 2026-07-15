@@ -93,9 +93,9 @@ func cacheBillingHandler(t *testing.T, cached, fresh *extract.Result) (http.Hand
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	extractHandler := newExtractHandler(registry, c, client, logger, NewCircuitBreaker())
 	store := &fakeAccountBillingStore{resolved: accounts.ResolvedAPIKey{
-		APIKey: accounts.APIKey{ID: uuid.NewString()}, Account: accounts.Account{ID: uuid.NewString()},
+		APIKey: accounts.APIKey{ID: uuid.NewString()}, User: accounts.User{ID: uuid.NewString()},
 	}}
-	store.resolved.APIKey.AccountID = store.resolved.Account.ID
+	store.resolved.APIKey.UserID = store.resolved.User.ID
 	billing := testAccountBilling(t, store)
 	validator := func(r *http.Request) bool {
 		if !validateBillableExtract(r) {

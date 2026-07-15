@@ -358,6 +358,9 @@ func (rl *rateLimiter) cleanup() {
 // This server binds to 127.0.0.1 only — X-Forwarded-For and X-Real-IP are
 // NOT trusted since there is no reverse proxy in front of this service.
 func clientIP(r *http.Request) string {
+	if r.RemoteAddr == "" {
+		return "127.0.0.1:0"
+	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr
@@ -461,4 +464,49 @@ func withKeyID(ctx context.Context, keyID string) context.Context {
 	return context.WithValue(ctx, apiKeyIDKey, keyID)
 }
 
+// withCost returns a context with the cost value added.
+func withCost(ctx context.Context, cost int) context.Context {
+	return context.WithValue(ctx, costKey, cost)
+}
 
+// costFromContext extracts the cost from the request context.
+func costFromContext(ctx context.Context) int {
+	if cost, ok := ctx.Value(costKey).(int); ok {
+		return cost
+	}
+	return 0
+}
+
+// TrustedWebAccount gates web handlers that require a specific HMAC-verified
+// user account. It rejects requests with no signed X-DA-Account-ID.
+func TrustedWebAccount() Middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if InternalChannelFromContext(r.Context()) != "web" {
+				WriteError(w, http.StatusUnauthorized, "unauthorized", "unauthorized", 0)
+				return
+			}
+			if InternalAccountIDFromContext(r.Context()) == "" {
+				WriteError(w, http.StatusUnauthorized, "unauthorized", "account ID required", 0)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// TrustedWebAuth gates web handlers that require the HMAC-verified web
+// channel but allow both authenticated users (with account ID) and guests
+// (without account ID). Routes that need a user must also check
+// InternalAccountIDFromContext.
+func TrustedWebAuth() Middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if InternalChannelFromContext(r.Context()) != "web" {
+				WriteError(w, http.StatusUnauthorized, "unauthorized", "unauthorized", 0)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}

@@ -45,13 +45,13 @@ type taskListResponse struct {
 // excludes version (internal) and re-validates field safety.
 type safeRuntimeTask struct {
 	ID          string              `json:"id"`
-	AccountID   *string             `json:"accountId,omitempty"`
+	UserID      string              `json:"userId,omitempty"`
 	Channel     accounts.Channel    `json:"channel"`
 	Operation   string              `json:"operation"`
 	Status      accounts.TaskStatus `json:"status"`
 	SafeLabel   string              `json:"safeLabel,omitempty"`
 	RetryCount  int                 `json:"retryCount"`
-	FailureCode string              `json:"failureCode,omitempty"`
+	FailureCode *string             `json:"failureCode,omitempty"`
 	CreatedAt   time.Time           `json:"createdAt"`
 	StartedAt   *time.Time          `json:"startedAt,omitempty"`
 	CompletedAt *time.Time          `json:"completedAt,omitempty"`
@@ -65,20 +65,13 @@ func (h *operatorRuntimeHandler) listTasks(w http.ResponseWriter, r *http.Reques
 	}
 
 	if statusStr := q.Get("status"); statusStr != "" {
-		s := accounts.TaskStatus(statusStr)
-		if s.IsValid() {
-			input.Status = &s
-		}
+		input.Status = statusStr
 	}
-	if fromStr := q.Get("from"); fromStr != "" {
-		if t, err := time.Parse(time.RFC3339, fromStr); err == nil {
-			input.From = &t
-		}
+	if channelStr := q.Get("channel"); channelStr != "" {
+		input.Channel = channelStr
 	}
-	if toStr := q.Get("to"); toStr != "" {
-		if t, err := time.Parse(time.RFC3339, toStr); err == nil {
-			input.To = &t
-		}
+	if opStr := q.Get("operation"); opStr != "" {
+		input.Operation = opStr
 	}
 	// AccountID is never read from query params; it is always server-resolved
 	// from the trusted operator capability. Operator routes see all tasks.
@@ -96,13 +89,13 @@ func (h *operatorRuntimeHandler) listTasks(w http.ResponseWriter, r *http.Reques
 	for i, t := range page.Tasks {
 		safeTasks[i] = safeRuntimeTask{
 			ID:          t.ID,
-			AccountID:   t.AccountID,
+			UserID:      t.UserID,
 			Channel:     t.Channel,
 			Operation:   t.Operation,
 			Status:      t.Status,
 			SafeLabel:   t.SafeLabel,
 			RetryCount:  t.RetryCount,
-			FailureCode: t.FailureCode,
+			FailureCode: &t.FailureCode,
 			CreatedAt:   t.CreatedAt,
 			StartedAt:   t.StartedAt,
 			CompletedAt: t.CompletedAt,
@@ -131,13 +124,13 @@ type eventListResponse struct {
 
 // safeRuntimeEvent is the operator-visible event projection.
 type safeRuntimeEvent struct {
-	ID         int64                          `json:"id"`
-	TaskID     string                         `json:"taskId"`
-	AccountID  *string                        `json:"accountId,omitempty"`
-	EventType  accounts.RuntimeTaskEventType   `json:"eventType"`
-	Severity   accounts.RuntimeTaskEventSeverity `json:"severity"`
-	SafeDetail string                         `json:"safeDetail,omitempty"`
-	OccurredAt time.Time                      `json:"occurredAt"`
+	ID         int64     `json:"id"`
+	TaskID     string    `json:"taskId"`
+	UserID     string    `json:"userId,omitempty"`
+	EventType  string    `json:"eventType"`
+	Severity   string    `json:"severity"`
+	SafeDetail string    `json:"safeDetail,omitempty"`
+	OccurredAt time.Time `json:"occurredAt"`
 }
 
 func (h *operatorRuntimeHandler) listEvents(w http.ResponseWriter, r *http.Request) {
@@ -148,25 +141,13 @@ func (h *operatorRuntimeHandler) listEvents(w http.ResponseWriter, r *http.Reque
 	}
 
 	if typeStr := q.Get("type"); typeStr != "" {
-		t := accounts.RuntimeTaskEventType(typeStr)
-		input.EventType = &t
+		input.EventType = typeStr
 	}
 	if severityStr := q.Get("severity"); severityStr != "" {
-		s := accounts.RuntimeTaskEventSeverity(severityStr)
-		input.Severity = &s
+		input.Severity = severityStr
 	}
 	if taskID := q.Get("taskId"); taskID != "" {
-		input.TaskID = &taskID
-	}
-	if fromStr := q.Get("from"); fromStr != "" {
-		if t, err := time.Parse(time.RFC3339, fromStr); err == nil {
-			input.From = &t
-		}
-	}
-	if toStr := q.Get("to"); toStr != "" {
-		if t, err := time.Parse(time.RFC3339, toStr); err == nil {
-			input.To = &t
-		}
+		input.TaskID = taskID
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
@@ -183,9 +164,9 @@ func (h *operatorRuntimeHandler) listEvents(w http.ResponseWriter, r *http.Reque
 		safeEvents[i] = safeRuntimeEvent{
 			ID:         e.ID,
 			TaskID:     e.TaskID,
-			AccountID:  e.AccountID,
-			EventType:  e.EventType,
-			Severity:   e.Severity,
+			UserID:     e.UserID,
+			EventType:  string(e.EventType),
+			Severity:   string(e.Severity),
 			SafeDetail: e.SafeDetail,
 			OccurredAt: e.OccurredAt,
 		}
@@ -242,7 +223,7 @@ func (h *operatorRuntimeHandler) metrics(w http.ResponseWriter, r *http.Request)
 		switch t.Status {
 		case accounts.TaskStatusQueued:
 			metrics.ActiveTasks++ // queued work is active workload
-		case accounts.TaskStatusRunning, accounts.TaskStatusAssembling:
+		case accounts.TaskStatusActive:
 			metrics.ActiveTasks++
 		case accounts.TaskStatusCompleted:
 			metrics.CompletedTasks++

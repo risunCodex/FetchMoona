@@ -182,7 +182,7 @@ func runtimeTaskFromDownload(task Task, channel accounts.Channel, accountID *str
 
 	return accounts.RuntimeTask{
 		ID:         task.ID,
-		AccountID:  accountID,
+		UserID:     safeAccountID(accountID),
 		Channel:    channel,
 		Operation:  "download",
 		Status:     accounts.TaskStatusQueued,
@@ -194,6 +194,13 @@ func runtimeTaskFromDownload(task Task, channel accounts.Channel, accountID *str
 
 // safeFilenameLabel returns just the base filename without any directory path.
 // It never exposes the full output path or raw URL.
+func safeAccountID(id *string) string {
+	if id == nil {
+		return ""
+	}
+	return *id
+}
+
 func safeFilenameLabel(path string) string {
 	if path == "" {
 		return ""
@@ -263,9 +270,9 @@ func mapDownloadStatus(s Status) accounts.TaskStatus {
 	case StatusQueued:
 		return accounts.TaskStatusQueued
 	case StatusDownloading:
-		return accounts.TaskStatusRunning
+		return accounts.TaskStatusActive
 	case StatusAssembling:
-		return accounts.TaskStatusAssembling
+		return accounts.TaskStatusActive
 	case StatusCompleted:
 		return accounts.TaskStatusCompleted
 	case StatusFailed:

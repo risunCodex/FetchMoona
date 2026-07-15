@@ -33,12 +33,12 @@ type Config struct {
 	MinDiskSpaceGB         int // Minimum free disk space in GB before rejecting downloads (0 = disabled)
 
 	// Canonical PostgreSQL account platform. Account flows must fail closed when enabled and unavailable.
-	DatabaseURL               string
-	DatabaseMaxConns          int
-	DatabaseMinConns          int
-	AccountsEnabled           bool
-	AccountLinkCodeTTL        time.Duration
-	AccountTelemetryPepper    string
+	DatabaseURL            string
+	DatabaseMaxConns       int
+	DatabaseMinConns       int
+	AccountsEnabled        bool
+	AccountLinkCodeTTL     time.Duration
+	AccountTelemetryPepper string
 
 	// Telegram runtime configuration. Detailed production validation lives in internal/telegram.
 	Environment           string
@@ -98,12 +98,12 @@ func Load() Config {
 		MinDiskSpaceGB:         envIntClamped("MIN_DISK_SPACE_GB", 0, 0, 1000),
 
 		// Canonical PostgreSQL account platform.
-		DatabaseURL:              envOr("DATABASE_URL", ""),
-		DatabaseMaxConns:         envIntClamped("DATABASE_MAX_CONNS", 10, 1, 100),
-		DatabaseMinConns:         envIntClamped("DATABASE_MIN_CONNS", 0, 0, 100),
-		AccountsEnabled:          envBool("ACCOUNTS_ENABLED", false),
-		AccountLinkCodeTTL:       envDuration("ACCOUNT_LINK_CODE_TTL", 10*time.Minute),
-		AccountTelemetryPepper:   envOr("ACCOUNT_TELEMETRY_PEPPER", ""),
+		DatabaseURL:            envOr("DATABASE_URL", ""),
+		DatabaseMaxConns:       envIntClamped("DATABASE_MAX_CONNS", 10, 1, 100),
+		DatabaseMinConns:       envIntClamped("DATABASE_MIN_CONNS", 0, 0, 100),
+		AccountsEnabled:        envBool("ACCOUNTS_ENABLED", false),
+		AccountLinkCodeTTL:     envDuration("ACCOUNT_LINK_CODE_TTL", 10*time.Minute),
+		AccountTelemetryPepper: envOr("ACCOUNT_TELEMETRY_PEPPER", ""),
 
 		// Telegram runtime configuration. APP_ENV intentionally has no default so
 		// Telegram polling requires explicit development mode.
@@ -115,10 +115,10 @@ func Load() Config {
 		TelegramRedisURL:      envOr("TELEGRAM_REDIS_URL", ""),
 
 		// Shared Redis for cross-replica ephemeral coordination.
-		RedisURL:      envOr("REDIS_URL", ""),
-		RedisMaxConns: envIntClamped("REDIS_MAX_CONNS", 10, 1, 100),
-		RedisMinConns: envIntClamped("REDIS_MIN_CONNS", 0, 0, 100),
-		TelegramMaxBodyBytes:  int64(envIntClamped("TELEGRAM_MAX_BODY_BYTES", 1048576, 1, 10485760)),
+		RedisURL:             envOr("REDIS_URL", ""),
+		RedisMaxConns:        envIntClamped("REDIS_MAX_CONNS", 10, 1, 100),
+		RedisMinConns:        envIntClamped("REDIS_MIN_CONNS", 0, 0, 100),
+		TelegramMaxBodyBytes: int64(envIntClamped("TELEGRAM_MAX_BODY_BYTES", 1048576, 1, 10485760)),
 
 		// Security (HMAC is required when the server is reachable beyond loopback)
 		HMACSecret:    envOr("HMAC_SECRET", ""),

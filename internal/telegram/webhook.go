@@ -42,7 +42,6 @@ type MessageEntity struct {
 	Language string `json:"language,omitempty"`
 }
 
-
 type CallbackQuery struct {
 	ID           string   `json:"id"`
 	From         User     `json:"from"`

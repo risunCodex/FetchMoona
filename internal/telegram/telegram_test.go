@@ -186,77 +186,162 @@ func TestDevelopmentCallbackStoreOwnerReplayAndExpiry(t *testing.T) {
 
 type deliveryAccounts struct{}
 
-func (deliveryAccounts) ReserveLink(context.Context, Actor) (Account, Quota, error) { return Account{ID: "account_opaque"}, Quota{}, nil }
-func (deliveryAccounts) Status(context.Context, Actor) (Account, Quota, error)      { return Account{ID: "account_opaque"}, Quota{}, nil }
-func (deliveryAccounts) LinkIdentity(context.Context, Actor, string) (Account, error) { return Account{ID: "account_opaque"}, nil }
-func (deliveryAccounts) UnlinkIdentity(context.Context, Actor) error                 { return nil }
+func (deliveryAccounts) ReserveLink(context.Context, Actor) (Account, Quota, error) {
+	return Account{ID: "account_opaque"}, Quota{}, nil
+}
+func (deliveryAccounts) Status(context.Context, Actor) (Account, Quota, error) {
+	return Account{ID: "account_opaque"}, Quota{}, nil
+}
+func (deliveryAccounts) LinkIdentity(context.Context, Actor, string) (Account, error) {
+	return Account{ID: "account_opaque"}, nil
+}
+func (deliveryAccounts) UnlinkIdentity(context.Context, Actor) error { return nil }
 
 type deliveryMedia struct{ result LinkResult }
-func (m deliveryMedia) ProcessTelegramLink(context.Context, Account, LinkRequest) (LinkResult, error) { return m.result, nil }
+
+func (m deliveryMedia) ProcessTelegramLink(context.Context, Account, LinkRequest) (LinkResult, error) {
+	return m.result, nil
+}
 
 type recordingMessenger struct {
-	uploads []DocumentUpload
+	uploads   []DocumentUpload
 	fallbacks []string
-	messages []string
-	quality [][]CallbackButton
-	answers []string
-	err error
+	messages  []string
+	quality   [][]CallbackButton
+	answers   []string
+	err       error
 }
-func (m *recordingMessenger) SendMessage(_ context.Context, _ int64, text string) error { m.messages = append(m.messages, text); return m.err }
-func (m *recordingMessenger) SendDocument(_ context.Context, _ int64, upload DocumentUpload) error { m.uploads = append(m.uploads, upload); return m.err }
-func (m *recordingMessenger) SendFallbackButton(_ context.Context, _ int64, _ string, data string) error { m.fallbacks = append(m.fallbacks, data); return m.err }
-func (m *recordingMessenger) SendQualityButtons(_ context.Context, _ int64, _ string, buttons []CallbackButton) error { m.quality = append(m.quality, buttons); return m.err }
-func (m *recordingMessenger) AnswerCallback(_ context.Context, _ string, text string) error { m.answers = append(m.answers, text); return m.err }
 
-func telegramLinkUpdate() Update { return Update{UpdateID: 1, Message: &Message{Chat: Chat{ID: 9}, From: &User{ID: 7}, Text: "/dl https://post.example.test/item"}} }
+func (m *recordingMessenger) SendMessage(_ context.Context, _ int64, text string) error {
+	m.messages = append(m.messages, text)
+	return m.err
+}
+func (m *recordingMessenger) SendDocument(_ context.Context, _ int64, upload DocumentUpload) error {
+	m.uploads = append(m.uploads, upload)
+	return m.err
+}
+func (m *recordingMessenger) SendFallbackButton(_ context.Context, _ int64, _ string, data string) error {
+	m.fallbacks = append(m.fallbacks, data)
+	return m.err
+}
+func (m *recordingMessenger) SendQualityButtons(_ context.Context, _ int64, _ string, buttons []CallbackButton) error {
+	m.quality = append(m.quality, buttons)
+	return m.err
+}
+func (m *recordingMessenger) AnswerCallback(_ context.Context, _ string, text string) error {
+	m.answers = append(m.answers, text)
+	return m.err
+}
+
+func telegramLinkUpdate() Update {
+	return Update{UpdateID: 1, Message: &Message{Chat: Chat{ID: 9}, From: &User{ID: 7}, Text: "/dl https://post.example.test/item"}}
+}
 
 func TestCommandDispatcherDeliversUploadAndCleansArtifact(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "clip.mp4")
-	if err := os.WriteFile(path, []byte("media"), 0o600); err != nil { t.Fatal(err) }
+	if err := os.WriteFile(path, []byte("media"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	store, _ := NewDevelopmentCallbackStore(EnvironmentDevelopment, time.Minute)
 	messenger := &recordingMessenger{}
 	dispatcher, err := NewCommandDispatcher(deliveryAccounts{}, deliveryMedia{result: LinkResult{Assets: []MediaAsset{{ID: "asset", Filename: "clip.mp4", ContentType: "video/mp4", SizeBytes: 5, UploadPath: path}}}}, messenger, store)
-	if err != nil { t.Fatal(err) }
-	if err := dispatcher.DispatchTelegramUpdate(context.Background(), telegramLinkUpdate()); err != nil { t.Fatal(err) }
-	if len(messenger.uploads) != 1 || messenger.uploads[0].Path != path { t.Fatalf("uploads = %#v", messenger.uploads) }
-	if _, err := os.Stat(path); !os.IsNotExist(err) { t.Fatalf("artifact was not cleaned: %v", err) }
-	if len(messenger.messages) != 0 { t.Fatalf("title-only response = %#v", messenger.messages) }
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dispatcher.DispatchTelegramUpdate(context.Background(), telegramLinkUpdate()); err != nil {
+		t.Fatal(err)
+	}
+	if len(messenger.uploads) != 1 || messenger.uploads[0].Path != path {
+		t.Fatalf("uploads = %#v", messenger.uploads)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("artifact was not cleaned: %v", err)
+	}
+	if len(messenger.messages) != 0 {
+		t.Fatalf("title-only response = %#v", messenger.messages)
+	}
 }
 
 func TestCommandDispatcherUsesOpaqueFallbackForOversize(t *testing.T) {
 	store, _ := NewDevelopmentCallbackStore(EnvironmentDevelopment, time.Minute)
 	messenger := &recordingMessenger{}
 	dispatcher, err := NewCommandDispatcher(deliveryAccounts{}, deliveryMedia{result: LinkResult{Assets: []MediaAsset{{ID: "asset", Filename: "clip.mp4", SizeBytes: telegramDocumentLimit + 1, FallbackReference: "download:opaque"}}}}, messenger, store)
-	if err != nil { t.Fatal(err) }
-	if err := dispatcher.DispatchTelegramUpdate(context.Background(), telegramLinkUpdate()); err != nil { t.Fatal(err) }
-	if len(messenger.uploads) != 0 || len(messenger.fallbacks) != 1 || !strings.HasPrefix(messenger.fallbacks[0], fallbackCallbackPrefix) { t.Fatalf("delivery = %#v %#v", messenger.uploads, messenger.fallbacks) }
-	if strings.Contains(messenger.fallbacks[0], "download:opaque") || strings.Contains(messenger.fallbacks[0], "account_opaque") { t.Fatalf("callback leaks internal data: %q", messenger.fallbacks[0]) }
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dispatcher.DispatchTelegramUpdate(context.Background(), telegramLinkUpdate()); err != nil {
+		t.Fatal(err)
+	}
+	if len(messenger.uploads) != 0 || len(messenger.fallbacks) != 1 || !strings.HasPrefix(messenger.fallbacks[0], fallbackCallbackPrefix) {
+		t.Fatalf("delivery = %#v %#v", messenger.uploads, messenger.fallbacks)
+	}
+	if strings.Contains(messenger.fallbacks[0], "download:opaque") || strings.Contains(messenger.fallbacks[0], "account_opaque") {
+		t.Fatalf("callback leaks internal data: %q", messenger.fallbacks[0])
+	}
 	callback := Update{UpdateID: 2, CallbackQuery: &CallbackQuery{ID: "cb", From: User{ID: 8}, Message: &Message{Chat: Chat{ID: 9}}}}
 	callback.CallbackQuery.Data = messenger.fallbacks[0]
-	if err := dispatcher.DispatchTelegramUpdate(context.Background(), callback); err != nil { t.Fatal(err) }
-	if len(messenger.answers) == 0 || messenger.answers[len(messenger.answers)-1] != localized(LocaleEnglish, copyCallbackInvalid) { t.Fatalf("wrong-owner response = %#v", messenger.answers) }
+	if err := dispatcher.DispatchTelegramUpdate(context.Background(), callback); err != nil {
+		t.Fatal(err)
+	}
+	if len(messenger.answers) == 0 || messenger.answers[len(messenger.answers)-1] != localized(LocaleEnglish, copyCallbackInvalid) {
+		t.Fatalf("wrong-owner response = %#v", messenger.answers)
+	}
 	callback.CallbackQuery.From.ID = 7
-	if err := dispatcher.DispatchTelegramUpdate(context.Background(), callback); err != nil { t.Fatal(err) }
-	if err := dispatcher.DispatchTelegramUpdate(context.Background(), callback); err != nil { t.Fatal(err) }
-	if got := messenger.answers[len(messenger.answers)-1]; got != localized(LocaleEnglish, copyCallbackInvalid) { t.Fatalf("replay response = %q", got) }
+	if err := dispatcher.DispatchTelegramUpdate(context.Background(), callback); err != nil {
+		t.Fatal(err)
+	}
+	if err := dispatcher.DispatchTelegramUpdate(context.Background(), callback); err != nil {
+		t.Fatal(err)
+	}
+	if got := messenger.answers[len(messenger.answers)-1]; got != localized(LocaleEnglish, copyCallbackInvalid) {
+		t.Fatalf("replay response = %q", got)
+	}
 }
 
 func TestClientSendDocumentStreamsBoundedMultipart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "clip.mp4")
-	if err := os.WriteFile(path, []byte("media"), 0o600); err != nil { t.Fatal(err) }
+	if err := os.WriteFile(path, []byte("media"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasSuffix(r.URL.Path, "/sendDocument") { t.Fatalf("path = %s", r.URL.Path) }
-		reader, err := r.MultipartReader(); if err != nil { t.Fatal(err) }
+		if !strings.HasSuffix(r.URL.Path, "/sendDocument") {
+			t.Fatalf("path = %s", r.URL.Path)
+		}
+		reader, err := r.MultipartReader()
+		if err != nil {
+			t.Fatal(err)
+		}
 		var document string
-		for { part, err := reader.NextPart(); if err == io.EOF { break }; if err != nil { t.Fatal(err) }; if part.FormName() == "document" { bytes, _ := io.ReadAll(part); document = string(bytes) } }
-		if document != "media" { t.Fatalf("document = %q", document) }
+		for {
+			part, err := reader.NextPart()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if part.FormName() == "document" {
+				bytes, _ := io.ReadAll(part)
+				document = string(bytes)
+			}
+		}
+		if document != "media" {
+			t.Fatalf("document = %q", document)
+		}
 		_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
 	}))
 	defer server.Close()
-	client, err := NewClient("token", server.Client()); if err != nil { t.Fatal(err) }
+	client, err := NewClient("token", server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
 	client.baseURL, _ = url.Parse(server.URL)
-	if err := client.SendDocument(context.Background(), 9, DocumentUpload{Filename: "clip.mp4", SizeBytes: 5, Path: path}); err != nil { t.Fatal(err) }
-	if err := client.SendDocument(context.Background(), 9, DocumentUpload{Filename: "clip.mp4", SizeBytes: telegramDocumentLimit + 1, Path: path}); err == nil { t.Fatal("oversize upload accepted") }
+	if err := client.SendDocument(context.Background(), 9, DocumentUpload{Filename: "clip.mp4", SizeBytes: 5, Path: path}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.SendDocument(context.Background(), 9, DocumentUpload{Filename: "clip.mp4", SizeBytes: telegramDocumentLimit + 1, Path: path}); err == nil {
+		t.Fatal("oversize upload accepted")
+	}
 }
 
 func TestPlanDeliveryBuildsSafeFallback(t *testing.T) {

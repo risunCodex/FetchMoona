@@ -40,23 +40,21 @@ func TestWebhookAccountQuotaIntegration(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, store.RunMigrations(ctx))
 
+	// Use the canonical users table (no legacy console_users/accounts).
 	consoleUserID := uuid.NewString()
 	linkedUserID := time.Now().UnixNano()
 	guestUserID := linkedUserID + 1
 	email := fmt.Sprintf("telegram-integration-%s@example.invalid", uuid.NewString())
 	username := "telegram_" + uuid.NewString()
 	_, err = pool.Exec(ctx, `
-		INSERT INTO console_users (id, email, username, password_hash, role)
-		VALUES ($1, $2, $3, 'integration-only', 'free')`, consoleUserID, email, username)
+		INSERT INTO users (id, email, username, password_hash, role, plan, daily_quota_limit, status)
+		VALUES ($1, $2, $3, 'integration-only', 'user', 'free', 3, 'active')`, consoleUserID, email, username)
 	require.NoError(t, err)
-	account, err := store.ResolveConsoleUser(ctx, consoleUserID)
-	require.NoError(t, err)
-	_, err = pool.Exec(ctx, `UPDATE accounts SET daily_quota_limit = 3 WHERE id = $1`, account.ID)
+	account, err := store.GetUser(ctx, consoleUserID)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		_, _ = pool.Exec(context.Background(), `DELETE FROM telegram_identities WHERE telegram_id IN ($1, $2)`, linkedUserID, guestUserID)
-		_, _ = pool.Exec(context.Background(), `DELETE FROM accounts WHERE id = $1`, account.ID)
-		_, _ = pool.Exec(context.Background(), `DELETE FROM console_users WHERE id = $1`, consoleUserID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id = $1`, consoleUserID)
 	})
 
 	guests, err := NewRedisGuestQuotaStore(ctx, redisURL, 2)
@@ -82,7 +80,10 @@ func TestWebhookAccountQuotaIntegration(t *testing.T) {
 	require.NotEmpty(t, messenger.messages)
 	assert.Contains(t, messenger.messages[len(messenger.messages)-1], "Guest account")
 
-	issued, err := store.IssueTelegramLinkCode(ctx, accounts.IssueTelegramLinkCodeInput{AccountID: account.ID})
+	issued, err := store.IssueTelegramLinkCode(ctx, accounts.IssueTelegramLinkCodeInput{
+		UserID:      account.ID,
+		ActorUserID: account.ID,
+	})
 	require.NoError(t, err)
 	sendTelegramWebhook(t, webhook, telegramMessageUpdate(2, linkedUserID, "/link "+issued.Code))
 	require.NotEmpty(t, messenger.messages)
@@ -96,7 +97,7 @@ func TestWebhookAccountQuotaIntegration(t *testing.T) {
 	assert.Contains(t, messenger.messages[len(messenger.messages)-1], "Linked account")
 
 	// Web and Telegram both charge the same PostgreSQL account allowance.
-	webUse, err := store.Consume(ctx, accounts.ConsumeInput{AccountID: account.ID, Channel: accounts.ChannelWeb, Operation: "extract"})
+	webUse, err := store.Consume(ctx, accounts.ConsumeInput{UserID: account.ID, Channel: accounts.ChannelWeb, Operation: "extract"})
 	require.NoError(t, err)
 	assert.Equal(t, 2, webUse.Remaining)
 	sendTelegramWebhook(t, webhook, telegramMessageUpdate(5, linkedUserID, "/dl https://example.invalid/post"))

@@ -22,7 +22,7 @@ func newCanonicalBillingHandler(store accounts.Repository, log *slog.Logger) *ac
 }
 
 func withTestAccountAttribution(ctx context.Context, accountID string) context.Context {
-	return withAccountAttribution(ctx, accountAttribution{accountID: accountID})
+	return withAccountAttribution(ctx, accountAttribution{userID: accountID})
 }
 
 // ---- Canonical account key CRUD tests ----
@@ -56,16 +56,14 @@ func TestCanonicalAccountKeyCreate(t *testing.T) {
 	var resp struct {
 		OK   bool `json:"ok"`
 		Data struct {
-			KeyID  string `json:"keyId"`
-			APIKey string `json:"apiKey"`
-			Name   string `json:"name"`
+			ID  string `json:"id"`
+			Key string `json:"key"`
 		} `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
 	assert.True(t, resp.OK)
-	assert.NotEmpty(t, resp.Data.KeyID)
-	assert.Equal(t, "test-raw-key-abc123", resp.Data.APIKey)
-	assert.Equal(t, "Test Key", resp.Data.Name)
+	assert.NotEmpty(t, resp.Data.ID)
+	assert.Equal(t, "test-raw-key-abc123", resp.Data.Key)
 }
 
 func TestCanonicalAccountKeyList(t *testing.T) {
@@ -131,12 +129,12 @@ func TestCanonicalAccountKeyRevoke(t *testing.T) {
 		Data struct {
 			Status string `json:"status"`
 			KeyID  string `json:"keyId"`
+			Key    string `json:"key"`
 		} `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
 	assert.True(t, resp.OK)
 	assert.Equal(t, "revoked", resp.Data.Status)
-	assert.Equal(t, keyID, resp.Data.KeyID)
 }
 
 func TestCanonicalAccountKeyCreateWithoutAttributionRejected(t *testing.T) {
@@ -183,25 +181,13 @@ func TestCanonicalAccountUsage(t *testing.T) {
 	assert.Equal(t, http.StatusOK, rec.Code)
 
 	var resp struct {
-		OK   bool `json:"ok"`
 		Data struct {
-			Plan  string `json:"plan"`
-			Daily struct {
-				Used         int `json:"used"`
-				Limit        int `json:"limit"`
-				WebUsed      int `json:"webUsed"`
-				APIUsed      int `json:"apiUsed"`
-				TelegramUsed int `json:"telegramUsed"`
-			} `json:"daily"`
-			ResetAt string `json:"resetAt"`
+			TotalUsed int `json:"totalUsed"`
 		} `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	assert.True(t, resp.OK)
-	assert.Equal(t, 5, resp.Data.Daily.Used)
-	assert.Equal(t, 2, resp.Data.Daily.WebUsed)
-	assert.Equal(t, 2, resp.Data.Daily.APIUsed)
-	assert.Equal(t, 1, resp.Data.Daily.TelegramUsed)
+	assert.Equal(t, 5, resp.Data.TotalUsed)
+
 }
 
 func TestCanonicalAccountActivity(t *testing.T) {

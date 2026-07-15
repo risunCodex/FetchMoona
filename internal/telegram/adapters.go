@@ -23,7 +23,7 @@ const defaultGuestDailyQuota = 3
 // *accounts.Store satisfies it without exposing a second account persistence path.
 type accountStore interface {
 	UpsertTelegramIdentity(context.Context, accounts.TelegramIdentityInput) (accounts.TelegramIdentity, error)
-	GetAccount(context.Context, string) (accounts.Account, error)
+	GetUser(context.Context, string) (accounts.User, error)
 	ConsumeTelegram(context.Context, accounts.TelegramConsumeInput) (accounts.ConsumeResult, error)
 	ConsumeTelegramLinkCode(context.Context, accounts.ConsumeTelegramLinkCodeInput) (accounts.TelegramIdentity, error)
 	ResolveTelegramIdentity(context.Context, int64) (accounts.TelegramIdentity, error)
@@ -77,11 +77,11 @@ func (a *AccountQuotaAdapter) ReserveLink(ctx context.Context, actor Actor) (Acc
 	if err != nil {
 		return Account{}, Quota{}, fmt.Errorf("telegram: record account identity: %w", err)
 	}
-	if identity.AccountID == "" || identity.UnlinkedAt != nil {
+	if identity.UserID == "" || identity.UnlinkedAt != nil {
 		return a.reserveGuest(ctx, actor.TelegramUserID)
 	}
 
-	account, err := a.store.GetAccount(ctx, identity.AccountID)
+	account, err := a.store.GetUser(ctx, identity.UserID)
 	if err != nil {
 		return Account{}, Quota{}, mapAccountError(err)
 	}
@@ -119,7 +119,7 @@ func (a *AccountQuotaAdapter) LinkIdentity(ctx context.Context, actor Actor, cod
 	if err != nil {
 		return Account{}, mapLinkError(err)
 	}
-	account, err := a.store.GetAccount(ctx, identity.AccountID)
+	account, err := a.store.GetUser(ctx, identity.UserID)
 	if err != nil {
 		return Account{}, mapAccountError(err)
 	}
@@ -143,10 +143,10 @@ func (a *AccountQuotaAdapter) UnlinkIdentity(ctx context.Context, actor Actor) e
 		}
 		return fmt.Errorf("telegram: resolve identity for unlink: %w", err)
 	}
-	if identity.AccountID == "" || identity.UnlinkedAt != nil {
+	if identity.UserID == "" || identity.UnlinkedAt != nil {
 		return nil
 	}
-	return a.store.UnlinkTelegram(ctx, identity.AccountID, accounts.AuditEvent{ActorKind: "telegram_user"})
+	return a.store.UnlinkTelegram(ctx, identity.UserID, accounts.AuditEvent{ActorKind: "telegram_user"})
 }
 
 func (a *AccountQuotaAdapter) Status(ctx context.Context, actor Actor) (Account, Quota, error) {
@@ -165,11 +165,11 @@ func (a *AccountQuotaAdapter) Status(ctx context.Context, actor Actor) (Account,
 	if err != nil {
 		return Account{}, Quota{}, fmt.Errorf("telegram: record account identity: %w", err)
 	}
-	if identity.AccountID == "" || identity.UnlinkedAt != nil {
+	if identity.UserID == "" || identity.UnlinkedAt != nil {
 		return a.statusGuest(ctx, actor.TelegramUserID)
 	}
 
-	account, err := a.store.GetAccount(ctx, identity.AccountID)
+	account, err := a.store.GetUser(ctx, identity.UserID)
 	if err != nil {
 		return Account{}, Quota{}, mapAccountError(err)
 	}
@@ -177,7 +177,7 @@ func (a *AccountQuotaAdapter) Status(ctx context.Context, actor Actor) (Account,
 		return Account{}, Quota{}, ErrAccountUnavailable
 	}
 
-	usage, err := a.store.GetDailyUsage(ctx, identity.AccountID)
+	usage, err := a.store.GetDailyUsage(ctx, identity.UserID)
 	if err != nil {
 		return Account{}, Quota{}, mapAccountError(err)
 	}
@@ -198,8 +198,8 @@ func accountLanguage(locale Locale) string {
 	return "en"
 }
 
-func telegramAccount(account accounts.Account) Account {
-	return Account{ID: account.ID, Plan: string(account.Plan)}
+func telegramAccount(user accounts.User) Account {
+	return Account{ID: user.ID, Plan: string(user.Plan)}
 }
 
 func quotaFromConsume(result accounts.ConsumeResult) Quota {
@@ -239,11 +239,11 @@ func mapLinkError(err error) error {
 		return fmt.Errorf("telegram: link code already used")
 	case errors.Is(err, accounts.ErrTelegramAlreadyLinked):
 		return fmt.Errorf("telegram: Telegram identity is already linked to another account")
-	case errors.Is(err, accounts.ErrAccountAlreadyLinked):
+	case errors.Is(err, accounts.ErrUserAlreadyLinked):
 		return fmt.Errorf("telegram: account already has an active Telegram identity")
 	case errors.Is(err, accounts.ErrTelegramBanned):
 		return fmt.Errorf("telegram: Telegram identity is banned")
-	case errors.Is(err, accounts.ErrAccountNotFound), errors.Is(err, accounts.ErrAccountSuspended), errors.Is(err, accounts.ErrAccountBanned):
+	case errors.Is(err, accounts.ErrUserNotFound), errors.Is(err, accounts.ErrUserSuspended), errors.Is(err, accounts.ErrUserBanned):
 		return fmt.Errorf("telegram: account is unavailable for linking")
 	default:
 		return fmt.Errorf("telegram: link code consumption failed")

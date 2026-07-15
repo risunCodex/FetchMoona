@@ -112,9 +112,9 @@ func TestValidateProductionRequiresHMAC(t *testing.T) {
 
 func TestValidateProductionRequiresDatabaseWhenAccountsEnabled(t *testing.T) {
 	cfg := Config{
-		Environment:  "production",
-		HMACSecret:   "secret",
-		RedisURL:     "redis://localhost:6379",
+		Environment:     "production",
+		HMACSecret:      "secret",
+		RedisURL:        "redis://localhost:6379",
 		AccountsEnabled: true,
 	}
 	err := cfg.ValidateProduction()
@@ -124,11 +124,11 @@ func TestValidateProductionRequiresDatabaseWhenAccountsEnabled(t *testing.T) {
 
 func TestValidateProductionRequiresTelemetryPepperWhenAccountsEnabled(t *testing.T) {
 	cfg := Config{
-		Environment:          "production",
-		HMACSecret:           "secret",
-		RedisURL:             "redis://localhost:6379",
-		AccountsEnabled:      true,
-		DatabaseURL:          "postgres://localhost:5432/db",
+		Environment:     "production",
+		HMACSecret:      "secret",
+		RedisURL:        "redis://localhost:6379",
+		AccountsEnabled: true,
+		DatabaseURL:     "postgres://localhost:5432/db",
 	}
 	err := cfg.ValidateProduction()
 	assert.Error(t, err)
@@ -149,14 +149,14 @@ func TestValidateProductionRequiresTelegramRedisWhenBotTokenSet(t *testing.T) {
 
 func TestValidateProductionPassesWithAllDeps(t *testing.T) {
 	cfg := Config{
-		Environment:             "production",
-		HMACSecret:              "secret",
-		RedisURL:                "redis://localhost:6379",
-		AccountsEnabled:         true,
-		DatabaseURL:             "postgres://localhost:5432/db",
-		AccountTelemetryPepper:  "pepper",
-		TelegramBotToken:        "123:abc",
-		TelegramRedisURL:        "redis://localhost:6379/1",
+		Environment:            "production",
+		HMACSecret:             "secret",
+		RedisURL:               "redis://localhost:6379",
+		AccountsEnabled:        true,
+		DatabaseURL:            "postgres://localhost:5432/db",
+		AccountTelemetryPepper: "pepper",
+		TelegramBotToken:       "123:abc",
+		TelegramRedisURL:       "redis://localhost:6379/1",
 	}
 	assert.NoError(t, cfg.ValidateProduction())
 }
@@ -186,8 +186,8 @@ func TestValidateAccountsRequiresPepper(t *testing.T) {
 
 func TestValidateAccountsMinConnsGtMaxConns(t *testing.T) {
 	cfg := Config{
-		AccountsEnabled: true,
-		DatabaseURL:     "postgres://localhost:5432/db",
+		AccountsEnabled:  true,
+		DatabaseURL:      "postgres://localhost:5432/db",
 		DatabaseMinConns: 10,
 		DatabaseMaxConns: 5,
 	}

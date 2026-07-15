@@ -22,14 +22,14 @@ type ProgressEvent struct {
 // trackerEntry holds a task and its rate state.
 // Uses atomic values for frequently updated fields to reduce lock contention.
 type trackerEntry struct {
-	task         Task
-	downloaded   atomic.Int64  // atomic: updated frequently by chunks
-	chunksDone   atomic.Int32  // atomic: updated frequently by chunks
-	status       atomic.Int32  // atomic: status as int32
-	lastBytes    atomic.Int64  // atomic: for speed calculation
-	lastTime     time.Time
-	speed        float64
-	mu           sync.Mutex // only for speed calculation and time updates
+	task       Task
+	downloaded atomic.Int64 // atomic: updated frequently by chunks
+	chunksDone atomic.Int32 // atomic: updated frequently by chunks
+	status     atomic.Int32 // atomic: status as int32
+	lastBytes  atomic.Int64 // atomic: for speed calculation
+	lastTime   time.Time
+	speed      float64
+	mu         sync.Mutex // only for speed calculation and time updates
 }
 
 // ProgressTracker stores task state and evicts old tasks.
@@ -149,7 +149,7 @@ func (t *ProgressTracker) finish(id string, status Status, outputPath, errMsg st
 	if !ok {
 		return
 	}
-	
+
 	e.status.Store(statusToInt(status))
 	e.task.Status = status
 	e.task.CompletedAt = time.Now()
@@ -172,7 +172,7 @@ func (t *ProgressTracker) GetTask(id string) (Task, bool) {
 	if !ok {
 		return Task{}, false
 	}
-	
+
 	// Return task with atomic values for consistency
 	task := e.task
 	task.Downloaded = e.downloaded.Load()

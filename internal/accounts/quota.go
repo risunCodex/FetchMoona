@@ -9,8 +9,8 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// Consume atomically charges an active account's one UTC-day global quota.
-// Channel counters are incremented only as attribution and always sum to Used.
+// Consume atomically charges an active user's one UTC-day global quota.
+// Channel counters are incremented only as attribution and always sum to TotalUsed.
 func (s *Store) Consume(ctx context.Context, input ConsumeInput) (ConsumeResult, error) {
 	input, err := ValidateConsumeInput(input)
 	if err != nil {
@@ -41,7 +41,7 @@ func (s *Store) ConsumeAndWriteUsage(ctx context.Context, input ConsumeInput, ev
 	if err != nil {
 		return ConsumeResult{}, err
 	}
-	if event.AccountID != input.AccountID || event.Channel != input.Channel ||
+	if event.UserID != input.UserID || event.Channel != input.Channel ||
 		!strings.EqualFold(event.Operation, input.Operation) || event.Outcome != UsageAllowed || event.Cost != input.Cost {
 		return ConsumeResult{}, fmt.Errorf("%w: allowed billing event does not match charge", ErrTelemetryRequiredField)
 	}
@@ -68,8 +68,8 @@ func (s *Store) ConsumeAndWriteUsage(ctx context.Context, input ConsumeInput, ev
 	return result, nil
 }
 
-// ConsumeGuest atomically charges the database-backed policy for a hashed,
-// channel-scoped guest identity. Raw addresses or client identifiers never enter PostgreSQL.
+// ConsumeGuest atomically charges the guest pool for a hashed, channel-scoped
+// guest identity. Raw addresses or client identifiers never enter PostgreSQL.
 func (s *Store) ConsumeGuest(ctx context.Context, input GuestConsumeInput) (GuestConsumeResult, error) {
 	input, err := ValidateGuestConsumeInput(input)
 	if err != nil {
@@ -87,13 +87,9 @@ func (s *Store) ConsumeGuest(ctx context.Context, input GuestConsumeInput) (Gues
 	}
 	var plan string
 	var limit int
-	if err := tx.QueryRow(ctx, `
-		SELECT plan, daily_quota_limit FROM guest_quota_policies WHERE channel = $1 FOR SHARE`, input.Channel).Scan(&plan, &limit); err != nil {
-		if err == pgx.ErrNoRows {
-			return GuestConsumeResult{}, fmt.Errorf("accounts: guest quota policy is missing for channel %q", input.Channel)
-		}
-		return GuestConsumeResult{}, fmt.Errorf("accounts: read guest quota policy: %w", err)
-	}
+	// Guest quota is a compile-time constant, not a DB policy table.
+	limit = GuestQuotaLimit
+	plan = "guest"
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO guest_daily_usage (channel, identity_hash, usage_date)
 		VALUES ($1, $2, $3)
@@ -135,42 +131,42 @@ func (s *Store) beginQuotaTx(ctx context.Context) (pgx.Tx, error) {
 }
 
 func (s *Store) consumeTx(ctx context.Context, tx pgx.Tx, input ConsumeInput) (ConsumeResult, error) {
-	var status AccountStatus
+	var status UserStatus
 	var plan Plan
 	var limit int
 	if err := tx.QueryRow(ctx, `
-		SELECT status, plan, daily_quota_limit FROM accounts WHERE id = $1 FOR UPDATE`, input.AccountID).Scan(&status, &plan, &limit); err != nil {
+		SELECT status, plan, daily_quota_limit FROM users WHERE id = $1 FOR UPDATE`, input.UserID).Scan(&status, &plan, &limit); err != nil {
 		if err == pgx.ErrNoRows {
-			return ConsumeResult{}, ErrAccountNotFound
+			return ConsumeResult{}, ErrUserNotFound
 		}
-		return ConsumeResult{}, fmt.Errorf("accounts: lock quota account: %w", err)
+		return ConsumeResult{}, fmt.Errorf("accounts: lock quota user: %w", err)
 	}
 	resetAt, usageDate, err := utcQuotaDay(ctx, tx)
 	if err != nil {
 		return ConsumeResult{}, err
 	}
-	if statusErr := accountStatusError(status); statusErr != nil {
+	if statusErr := userStatusError(status); statusErr != nil {
 		return ConsumeResult{Plan: string(plan), Limit: limit, ResetAt: resetAt}, statusErr
 	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO account_daily_usage (account_id, usage_date)
+		INSERT INTO user_daily_usage (user_id, usage_date)
 		VALUES ($1, $2)
-		ON CONFLICT (account_id, usage_date) DO NOTHING`, input.AccountID, usageDate); err != nil {
+		ON CONFLICT (user_id, usage_date) DO NOTHING`, input.UserID, usageDate); err != nil {
 		return ConsumeResult{}, fmt.Errorf("accounts: initialize daily usage: %w", err)
 	}
 	var used int
 	err = tx.QueryRow(ctx, `
-		UPDATE account_daily_usage
+		UPDATE user_daily_usage
 		SET total_used = total_used + $3,
 			web_used = web_used + CASE WHEN $4 = 'web' THEN $3 ELSE 0 END,
 			telegram_used = telegram_used + CASE WHEN $4 = 'telegram' THEN $3 ELSE 0 END,
 			api_used = api_used + CASE WHEN $4 = 'api' THEN $3 ELSE 0 END,
 			updated_at = now()
-		WHERE account_id = $1 AND usage_date = $2 AND total_used + $3 <= $5
-		RETURNING total_used`, input.AccountID, usageDate, input.Cost, input.Channel, limit).Scan(&used)
+		WHERE user_id = $1 AND usage_date = $2 AND total_used + $3 <= $5
+		RETURNING total_used`, input.UserID, usageDate, input.Cost, input.Channel, limit).Scan(&used)
 	if err == pgx.ErrNoRows {
 		if err := tx.QueryRow(ctx, `
-			SELECT total_used FROM account_daily_usage WHERE account_id = $1 AND usage_date = $2`, input.AccountID, usageDate).Scan(&used); err != nil {
+			SELECT total_used FROM user_daily_usage WHERE user_id = $1 AND usage_date = $2`, input.UserID, usageDate).Scan(&used); err != nil {
 			return ConsumeResult{}, fmt.Errorf("accounts: read exhausted quota: %w", err)
 		}
 		return ConsumeResult{Allowed: false, Plan: string(plan), Used: used, Limit: limit, Remaining: max(0, limit-used), ResetAt: resetAt}, ErrQuotaExceeded
@@ -189,4 +185,11 @@ func utcQuotaDay(ctx context.Context, tx pgx.Tx) (time.Time, time.Time, error) {
 	usageDate = usageDate.UTC()
 	resetAt := time.Date(usageDate.Year(), usageDate.Month(), usageDate.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, 1)
 	return resetAt, usageDate, nil
+}
+
+func max(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }

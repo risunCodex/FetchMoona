@@ -8,7 +8,7 @@ import (
 )
 
 const (
-	telegramDocumentLimit = int64(50 * 1024 * 1024)
+	telegramDocumentLimit  = int64(50 * 1024 * 1024)
 	telegramAlbumItemLimit = 10
 )
 

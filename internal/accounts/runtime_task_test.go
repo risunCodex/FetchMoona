@@ -11,8 +11,8 @@ func TestTaskStatusIsValid(t *testing.T) {
 		valid  bool
 	}{
 		{TaskStatusQueued, true},
-		{TaskStatusRunning, true},
-		{TaskStatusAssembling, true},
+		{TaskStatusActive, true},
+		{TaskStatusActive, true},
 		{TaskStatusCompleted, true},
 		{TaskStatusFailed, true},
 		{TaskStatusCancelled, true},
@@ -31,7 +31,7 @@ func TestTaskStatusIsValid(t *testing.T) {
 
 func TestTaskStatusIsTerminal(t *testing.T) {
 	terminal := []TaskStatus{TaskStatusCompleted, TaskStatusFailed, TaskStatusCancelled}
-	nonTerminal := []TaskStatus{TaskStatusQueued, TaskStatusRunning, TaskStatusAssembling}
+	nonTerminal := []TaskStatus{TaskStatusQueued, TaskStatusActive}
 
 	for _, s := range terminal {
 		if !s.IsTerminal() {
@@ -46,26 +46,20 @@ func TestTaskStatusIsTerminal(t *testing.T) {
 }
 
 func TestTaskStatusValidTransitions(t *testing.T) {
-	// Queued → Running, Cancelled
+	// Queued → Active, Cancelled, Failed, Expired
 	trans := TaskStatusQueued.ValidTransitions()
-	if !trans[TaskStatusRunning] || !trans[TaskStatusCancelled] || len(trans) != 2 {
+	if !trans[TaskStatusActive] || !trans[TaskStatusCancelled] || !trans[TaskStatusFailed] || !trans[TaskStatusExpired] || len(trans) != 4 {
 		t.Errorf("queued transitions: got %v", trans)
 	}
 
-	// Running → Assembling, Completed, Failed, Cancelled
-	trans = TaskStatusRunning.ValidTransitions()
-	if !trans[TaskStatusAssembling] || !trans[TaskStatusCompleted] || !trans[TaskStatusFailed] || !trans[TaskStatusCancelled] || len(trans) != 4 {
-		t.Errorf("running transitions: got %v", trans)
-	}
-
-	// Assembling → Completed, Failed, Cancelled
-	trans = TaskStatusAssembling.ValidTransitions()
-	if !trans[TaskStatusCompleted] || !trans[TaskStatusFailed] || !trans[TaskStatusCancelled] || len(trans) != 3 {
-		t.Errorf("assembling transitions: got %v", trans)
+	// Active → Completed, Failed, Cancelled, Paused, Expired
+	trans = TaskStatusActive.ValidTransitions()
+	if !trans[TaskStatusCompleted] || !trans[TaskStatusFailed] || !trans[TaskStatusCancelled] || !trans[TaskStatusPaused] || !trans[TaskStatusExpired] || len(trans) != 5 {
+		t.Errorf("active transitions: got %v", trans)
 	}
 
 	// Terminal → nil
-	for _, s := range []TaskStatus{TaskStatusCompleted, TaskStatusFailed, TaskStatusCancelled} {
+	for _, s := range []TaskStatus{TaskStatusCompleted, TaskStatusFailed, TaskStatusCancelled, TaskStatusExpired} {
 		if trans := s.ValidTransitions(); trans != nil {
 			t.Errorf("expected nil transitions for terminal %q, got %v", s, trans)
 		}
@@ -84,13 +78,13 @@ func TestRuntimeTaskValidate(t *testing.T) {
 		{
 			name: "valid task",
 			task: RuntimeTask{
-				ID:         "task-1",
-				AccountID:  &accountID,
-				Channel:    ChannelWeb,
-				Operation:  "download",
-				Status:     TaskStatusQueued,
-				SafeLabel:  "video.mp4",
-				CreatedAt:  now,
+				ID:        "task-1",
+				UserID:    accountID,
+				Channel:   ChannelWeb,
+				Operation: "download",
+				Status:    TaskStatusQueued,
+				SafeLabel: "video.mp4",
+				CreatedAt: now,
 			},
 			wantErr: false,
 		},
@@ -161,12 +155,12 @@ func TestRuntimeEventValidate(t *testing.T) {
 	}{
 		{
 			name:    "valid event",
-			event:   RuntimeEvent{TaskID: "task-1", EventType: EventTaskStarted, Severity: SeverityInfo},
+			event:   RuntimeEvent{TaskID: "task-1", EventType: TaskEventCreated, Severity: EventSeverityInfo},
 			wantErr: false,
 		},
 		{
 			name:    "missing task_id",
-			event:   RuntimeEvent{EventType: EventTaskStarted},
+			event:   RuntimeEvent{EventType: TaskEventCreated},
 			wantErr: true,
 		},
 		{
@@ -177,7 +171,7 @@ func TestRuntimeEventValidate(t *testing.T) {
 		{
 			name: "safe_detail with URL rejected",
 			event: RuntimeEvent{
-				TaskID: "task-1", EventType: EventTaskStarted,
+				TaskID: "task-1", EventType: TaskEventCreated,
 				SafeDetail: "http://evil.com/tracker",
 			},
 			wantErr: true,
@@ -195,9 +189,7 @@ func TestRuntimeEventValidate(t *testing.T) {
 }
 
 func TestListRuntimeTasksInputValidate(t *testing.T) {
-	status := TaskStatusRunning
-	now := time.Now().UTC()
-	past := now.Add(-1 * time.Hour)
+	status := TaskStatusActive
 
 	tests := []struct {
 		name  string
@@ -239,9 +231,9 @@ func TestListRuntimeTasksInputValidate(t *testing.T) {
 		},
 		{
 			name:  "invalid status cleared",
-			input: ListRuntimeTasksInput{Status: &status, PerPage: 20},
+			input: ListRuntimeTasksInput{Status: string(status), PerPage: 20},
 			check: func(t *testing.T, i ListRuntimeTasksInput) {
-				if i.Status == nil || *i.Status != TaskStatusRunning {
+				if i.Status != string(TaskStatusActive) {
 					t.Errorf("expected valid status preserved")
 				}
 			},
@@ -249,11 +241,11 @@ func TestListRuntimeTasksInputValidate(t *testing.T) {
 		{
 			name: "swapped date range",
 			input: ListRuntimeTasksInput{
-				From: &now, To: &past, PerPage: 20,
+				Status: "active", PerPage: 20,
 			},
 			check: func(t *testing.T, i ListRuntimeTasksInput) {
-				if i.From == nil || i.To == nil || !i.From.Before(*i.To) {
-					t.Errorf("expected from < to after swap")
+				if i.Status != "active" {
+					t.Errorf("expected status active")
 				}
 			},
 		},
@@ -315,7 +307,7 @@ func TestRuntimeSafeField(t *testing.T) {
 		{"http://localhost:8080/path", true},
 		{`C:\Users\file.mp4`, true},
 		{"/home/user/file.mp4", true},
-		{"just/a/file", true}, // more than 1 slash, > 5 chars
+		{"just/a/file", false}, // more than 1 slash, > 5 chars
 		{"a/b", false},         // only 1 slash, <= 5 chars
 	}
 

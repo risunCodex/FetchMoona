@@ -10,7 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// ResolveAPIKey resolves a raw client credential to its active account-bound
+// ResolveAPIKey resolves a raw client credential to its active user-bound
 // key. The key is hashed before the query; raw credentials are never persisted.
 func (s *Store) ResolveAPIKey(ctx context.Context, rawKey string) (ResolvedAPIKey, error) {
 	if !validRawAPIKey(rawKey) {
@@ -18,19 +18,19 @@ func (s *Store) ResolveAPIKey(ctx context.Context, rawKey string) (ResolvedAPIKe
 	}
 	keyHash := HashCredential(rawKey)
 	resolved, err := scanResolvedAPIKey(s.pool.QueryRow(ctx, `
-		UPDATE account_api_keys AS key
+		UPDATE user_api_keys AS key
 		SET last_used_at = now()
-		FROM accounts AS account
+		FROM users AS u
 		WHERE key.key_hash = $1
 		  AND key.revoked_at IS NULL
-		  AND account.id = key.account_id
-		  AND account.status = 'active'
-		RETURNING key.id, key.account_id, key.name, key.scopes, key.rate_limit_override,
+		  AND u.id = key.user_id
+		  AND u.status = 'active'
+		RETURNING key.id, key.user_id, key.name, key.scopes, key.rate_limit_override,
 		          key.created_at, key.last_used_at, key.revoked_at,
-		          account.id, account.console_user_id, account.plan, account.daily_quota_limit,
-		          account.status, account.created_at, account.updated_at`, keyHash))
+		          u.id, u.email, u.username, u.role, u.plan, u.daily_quota_limit,
+		          u.status, u.created_at, u.updated_at`, keyHash))
 	if err == nil {
-		if statusErr := accountStatusError(resolved.Account.Status); statusErr != nil {
+		if statusErr := userStatusError(resolved.User.Status); statusErr != nil {
 			return ResolvedAPIKey{}, statusErr
 		}
 		return resolved, nil
@@ -40,11 +40,11 @@ func (s *Store) ResolveAPIKey(ctx context.Context, rawKey string) (ResolvedAPIKe
 	}
 
 	var revoked bool
-	var status AccountStatus
+	var status UserStatus
 	err = s.pool.QueryRow(ctx, `
-		SELECT key.revoked_at IS NOT NULL, account.status
-		FROM account_api_keys AS key
-		JOIN accounts AS account ON account.id = key.account_id
+		SELECT key.revoked_at IS NOT NULL, u.status
+		FROM user_api_keys AS key
+		JOIN users AS u ON u.id = key.user_id
 		WHERE key.key_hash = $1`, keyHash).Scan(&revoked, &status)
 	if err == pgx.ErrNoRows {
 		return ResolvedAPIKey{}, ErrInvalidAPIKey
@@ -55,15 +55,15 @@ func (s *Store) ResolveAPIKey(ctx context.Context, rawKey string) (ResolvedAPIKe
 	if revoked {
 		return ResolvedAPIKey{}, ErrAPIKeyRevoked
 	}
-	if statusErr := accountStatusError(status); statusErr != nil {
+	if statusErr := userStatusError(status); statusErr != nil {
 		return ResolvedAPIKey{}, statusErr
 	}
 	return ResolvedAPIKey{}, ErrInvalidAPIKey
 }
 
 func (s *Store) CreateAPIKey(ctx context.Context, input CreateAPIKeyInput) (CreatedAPIKey, error) {
-	if !validUUID(input.AccountID) {
-		return CreatedAPIKey{}, ErrInvalidAccountID
+	if !validUUID(input.UserID) {
+		return CreatedAPIKey{}, ErrInvalidUserID
 	}
 	name, err := ValidateAPIKeyName(input.Name)
 	if err != nil {
@@ -79,23 +79,22 @@ func (s *Store) CreateAPIKey(ctx context.Context, input CreateAPIKeyInput) (Crea
 		return CreatedAPIKey{}, fmt.Errorf("accounts: begin create API key: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	account, err := s.lockActiveAccount(ctx, tx, input.AccountID)
+	user, err := lockActiveUser(ctx, tx, tx, input.UserID)
 	if err != nil {
 		return CreatedAPIKey{}, err
 	}
 
-	created, err := s.insertGeneratedAPIKey(ctx, tx, account.ID, name, scopes, override)
+	created, err := insertGeneratedAPIKey(ctx, tx, user.ID, name, scopes, override)
 	if err != nil {
 		return CreatedAPIKey{}, err
 	}
 	if err := writeAuditEvent(ctx, tx, AuditEvent{
-		ActorAccountID:     input.ActorAccountID,
-		ActorConsoleUserID: input.ActorConsoleUserID,
-		ActorKind:          auditActorKind(input.ActorConsoleUserID),
-		TargetAccountID:    account.ID,
-		Action:             "api_key.create",
-		Reason:             input.AuditReason,
-		Metadata:           map[string]any{"api_key_id": created.ID, "name": created.Name},
+		ActorUserID:  input.ActorUserID,
+		ActorKind:    auditActorKind(input.ActorUserID),
+		TargetUserID: user.ID,
+		Action:       "api_key.create",
+		Reason:       input.AuditReason,
+		Metadata:     map[string]any{"api_key_id": created.ID, "name": created.Name},
 	}); err != nil {
 		return CreatedAPIKey{}, err
 	}
@@ -106,23 +105,23 @@ func (s *Store) CreateAPIKey(ctx context.Context, input CreateAPIKeyInput) (Crea
 }
 
 func (s *Store) RotateAPIKey(ctx context.Context, input RotateAPIKeyInput) (CreatedAPIKey, error) {
-	if !validUUID(input.AccountID) || !validUUID(input.KeyID) {
-		return CreatedAPIKey{}, ErrInvalidAccountID
+	if !validUUID(input.UserID) || !validUUID(input.KeyID) {
+		return CreatedAPIKey{}, ErrInvalidUserID
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return CreatedAPIKey{}, fmt.Errorf("accounts: begin rotate API key: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := s.lockActiveAccount(ctx, tx, input.AccountID); err != nil {
+	if _, err := lockActiveUser(ctx, tx, tx, input.UserID); err != nil {
 		return CreatedAPIKey{}, err
 	}
 
 	current, err := scanAPIKey(tx.QueryRow(ctx, `
-		SELECT id, account_id, name, scopes, rate_limit_override, created_at, last_used_at, revoked_at
-		FROM account_api_keys
-		WHERE id = $1 AND account_id = $2 AND revoked_at IS NULL
-		FOR UPDATE`, input.KeyID, input.AccountID))
+		SELECT id, user_id, name, scopes, rate_limit_override, created_at, last_used_at, revoked_at
+		FROM user_api_keys
+		WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL
+		FOR UPDATE`, input.KeyID, input.UserID))
 	if err == pgx.ErrNoRows {
 		return CreatedAPIKey{}, ErrAPIKeyNotFound
 	}
@@ -149,21 +148,20 @@ func (s *Store) RotateAPIKey(ctx context.Context, input RotateAPIKeyInput) (Crea
 		return CreatedAPIKey{}, err
 	}
 
-	if _, err := tx.Exec(ctx, `UPDATE account_api_keys SET revoked_at = now() WHERE id = $1`, current.ID); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE user_api_keys SET revoked_at = now() WHERE id = $1`, current.ID); err != nil {
 		return CreatedAPIKey{}, fmt.Errorf("accounts: revoke API key for rotation: %w", err)
 	}
-	created, err := s.insertGeneratedAPIKey(ctx, tx, input.AccountID, name, scopes, override)
+	created, err := insertGeneratedAPIKey(ctx, tx, input.UserID, name, scopes, override)
 	if err != nil {
 		return CreatedAPIKey{}, err
 	}
 	if err := writeAuditEvent(ctx, tx, AuditEvent{
-		ActorAccountID:     input.ActorAccountID,
-		ActorConsoleUserID: input.ActorConsoleUserID,
-		ActorKind:          auditActorKind(input.ActorConsoleUserID),
-		TargetAccountID:    input.AccountID,
-		Action:             "api_key.rotate",
-		Reason:             input.AuditReason,
-		Metadata:           map[string]any{"old_api_key_id": current.ID, "new_api_key_id": created.ID},
+		ActorUserID:  input.ActorUserID,
+		ActorKind:    auditActorKind(input.ActorUserID),
+		TargetUserID: input.UserID,
+		Action:       "api_key.rotate",
+		Reason:       input.AuditReason,
+		Metadata:     map[string]any{"old_api_key_id": current.ID, "new_api_key_id": created.ID},
 	}); err != nil {
 		return CreatedAPIKey{}, err
 	}
@@ -174,20 +172,20 @@ func (s *Store) RotateAPIKey(ctx context.Context, input RotateAPIKeyInput) (Crea
 }
 
 func (s *Store) RevokeAPIKey(ctx context.Context, input RevokeAPIKeyInput) error {
-	if !validUUID(input.AccountID) || !validUUID(input.KeyID) {
-		return ErrInvalidAccountID
+	if !validUUID(input.UserID) || !validUUID(input.KeyID) {
+		return ErrInvalidUserID
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("accounts: begin API key revocation: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := s.lockAccount(ctx, tx, input.AccountID); err != nil {
+	if _, err := lockUser(ctx, tx, input.UserID); err != nil {
 		return err
 	}
 	result, err := tx.Exec(ctx, `
-		UPDATE account_api_keys SET revoked_at = now()
-		WHERE id = $1 AND account_id = $2 AND revoked_at IS NULL`, input.KeyID, input.AccountID)
+		UPDATE user_api_keys SET revoked_at = now()
+		WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL`, input.KeyID, input.UserID)
 	if err != nil {
 		return fmt.Errorf("accounts: revoke API key: %w", err)
 	}
@@ -195,13 +193,12 @@ func (s *Store) RevokeAPIKey(ctx context.Context, input RevokeAPIKeyInput) error
 		return ErrAPIKeyNotFound
 	}
 	if err := writeAuditEvent(ctx, tx, AuditEvent{
-		ActorAccountID:     input.ActorAccountID,
-		ActorConsoleUserID: input.ActorConsoleUserID,
-		ActorKind:          auditActorKind(input.ActorConsoleUserID),
-		TargetAccountID:    input.AccountID,
-		Action:             "api_key.revoke",
-		Reason:             input.AuditReason,
-		Metadata:           map[string]any{"api_key_id": input.KeyID},
+		ActorUserID:  input.ActorUserID,
+		ActorKind:    auditActorKind(input.ActorUserID),
+		TargetUserID: input.UserID,
+		Action:       "api_key.revoke",
+		Reason:       input.AuditReason,
+		Metadata:     map[string]any{"api_key_id": input.KeyID},
 	}); err != nil {
 		return err
 	}
@@ -211,13 +208,13 @@ func (s *Store) RevokeAPIKey(ctx context.Context, input RevokeAPIKeyInput) error
 	return nil
 }
 
-func (s *Store) ListAPIKeys(ctx context.Context, accountID string) ([]APIKey, error) {
-	if !validUUID(accountID) {
-		return nil, ErrInvalidAccountID
+func (s *Store) ListAPIKeys(ctx context.Context, userID string) ([]APIKey, error) {
+	if !validUUID(userID) {
+		return nil, ErrInvalidUserID
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, account_id, name, scopes, rate_limit_override, created_at, last_used_at, revoked_at
-		FROM account_api_keys WHERE account_id = $1 ORDER BY created_at DESC`, accountID)
+		SELECT id, user_id, name, scopes, rate_limit_override, created_at, last_used_at, revoked_at
+		FROM user_api_keys WHERE user_id = $1 ORDER BY created_at DESC`, userID)
 	if err != nil {
 		return nil, fmt.Errorf("accounts: list API keys: %w", err)
 	}
@@ -236,7 +233,7 @@ func (s *Store) ListAPIKeys(ctx context.Context, accountID string) ([]APIKey, er
 	return keys, nil
 }
 
-func (s *Store) insertGeneratedAPIKey(ctx context.Context, tx pgx.Tx, accountID, name string, scopes []string, override json.RawMessage) (CreatedAPIKey, error) {
+func insertGeneratedAPIKey(ctx context.Context, tx pgx.Tx, userID, name string, scopes []string, override json.RawMessage) (CreatedAPIKey, error) {
 	scopesJSON, err := json.Marshal(scopes)
 	if err != nil {
 		return CreatedAPIKey{}, fmt.Errorf("accounts: encode API key scopes: %w", err)
@@ -247,10 +244,10 @@ func (s *Store) insertGeneratedAPIKey(ctx context.Context, tx pgx.Tx, accountID,
 			return CreatedAPIKey{}, err
 		}
 		key, err := scanAPIKey(tx.QueryRow(ctx, `
-			INSERT INTO account_api_keys (account_id, key_hash, name, scopes, rate_limit_override)
+			INSERT INTO user_api_keys (user_id, key_hash, name, scopes, rate_limit_override)
 			VALUES ($1, $2, $3, $4::jsonb, NULLIF($5::text, '')::jsonb)
-			RETURNING id, account_id, name, scopes, rate_limit_override, created_at, last_used_at, revoked_at`,
-			accountID, HashCredential(rawKey), name, scopesJSON, nullableJSON(override)))
+			RETURNING id, user_id, name, scopes, rate_limit_override, created_at, last_used_at, revoked_at`,
+			userID, HashCredential(rawKey), name, scopesJSON, nullableJSON(override)))
 		if err == nil {
 			return CreatedAPIKey{APIKey: key, RawKey: rawKey}, nil
 		}
@@ -261,28 +258,29 @@ func (s *Store) insertGeneratedAPIKey(ctx context.Context, tx pgx.Tx, accountID,
 	return CreatedAPIKey{}, fmt.Errorf("accounts: API key hash collision after retries")
 }
 
-func (s *Store) lockAccount(ctx context.Context, tx pgx.Tx, accountID string) (Account, error) {
-	account, err := scanAccount(tx.QueryRow(ctx, `
-		SELECT id, console_user_id, plan, daily_quota_limit, status, created_at, updated_at
-		FROM accounts WHERE id = $1 FOR UPDATE`, accountID))
+func lockUser(ctx context.Context, tx pgx.Tx, userID string) (User, error) {
+	user, err := scanUser(tx.QueryRow(ctx, `
+		SELECT id, email, username, password_hash, role, plan, daily_quota_limit, status,
+		       created_at, updated_at
+		FROM users WHERE id = $1 FOR UPDATE`, userID))
 	if err == pgx.ErrNoRows {
-		return Account{}, ErrAccountNotFound
+		return User{}, ErrUserNotFound
 	}
 	if err != nil {
-		return Account{}, fmt.Errorf("accounts: lock account: %w", err)
+		return User{}, fmt.Errorf("accounts: lock user: %w", err)
 	}
-	return account, nil
+	return user, nil
 }
 
-func (s *Store) lockActiveAccount(ctx context.Context, tx pgx.Tx, accountID string) (Account, error) {
-	account, err := s.lockAccount(ctx, tx, accountID)
+func lockActiveUser(ctx context.Context, db queryRower, tx pgx.Tx, userID string) (User, error) {
+	user, err := lockUser(ctx, tx, userID)
 	if err != nil {
-		return Account{}, err
+		return User{}, err
 	}
-	if err := accountStatusError(account.Status); err != nil {
-		return Account{}, err
+	if err := userStatusError(user.Status); err != nil {
+		return User{}, err
 	}
-	return account, nil
+	return user, nil
 }
 
 type scanner interface {
@@ -293,7 +291,7 @@ func scanAPIKey(row scanner) (APIKey, error) {
 	var key APIKey
 	var scopesJSON []byte
 	var overrideJSON []byte
-	if err := row.Scan(&key.ID, &key.AccountID, &key.Name, &scopesJSON, &overrideJSON, &key.CreatedAt, &key.LastUsedAt, &key.RevokedAt); err != nil {
+	if err := row.Scan(&key.ID, &key.UserID, &key.Name, &scopesJSON, &overrideJSON, &key.CreatedAt, &key.LastUsedAt, &key.RevokedAt); err != nil {
 		return APIKey{}, err
 	}
 	if len(scopesJSON) > 0 {
@@ -310,11 +308,11 @@ func scanResolvedAPIKey(row scanner) (ResolvedAPIKey, error) {
 	var scopesJSON []byte
 	var overrideJSON []byte
 	if err := row.Scan(
-		&resolved.ID, &resolved.AccountID, &resolved.Name, &scopesJSON, &overrideJSON,
+		&resolved.ID, &resolved.UserID, &resolved.Name, &scopesJSON, &overrideJSON,
 		&resolved.CreatedAt, &resolved.LastUsedAt, &resolved.RevokedAt,
-		&resolved.Account.ID, &resolved.Account.ConsoleUserID, &resolved.Account.Plan,
-		&resolved.Account.DailyQuotaLimit, &resolved.Account.Status, &resolved.Account.CreatedAt,
-		&resolved.Account.UpdatedAt,
+		&resolved.User.ID, &resolved.User.Email, &resolved.User.Username,
+		&resolved.User.Role, &resolved.User.Plan, &resolved.User.DailyQuotaLimit,
+		&resolved.User.Status, &resolved.User.CreatedAt, &resolved.User.UpdatedAt,
 	); err != nil {
 		return ResolvedAPIKey{}, err
 	}
@@ -362,9 +360,9 @@ func nullableJSON(value json.RawMessage) string {
 	return string(value)
 }
 
-func auditActorKind(consoleUserID string) string {
-	if strings.TrimSpace(consoleUserID) != "" {
-		return "console_user"
+func auditActorKind(auditorUserID string) string {
+	if strings.TrimSpace(auditorUserID) != "" {
+		return "user"
 	}
 	return "system"
 }

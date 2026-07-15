@@ -19,13 +19,13 @@ const (
 // reuse the public API server configuration: Telegram has a separate trust
 // boundary, listener, webhook secret, and body limit.
 type Config struct {
-	Environment  string
-	BotToken     string
-	WebhookURL   string
-	WebhookSecret string
-	ListenAddr   string
-	RedisURL     string
-	MaxBodyBytes int64
+	Environment     string
+	BotToken        string
+	WebhookURL      string
+	WebhookSecret   string
+	ListenAddr      string
+	RedisURL        string
+	MaxBodyBytes    int64
 	ShutdownTimeout time.Duration
 }
 

@@ -230,7 +230,7 @@ func (e *Engine) Start(ctx context.Context, url string, override Config, clientI
 		if queueTimeout == 0 {
 			queueTimeout = 10 * time.Second
 		}
-		
+
 		select {
 		case e.slots <- struct{}{}:
 		case <-runCtx.Done():

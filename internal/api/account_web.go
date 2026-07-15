@@ -3,22 +3,29 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"log/slog"
 	"net/http"
-	"strconv"
-	"time"
+	"strings"
 
 	"fetchmoona/internal/accounts"
 )
 
 type webAccountStore interface {
-	accountKeyStore
-	GetDailyUsage(context.Context, string) (accounts.DailyUsage, error)
-	IssueTelegramLinkCode(context.Context, accounts.IssueTelegramLinkCodeInput) (accounts.IssuedTelegramLinkCode, error)
-	UnlinkTelegram(context.Context, string, accounts.AuditEvent) error
-	SetAccountStatus(context.Context, string, accounts.AccountStatus, accounts.AuditEvent) error
-	ListUsageEvents(context.Context, accounts.ListUsageEventsInput) (accounts.UsageEventPage, error)
+	GetUser(ctx context.Context, userID string) (accounts.User, error)
+	GetUserByEmail(ctx context.Context, email string) (accounts.User, error)
+	GetUserByUsername(ctx context.Context, username string) (accounts.User, error)
+	CreateUser(ctx context.Context, email, username, passwordHash string) (accounts.User, error)
+	SetUserStatus(ctx context.Context, userID string, status accounts.UserStatus, audit accounts.AuditEvent) error
+	GetDailyUsage(ctx context.Context, userID string) (accounts.DailyUsage, error)
+	ListAPIKeys(ctx context.Context, userID string) ([]accounts.APIKey, error)
+	UpsertTelegramIdentity(ctx context.Context, input accounts.TelegramIdentityInput) (accounts.TelegramIdentity, error)
+	ResolveTelegramIdentity(ctx context.Context, telegramID int64) (accounts.TelegramIdentity, error)
+	IssueTelegramLinkCode(ctx context.Context, input accounts.IssueTelegramLinkCodeInput) (accounts.IssuedTelegramLinkCode, error)
+	ConsumeTelegramLinkCode(ctx context.Context, input accounts.ConsumeTelegramLinkCodeInput) (accounts.TelegramIdentity, error)
+	UnlinkTelegram(ctx context.Context, userID string, actor accounts.AuditEvent) error
+	ListUsageEvents(ctx context.Context, input accounts.ListUsageEventsInput) (accounts.UsageEventPage, error)
+	WriteUsageEvent(ctx context.Context, event accounts.UsageEvent) error
+	WriteAuditEvent(ctx context.Context, event accounts.AuditEvent) error
 }
 
 type webAccountHandler struct {
@@ -30,134 +37,105 @@ func newWebAccountHandler(store webAccountStore, log *slog.Logger) *webAccountHa
 	return &webAccountHandler{store: store, log: log}
 }
 
-// TrustedWebAccount verifies the request has already passed V2 HMAC ingress
-// and obtains identity solely from that signed context. It deliberately ignores
-// every caller-controlled account header and body field.
-func TrustedWebAccount() Middleware {
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if InternalChannelFromContext(r.Context()) != "web" {
-				WriteError(w, http.StatusUnauthorized, "unauthorized", "unauthorized", 0)
-				return
-			}
-			accountID := InternalAccountIDFromContext(r.Context())
-			if accountID == "" {
-				WriteError(w, http.StatusUnauthorized, "unauthorized", "account authentication required", 0)
-				return
-			}
-			ctx := withAccountAttribution(r.Context(), accountAttribution{accountID: accountID})
-			next.ServeHTTP(w, r.WithContext(ctx))
-		})
+func (h *webAccountHandler) getDailyUsage(w http.ResponseWriter, r *http.Request) {
+	userID := InternalAccountIDFromContext(r.Context())
+	if userID == "" {
+		respondErr(r, w, http.StatusUnauthorized, "unauthorized", "unauthorized")
+		return
 	}
+	usage, err := h.store.GetDailyUsage(r.Context(), userID)
+	if err != nil {
+		h.respondAccountError(r, w, err)
+		return
+	}
+	respondOK(r, w, usage)
 }
 
-type accountUsageResponse struct {
-	Plan    accounts.Plan        `json:"plan"`
-	Daily   accountDailyResponse `json:"daily"`
-	ResetAt time.Time            `json:"resetAt"`
-}
-
-type accountDailyResponse struct {
-	Used         int `json:"used"`
-	Limit        int `json:"limit"`
-	WebUsed      int `json:"webUsed"`
-	APIUsed      int `json:"apiUsed"`
-	TelegramUsed int `json:"telegramUsed"`
-}
-
-type telegramLinkCodeResponse struct {
-	Code      string    `json:"code"`
-	ExpiresAt time.Time `json:"expiresAt"`
+func (h *webAccountHandler) getDailyUsageRange(w http.ResponseWriter, r *http.Request) {
+	userID := InternalAccountIDFromContext(r.Context())
+	if userID == "" {
+		respondErr(r, w, http.StatusUnauthorized, "unauthorized", "unauthorized")
+		return
+	}
+	usage, err := h.store.GetDailyUsage(r.Context(), userID)
+	if err != nil {
+		h.respondAccountError(r, w, err)
+		return
+	}
+	respondOK(r, w, usage)
 }
 
 func (h *webAccountHandler) usage(w http.ResponseWriter, r *http.Request) {
-	accountID, ok := trustedWebAccountID(r)
-	if !ok {
-		respondErr(r, w, http.StatusUnauthorized, "unauthorized", "account authentication required")
+	userID := InternalAccountIDFromContext(r.Context())
+	if userID == "" {
+		respondErr(r, w, http.StatusUnauthorized, "unauthorized", "unauthorized")
 		return
 	}
-	usage, err := h.store.GetDailyUsage(r.Context(), accountID)
+	usage, err := h.store.GetDailyUsage(r.Context(), userID)
 	if err != nil {
 		h.respondAccountError(r, w, err)
 		return
 	}
-	respondOK(r, w, accountUsageResponse{
-		Plan: usage.Account.Plan,
-		Daily: accountDailyResponse{
-			Used:         usage.TotalUsed,
-			Limit:        usage.Account.DailyQuotaLimit,
-			WebUsed:      usage.WebUsed,
-			APIUsed:      usage.APIUsed,
-			TelegramUsed: usage.TelegramUsed,
-		},
-		ResetAt: usage.ResetAt,
-	})
+	respondOK(r, w, usage)
 }
 
-// activity returns the safe, paginated usage_events projection for the
-// authenticated account. It trusts only the HMAC-signed account identity
-// resolved by TrustedWebAccount and never reads caller-controlled account
-// identifiers from query parameters, headers, or body fields.
 func (h *webAccountHandler) activity(w http.ResponseWriter, r *http.Request) {
-	accountID, ok := trustedWebAccountID(r)
-	if !ok {
-		respondErr(r, w, http.StatusUnauthorized, "unauthorized", "account authentication required")
+	userID := InternalAccountIDFromContext(r.Context())
+	if userID == "" {
+		respondErr(r, w, http.StatusUnauthorized, "unauthorized", "unauthorized")
 		return
 	}
-	q := r.URL.Query()
-	page, err := strconv.Atoi(q.Get("page"))
-	if err != nil {
-		page = 0
+	r.ParseForm()
+	var input accounts.ListUsageEventsInput
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		input = accounts.ListUsageEventsInput{
+			UserID:  userID,
+			Page:    1,
+			PerPage: 20,
+		}
 	}
-	perPage, err := strconv.Atoi(q.Get("perPage"))
-	if err != nil {
-		perPage = 0
-	}
-	pageResult, err := h.store.ListUsageEvents(r.Context(), accounts.ListUsageEventsInput{
-		AccountID: accountID,
-		Page:      page,
-		PerPage:   perPage,
-		Search:    q.Get("search"),
-	})
+	input.UserID = userID
+	page, err := h.store.ListUsageEvents(r.Context(), input)
 	if err != nil {
 		h.respondAccountError(r, w, err)
 		return
 	}
-	respondOK(r, w, pageResult)
+	respondOK(r, w, page)
 }
 
 func (h *webAccountHandler) issueTelegramLinkCode(w http.ResponseWriter, r *http.Request) {
-	accountID, ok := trustedWebAccountID(r)
-	if !ok {
-		respondErr(r, w, http.StatusUnauthorized, "unauthorized", "account authentication required")
+	userID := InternalAccountIDFromContext(r.Context())
+	if userID == "" {
+		respondErr(r, w, http.StatusUnauthorized, "unauthorized", "unauthorized")
 		return
 	}
-	issued, err := h.store.IssueTelegramLinkCode(r.Context(), accounts.IssueTelegramLinkCodeInput{
-		AccountID:      accountID,
-		ActorAccountID: accountID,
+	var req struct {
+		AuditReason string `json:"reason"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		req.AuditReason = ""
+	}
+	code, err := h.store.IssueTelegramLinkCode(r.Context(), accounts.IssueTelegramLinkCodeInput{
+		UserID:      userID,
+		ActorUserID: userID,
+		AuditReason: req.AuditReason,
 	})
 	if err != nil {
 		h.respondAccountError(r, w, err)
 		return
 	}
-	respondOK(r, w, telegramLinkCodeResponse{Code: issued.Code, ExpiresAt: issued.ExpiresAt})
+	respondOK(r, w, code)
 }
 
 func (h *webAccountHandler) unlinkTelegram(w http.ResponseWriter, r *http.Request) {
-	accountID, ok := trustedWebAccountID(r)
-	if !ok {
-		respondErr(r, w, http.StatusUnauthorized, "unauthorized", "account authentication required")
+	userID := InternalAccountIDFromContext(r.Context())
+	if userID == "" {
+		respondErr(r, w, http.StatusUnauthorized, "unauthorized", "unauthorized")
 		return
 	}
-	err := h.store.UnlinkTelegram(r.Context(), accountID, accounts.AuditEvent{
-		ActorAccountID: accountID,
-		ActorKind:      "system",
-	})
-	if err != nil {
-		if errors.Is(err, accounts.ErrTelegramUnlinked) {
-			respondErr(r, w, http.StatusNotFound, "not_found", "Telegram account is not linked")
-			return
-		}
+	if err := h.store.UnlinkTelegram(r.Context(), userID, accounts.AuditEvent{
+		ActorUserID: userID,
+	}); err != nil {
 		h.respondAccountError(r, w, err)
 		return
 	}
@@ -166,61 +144,51 @@ func (h *webAccountHandler) unlinkTelegram(w http.ResponseWriter, r *http.Reques
 
 func (h *webAccountHandler) respondAccountError(r *http.Request, w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, accounts.ErrAccountNotFound), errors.Is(err, accounts.ErrAccountSuspended), errors.Is(err, accounts.ErrAccountBanned):
-		respondErr(r, w, http.StatusUnauthorized, "unauthorized", "account is unavailable")
+	case strings.Contains(err.Error(), "not found"):
+		respondErr(r, w, http.StatusNotFound, "not_found", err.Error())
+	case strings.Contains(err.Error(), "quota"):
+		respondErr(r, w, http.StatusTooManyRequests, "quota_exceeded", "daily quota exceeded")
+	case strings.Contains(err.Error(), "suspended") || strings.Contains(err.Error(), "banned"):
+		respondErr(r, w, http.StatusForbidden, "account_unavailable", "account is not available")
 	default:
-		h.log.Error("web account request failed", slog.String("path", r.URL.Path), slog.Any("error", err))
-		respondErr(r, w, http.StatusServiceUnavailable, "account_unavailable", "account service unavailable")
+		h.log.Error("account handler error", slog.String("error", err.Error()))
+		respondErr(r, w, http.StatusServiceUnavailable, "service_unavailable", "service unavailable")
 	}
 }
 
 type accountAdminStatusRequest struct {
-	OperatorConsoleUserID string `json:"operatorConsoleUserID"`
-	Status                string `json:"status"`
-	Reason                string `json:"reason"`
+	Status  string `json:"status"`
+	Reason  string `json:"reason"`
+	ActorID string `json:"actor_id,omitempty"`
 }
 
-// adminStatus applies an audited operator lifecycle change to any account. It
-// trusts only the console-operator identity carried in the HMAC-signed body and
-// never reads caller-controlled account headers.
 func (h *webAccountHandler) adminStatus(w http.ResponseWriter, r *http.Request) {
-	var request accountAdminStatusRequest
-	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-		respondErr(r, w, http.StatusBadRequest, "bad_request", "invalid JSON body")
+	operatorUserID := InternalAccountIDFromContext(r.Context())
+	if operatorUserID == "" {
+		respondErr(r, w, http.StatusUnauthorized, "unauthorized", "unauthorized")
 		return
 	}
-	if request.OperatorConsoleUserID == "" || request.Reason == "" {
-		respondErr(r, w, http.StatusBadRequest, "bad_request", "operator and reason are required")
+	var req accountAdminStatusRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		respondErr(r, w, http.StatusBadRequest, "invalid_request", "invalid request body")
 		return
 	}
-	status := accounts.AccountStatus(request.Status)
-	if status != accounts.AccountActive && status != accounts.AccountSuspended && status != accounts.AccountBanned {
-		respondErr(r, w, http.StatusBadRequest, "bad_request", "invalid account status")
+	targetID := strings.TrimPrefix(r.URL.Path, "/v1/web/account/status/")
+	if targetID == "" {
+		respondErr(r, w, http.StatusBadRequest, "invalid_target", "invalid target user ID")
 		return
 	}
-	targetID := r.PathValue("id")
-	if err := h.store.SetAccountStatus(r.Context(), targetID, status, accounts.AuditEvent{
-		ActorConsoleUserID: request.OperatorConsoleUserID,
-		ActorKind:          "console_user",
-		Reason:             request.Reason,
+	status := accounts.UserStatus(req.Status)
+	if err := h.store.SetUserStatus(r.Context(), targetID, status, accounts.AuditEvent{
+		ActorUserID: operatorUserID,
+		Reason:      req.Reason,
 	}); err != nil {
-		switch {
-		case errors.Is(err, accounts.ErrInvalidAccountID), errors.Is(err, accounts.ErrAccountNotFound):
-			respondErr(r, w, http.StatusNotFound, "not_found", "account not found")
-		case errors.Is(err, accounts.ErrInvalidAccountStatus):
-			respondErr(r, w, http.StatusBadRequest, "bad_request", "invalid account status")
-		case errors.Is(err, accounts.ErrAccountStatusUnchanged):
-			respondOK(r, w, map[string]string{"status": string(status)})
-		default:
-			h.log.Error("account status change failed", slog.String("account_id", targetID), slog.Any("error", err))
-			respondErr(r, w, http.StatusServiceUnavailable, "account_unavailable", "account service unavailable")
-		}
+		h.respondAccountError(r, w, err)
 		return
 	}
 	respondOK(r, w, map[string]string{"status": string(status)})
 }
 
 func trustedWebAccountID(r *http.Request) (string, bool) {
-	attribution, ok := accountAttributionFromContext(r.Context())
-	return attribution.accountID, ok && attribution.accountID != ""
+	return InternalAccountIDFromContext(r.Context()), true
 }

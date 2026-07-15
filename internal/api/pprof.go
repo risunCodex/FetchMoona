@@ -1,10 +1,12 @@
 package api
+
 import (
 	"log/slog"
 	"net/http"
 	"net/http/pprof"
 	"os"
 )
+
 // registerPprof registers pprof profiling endpoints on the given mux.
 // Endpoints are only registered when the DEBUG environment variable is set to "1",
 // keeping profiling disabled in production by default.

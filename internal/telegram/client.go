@@ -8,15 +8,15 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
-	"os"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	telegramAPIBaseURL = "https://api.telegram.org"
+	telegramAPIBaseURL       = "https://api.telegram.org"
 	telegramResponseMaxBytes = 1 << 20
 )
 
@@ -192,7 +192,7 @@ func (c *Client) callInto(ctx context.Context, method string, body, result any) 
 }
 
 func (c *Client) callRequest(ctx context.Context, method string, body io.Reader, contentType string, result any) error {
-	endpoint := c.baseURL.JoinPath("bot" + c.token, method)
+	endpoint := c.baseURL.JoinPath("bot"+c.token, method)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), body)
 	if err != nil {
 		return fmt.Errorf("telegram: create %s request: %w", method, err)

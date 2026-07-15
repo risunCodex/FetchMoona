@@ -79,6 +79,7 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 	billing := newAccountBilling(s.accountStore, s.log, s.cfg.AccountTelemetryPepper)
 	accountKeys := newAccountKeysHandler(s.accountStore, s.log)
 	webAccount := newWebAccountHandler(s.accountStore, s.log)
+	webAuth := newWebAuthHandler(s.accountStore, s.log)
 
 	cacheAwareExtract := func(r *http.Request) bool {
 		if !validateBillableExtract(r) {
@@ -130,6 +131,16 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 	nuxtMux.Handle("GET /v1/web/account/activity", TrustedWebAccount()(TimedHandler(webAccount.activity)))
 	nuxtMux.Handle("POST /v1/web/account/telegram/link-code", TrustedWebAccount()(TimedHandler(webAccount.issueTelegramLinkCode)))
 	nuxtMux.Handle("DELETE /v1/web/account/telegram/link", TrustedWebAccount()(TimedHandler(webAccount.unlinkTelegram)))
+
+	// Web auth (Nuxt HMAC ingress) — register uses TrustedWebAuth (no account ID required),
+	// login uses TrustedWebAuth, authenticated routes use TrustedWebAccount.
+	nuxtMux.Handle("POST /v1/web/auth/register", TrustedWebAuth()(TimedHandler(webAuth.register)))
+	nuxtMux.Handle("POST /v1/web/auth/login", TrustedWebAuth()(TimedHandler(webAuth.login)))
+	nuxtMux.Handle("GET /v1/web/auth/me", TrustedWebAccount()(TimedHandler(webAuth.me)))
+	nuxtMux.Handle("PATCH /v1/web/auth/profile", TrustedWebAccount()(TimedHandler(webAuth.profile)))
+	nuxtMux.Handle("PUT /v1/web/auth/password", TrustedWebAccount()(TimedHandler(webAuth.password)))
+	nuxtMux.Handle("POST /v1/web/auth/verify-password", TrustedWebAccount()(TimedHandler(webAuth.verifyPassword)))
+	nuxtMux.Handle("GET /v1/web/auth/profile", TrustedWebAccount()(TimedHandler(webAuth.profileGet)))
 
 	// Internal operator runtime monitoring — gated behind HMAC + operator role.
 	if s.accountStore != nil {
@@ -187,4 +198,3 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 		}
 	})
 }
-

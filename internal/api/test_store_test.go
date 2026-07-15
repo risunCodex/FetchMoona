@@ -10,8 +10,8 @@ import (
 // testAccountStore implements accounts.Repository with safe defaults for
 // integration-style tests that need a full server but don't test billing paths.
 type testAccountStore struct {
-	keys      []accounts.APIKey
 	createKey accounts.CreatedAPIKey
+	keys      []accounts.APIKey
 	usage     accounts.DailyUsage
 	activity  accounts.UsageEventPage
 }
@@ -25,11 +25,17 @@ func (s *testAccountStore) ConsumeAndWriteUsage(context.Context, accounts.Consum
 func (s *testAccountStore) ConsumeGuest(context.Context, accounts.GuestConsumeInput) (accounts.GuestConsumeResult, error) {
 	return accounts.GuestConsumeResult{Allowed: true}, nil
 }
-func (s *testAccountStore) ResolveConsoleUser(context.Context, string) (accounts.Account, error) {
-	return accounts.Account{}, nil
+func (s *testAccountStore) GetUser(context.Context, string) (accounts.User, error) {
+	return accounts.User{}, nil
 }
-func (s *testAccountStore) GetAccount(context.Context, string) (accounts.Account, error) {
-	return accounts.Account{}, nil
+func (s *testAccountStore) GetUserByEmail(context.Context, string) (accounts.User, error) {
+	return accounts.User{}, nil
+}
+func (s *testAccountStore) GetUserByUsername(context.Context, string) (accounts.User, error) {
+	return accounts.User{}, nil
+}
+func (s *testAccountStore) CreateUser(context.Context, string, string, string) (accounts.User, error) {
+	return accounts.User{}, nil
 }
 func (s *testAccountStore) CreateAPIKey(_ context.Context, _ accounts.CreateAPIKeyInput) (accounts.CreatedAPIKey, error) {
 	return s.createKey, nil
@@ -55,7 +61,17 @@ func (s *testAccountStore) IssueTelegramLinkCode(_ context.Context, _ accounts.I
 func (s *testAccountStore) UnlinkTelegram(_ context.Context, _ string, _ accounts.AuditEvent) error {
 	return nil
 }
-func (s *testAccountStore) SetAccountStatus(_ context.Context, _ string, _ accounts.AccountStatus, _ accounts.AuditEvent) error {
+func (s *testAccountStore) GetUserByEmailOrUsername(_ context.Context, _ string) (accounts.User, error) {
+	return accounts.User{}, nil
+}
+func (s *testAccountStore) CountUsers(_ context.Context) (int, error) { return 5, nil }
+func (s *testAccountStore) UpdateProfile(_ context.Context, _ string, _ string, _ string, _ accounts.AuditEvent) error {
+	return nil
+}
+func (s *testAccountStore) UpdatePassword(_ context.Context, _ string, _ string, _ accounts.AuditEvent) error {
+	return nil
+}
+func (s *testAccountStore) SetUserStatus(_ context.Context, _ string, _ accounts.UserStatus, _ accounts.AuditEvent) error {
 	return nil
 }
 func (s *testAccountStore) WriteUsageEvent(_ context.Context, _ accounts.UsageEvent) error {

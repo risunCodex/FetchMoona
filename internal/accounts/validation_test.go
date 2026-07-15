@@ -1,7 +1,6 @@
 package accounts
 
 import (
-	"errors"
 	"testing"
 	"time"
 
@@ -32,7 +31,7 @@ func TestValidateConsumeInputDerivesCostAndRejectsOverride(t *testing.T) {
 
 	accountID := uuid.NewString()
 	input, err := ValidateConsumeInput(ConsumeInput{
-		AccountID: accountID,
+		UserID:    accountID,
 		Channel:   ChannelAPI,
 		Operation: " DOWNLOAD ",
 	})
@@ -41,15 +40,15 @@ func TestValidateConsumeInputDerivesCostAndRejectsOverride(t *testing.T) {
 	assert.Equal(t, 1, input.Cost)
 
 	_, err = ValidateConsumeInput(ConsumeInput{
-		AccountID: accountID,
+		UserID:    accountID,
 		Channel:   ChannelAPI,
 		Operation: "download",
 		Cost:      2,
 	})
 	assert.ErrorIs(t, err, ErrInvalidCost)
 
-	_, err = ValidateConsumeInput(ConsumeInput{AccountID: "not-a-uuid", Channel: ChannelWeb, Operation: "extract"})
-	assert.ErrorIs(t, err, ErrInvalidAccountID)
+	_, err = ValidateConsumeInput(ConsumeInput{UserID: "not-a-uuid", Channel: ChannelWeb, Operation: "extract"})
+	assert.ErrorIs(t, err, ErrInvalidUserID)
 }
 
 func TestCredentialGeneratorsAndValidation(t *testing.T) {
@@ -70,13 +69,12 @@ func TestCredentialGeneratorsAndValidation(t *testing.T) {
 	assert.ErrorIs(t, err, ErrInvalidKeyName)
 }
 
-func TestInactiveAccountStatusStillSupportsCleanupContracts(t *testing.T) {
+func TestUserStatusActiveReturnsNil(t *testing.T) {
 	t.Parallel()
 
-	assert.ErrorIs(t, accountStatusError(AccountSuspended), ErrAccountSuspended)
-	assert.ErrorIs(t, accountStatusError(AccountBanned), ErrAccountBanned)
-	// RevokeAPIKey and UnlinkTelegram use lockAccount rather than this active
-	// guard so operator cleanup is still possible after account suspension.
+	assert.NoError(t, userStatusError(UserActive))
+	assert.ErrorIs(t, userStatusError(UserSuspended), ErrUserSuspended)
+	assert.ErrorIs(t, userStatusError(UserBanned), ErrUserBanned)
 }
 
 func TestStoreSatisfiesRepositoryContract(t *testing.T) {
@@ -95,10 +93,10 @@ func TestOptionsDefaultLinkCodeTTL(t *testing.T) {
 	assert.Error(t, validateOptions(Options{LinkCodeTTL: 0}))
 }
 
-func TestStatusErrorsRemainDifferentiated(t *testing.T) {
+func TestUserStatusErrorsRemainDifferentiated(t *testing.T) {
 	t.Parallel()
 
-	assert.NoError(t, accountStatusError(AccountActive))
-	assert.True(t, errors.Is(accountStatusError(AccountSuspended), ErrAccountSuspended))
-	assert.True(t, errors.Is(accountStatusError(AccountBanned), ErrAccountBanned))
+	assert.NoError(t, userStatusError(UserActive))
+	assert.ErrorIs(t, userStatusError(UserSuspended), ErrUserSuspended)
+	assert.ErrorIs(t, userStatusError(UserBanned), ErrUserBanned)
 }

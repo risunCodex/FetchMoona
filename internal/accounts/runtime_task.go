@@ -11,18 +11,19 @@ import (
 type TaskStatus string
 
 const (
-	TaskStatusQueued     TaskStatus = "queued"
-	TaskStatusRunning    TaskStatus = "running"
-	TaskStatusAssembling TaskStatus = "assembling"
-	TaskStatusCompleted  TaskStatus = "completed"
-	TaskStatusFailed     TaskStatus = "failed"
-	TaskStatusCancelled  TaskStatus = "cancelled"
+	TaskStatusQueued    TaskStatus = "queued"
+	TaskStatusActive    TaskStatus = "active"
+	TaskStatusPaused    TaskStatus = "paused"
+	TaskStatusCompleted TaskStatus = "completed"
+	TaskStatusFailed    TaskStatus = "failed"
+	TaskStatusCancelled TaskStatus = "cancelled"
+	TaskStatusExpired   TaskStatus = "expired"
 )
 
 // IsTerminal reports whether the status is a final state.
 func (s TaskStatus) IsTerminal() bool {
 	switch s {
-	case TaskStatusCompleted, TaskStatusFailed, TaskStatusCancelled:
+	case TaskStatusCompleted, TaskStatusFailed, TaskStatusCancelled, TaskStatusExpired:
 		return true
 	default:
 		return false
@@ -31,46 +32,42 @@ func (s TaskStatus) IsTerminal() bool {
 
 // IsValid reports whether s is a known status.
 func (s TaskStatus) IsValid() bool {
-	switch s {
-	case TaskStatusQueued, TaskStatusRunning, TaskStatusAssembling,
-		TaskStatusCompleted, TaskStatusFailed, TaskStatusCancelled:
-		return true
-	default:
-		return false
-	}
+	_, ok := taskStatusTransitions[s]
+	return ok
 }
 
 // ValidTransitions returns the allowed next statuses from the given state.
 // Terminal states return nil.
 func (s TaskStatus) ValidTransitions() map[TaskStatus]bool {
-	switch s {
-	case TaskStatusQueued:
-		return map[TaskStatus]bool{TaskStatusRunning: true, TaskStatusCancelled: true}
-	case TaskStatusRunning:
-		return map[TaskStatus]bool{TaskStatusAssembling: true, TaskStatusCompleted: true, TaskStatusFailed: true, TaskStatusCancelled: true}
-	case TaskStatusAssembling:
-		return map[TaskStatus]bool{TaskStatusCompleted: true, TaskStatusFailed: true, TaskStatusCancelled: true}
-	default:
-		return nil
-	}
+	return taskStatusTransitions[s]
+}
+
+var taskStatusTransitions = map[TaskStatus]map[TaskStatus]bool{
+	TaskStatusQueued:    {TaskStatusActive: true, TaskStatusCancelled: true, TaskStatusFailed: true, TaskStatusExpired: true},
+	TaskStatusActive:    {TaskStatusCompleted: true, TaskStatusPaused: true, TaskStatusFailed: true, TaskStatusCancelled: true, TaskStatusExpired: true},
+	TaskStatusPaused:    {TaskStatusActive: true, TaskStatusCancelled: true, TaskStatusFailed: true, TaskStatusExpired: true},
+	TaskStatusCompleted: nil,
+	TaskStatusFailed:    nil,
+	TaskStatusCancelled: nil,
+	TaskStatusExpired:   nil,
 }
 
 // RuntimeTask is the safe projection of a downloader/runtime task stored in
 // PostgreSQL. It deliberately excludes raw source URLs, cookies, output paths,
 // signed query strings, and request headers.
 type RuntimeTask struct {
-	ID          string     `json:"id"`
-	AccountID   *string    `json:"accountId,omitempty"`
-	Channel     Channel    `json:"channel"`
-	Operation   string     `json:"operation"`
-	Status      TaskStatus `json:"status"`
-	SafeLabel   string     `json:"safeLabel,omitempty"`
-	RetryCount  int        `json:"retryCount"`
-	FailureCode string     `json:"failureCode,omitempty"`
-	CreatedAt   time.Time  `json:"createdAt"`
-	StartedAt   *time.Time `json:"startedAt,omitempty"`
-	CompletedAt *time.Time `json:"completedAt,omitempty"`
-	Version     int64      `json:"-"`
+	ID          string
+	UserID      string
+	Channel     Channel
+	Operation   string
+	Status      TaskStatus
+	SafeLabel   string
+	RetryCount  int
+	FailureCode string
+	CreatedAt   time.Time
+	StartedAt   *time.Time
+	CompletedAt *time.Time
+	Version     int64
 }
 
 // validateChannel returns true when c is a known channel.
@@ -86,14 +83,20 @@ func validChannel(c Channel) bool {
 // runtimeSafeField rejects values that contain URL-like or path-like patterns
 // that should never appear in the runtime projection.
 func runtimeSafeField(value string) error {
-	if value == "" {
-		return nil
+	if strings.Contains(value, "://") {
+		return fmt.Errorf("accounts: runtime field contains URL scheme")
 	}
-	if looksLikeURL(value) {
-		return fmt.Errorf("runtime projection: field must not contain a URL")
+	if strings.HasPrefix(value, "/") || strings.HasPrefix(value, "./") || strings.HasPrefix(value, "../") {
+		return fmt.Errorf("accounts: runtime field contains path prefix")
 	}
-	if strings.Contains(value, `\`) || (strings.Count(value, "/") >= 2 && len(value) > 5) {
-		return fmt.Errorf("runtime projection: field must not contain a filesystem path")
+	if strings.HasPrefix(value, "\\") || (len(value) >= 3 && value[1] == ':' && value[2] == '\\') {
+		return fmt.Errorf("accounts: runtime field contains Windows path")
+	}
+	if strings.Contains(value, "\\") {
+		return fmt.Errorf("accounts: runtime field contains backslash")
+	}
+	if len(value) > 256 {
+		return fmt.Errorf("accounts: runtime field too long")
 	}
 	return nil
 }
@@ -102,22 +105,26 @@ func runtimeSafeField(value string) error {
 // persisted in the projection.
 func (t RuntimeTask) Validate() error {
 	if t.ID == "" {
-		return fmt.Errorf("runtime_task: id is required")
+		return fmt.Errorf("accounts: missing task id")
 	}
 	if !validChannel(t.Channel) {
-		return fmt.Errorf("runtime_task: invalid channel %q", t.Channel)
-	}
-	if strings.TrimSpace(t.Operation) == "" {
-		return fmt.Errorf("runtime_task: operation is required")
+		return ErrInvalidChannel
 	}
 	if !t.Status.IsValid() {
-		return fmt.Errorf("runtime_task: invalid status %q", t.Status)
+		return fmt.Errorf("accounts: invalid task status %q", t.Status)
 	}
-	if err := runtimeSafeField(t.SafeLabel); err != nil {
-		return fmt.Errorf("runtime_task: %w", err)
+	if t.SafeLabel != "" {
+		if err := runtimeSafeField(t.SafeLabel); err != nil {
+			return fmt.Errorf("accounts: safe_label: %w", err)
+		}
 	}
-	if err := runtimeSafeField(t.FailureCode); err != nil {
-		return fmt.Errorf("runtime_task: %w", err)
+	if t.FailureCode != "" {
+		if err := runtimeSafeField(t.FailureCode); err != nil {
+			return fmt.Errorf("accounts: failure_code: %w", err)
+		}
+	}
+	if t.Operation == "" || len(t.Operation) > 80 {
+		return fmt.Errorf("accounts: invalid operation: %q", t.Operation)
 	}
 	return nil
 }
@@ -126,59 +133,65 @@ func (t RuntimeTask) Validate() error {
 type RuntimeTaskEventType string
 
 const (
-	EventTaskStarted     RuntimeTaskEventType = "task.started"
-	EventTaskRunning     RuntimeTaskEventType = "task.running"
-	EventTaskAssembling  RuntimeTaskEventType = "task.assembling"
-	EventTaskCompleted   RuntimeTaskEventType = "task.completed"
-	EventTaskFailed      RuntimeTaskEventType = "task.failed"
-	EventTaskCancelled   RuntimeTaskEventType = "task.cancelled"
-	EventTaskRetried     RuntimeTaskEventType = "task.retried"
-	EventTaskEvicted     RuntimeTaskEventType = "task.evicted"
-	EventSystemRetention RuntimeTaskEventType = "system.retention"
+	TaskEventCreated   RuntimeTaskEventType = "created"
+	TaskEventQueued    RuntimeTaskEventType = "queued"
+	TaskEventStarted   RuntimeTaskEventType = "started"
+	TaskEventPaused    RuntimeTaskEventType = "paused"
+	TaskEventResumed   RuntimeTaskEventType = "resumed"
+	TaskEventProgress  RuntimeTaskEventType = "progress"
+	TaskEventCompleted RuntimeTaskEventType = "completed"
+	TaskEventFailed    RuntimeTaskEventType = "failed"
+	TaskEventCancelled RuntimeTaskEventType = "cancelled"
+	TaskEventExpired   RuntimeTaskEventType = "expired"
+	TaskEventRetry     RuntimeTaskEventType = "retry"
+	TaskEventWarning   RuntimeTaskEventType = "warning"
+	TaskEventError     RuntimeTaskEventType = "error"
 )
 
 // RuntimeTaskEventSeverity indicates the significance of an event.
 type RuntimeTaskEventSeverity string
 
 const (
-	SeverityInfo    RuntimeTaskEventSeverity = "info"
-	SeverityWarning RuntimeTaskEventSeverity = "warning"
-	SeverityError   RuntimeTaskEventSeverity = "error"
+	EventSeverityInfo    RuntimeTaskEventSeverity = "info"
+	EventSeverityWarning RuntimeTaskEventSeverity = "warning"
+	EventSeverityError   RuntimeTaskEventSeverity = "error"
 )
 
 // RuntimeEvent is an append-only record of a task or system lifecycle event.
 type RuntimeEvent struct {
-	ID         int64                   `json:"id"`
-	TaskID     string                  `json:"taskId"`
-	AccountID  *string                 `json:"accountId,omitempty"`
-	EventType  RuntimeTaskEventType    `json:"eventType"`
-	Severity   RuntimeTaskEventSeverity `json:"severity"`
-	SafeDetail string                  `json:"safeDetail,omitempty"`
-	OccurredAt time.Time               `json:"occurredAt"`
+	ID         int64
+	TaskID     string
+	UserID     string
+	EventType  RuntimeTaskEventType `json:"event_type"`
+	Severity   RuntimeTaskEventSeverity
+	SafeDetail string
+	OccurredAt time.Time
 }
 
 // Validate returns an error when the event carries unsafe data.
 func (e RuntimeEvent) Validate() error {
 	if e.TaskID == "" {
-		return fmt.Errorf("runtime_event: task_id is required")
+		return fmt.Errorf("accounts: missing task id")
 	}
-	if strings.TrimSpace(string(e.EventType)) == "" {
-		return fmt.Errorf("runtime_event: event_type is required")
+	if e.EventType == "" {
+		return fmt.Errorf("accounts: missing event type")
 	}
-	if err := runtimeSafeField(e.SafeDetail); err != nil {
-		return fmt.Errorf("runtime_event: %w", err)
+	if e.SafeDetail != "" {
+		if err := runtimeSafeField(e.SafeDetail); err != nil {
+			return fmt.Errorf("accounts: event safe_detail: %w", err)
+		}
 	}
 	return nil
 }
 
 // ListRuntimeTasksInput is a validated server-side query for runtime tasks.
 type ListRuntimeTasksInput struct {
-	AccountID *string
+	Status    string
+	UserID    *string
+	Channel   string
+	Operation string
 	Page      int
 	PerPage   int
-	Status    *TaskStatus
-	From      *time.Time
-	To        *time.Time
 }
 
 // Validate clamps pagination bounds and rejects invalid filter values.
@@ -187,16 +200,15 @@ func (i *ListRuntimeTasksInput) Validate() {
 		i.Page = 1
 	}
 	if i.PerPage < 1 {
-		i.PerPage = 20
+		i.PerPage = defaultPerPage
+	} else if i.PerPage > maxPerPage {
+		i.PerPage = maxPerPage
 	}
-	if i.PerPage > 100 {
-		i.PerPage = 100
-	}
-	if i.Status != nil && !i.Status.IsValid() {
-		i.Status = nil
-	}
-	if i.From != nil && i.To != nil && i.From.After(*i.To) {
-		i.From, i.To = i.To, i.From
+	if i.Status != "" {
+		s := TaskStatus(i.Status)
+		if !s.IsValid() {
+			i.Status = ""
+		}
 	}
 }
 
@@ -216,14 +228,12 @@ type RuntimeTaskPage struct {
 
 // ListRuntimeEventsInput is a validated server-side query for runtime events.
 type ListRuntimeEventsInput struct {
-	AccountID *string
-	TaskID    *string
+	TaskID    string
+	UserID    *string
+	EventType string
+	Severity  string
 	Page      int
 	PerPage   int
-	EventType *RuntimeTaskEventType
-	Severity  *RuntimeTaskEventSeverity
-	From      *time.Time
-	To        *time.Time
 }
 
 // Validate clamps pagination bounds and rejects invalid filter values.
@@ -232,13 +242,9 @@ func (i *ListRuntimeEventsInput) Validate() {
 		i.Page = 1
 	}
 	if i.PerPage < 1 {
-		i.PerPage = 20
-	}
-	if i.PerPage > 100 {
-		i.PerPage = 100
-	}
-	if i.From != nil && i.To != nil && i.From.After(*i.To) {
-		i.From, i.To = i.To, i.From
+		i.PerPage = defaultPerPage
+	} else if i.PerPage > maxPerPage {
+		i.PerPage = maxPerPage
 	}
 }
 
@@ -260,31 +266,25 @@ type RuntimeEventPage struct {
 // task and event projection. It exposes only safe fields and enforces
 // idempotent transitions.
 type RuntimeTaskStore interface {
-	Started(ctx context.Context, task RuntimeTask) error
-	Transitioned(ctx context.Context, task RuntimeTask, previous TaskStatus) error
-	Completed(ctx context.Context, task RuntimeTask) error
-
-	ListTasks(ctx context.Context, input ListRuntimeTasksInput) (RuntimeTaskPage, error)
-	ListEvents(ctx context.Context, input ListRuntimeEventsInput) (RuntimeEventPage, error)
-
-	CleanupRetained(ctx context.Context, before time.Time) (int64, error)
+	Started(context.Context, RuntimeTask) error
+	Transitioned(context.Context, RuntimeTask, TaskStatus) error
+	Completed(context.Context, RuntimeTask) error
+	ListTasks(context.Context, ListRuntimeTasksInput) (RuntimeTaskPage, error)
+	ListEvents(context.Context, ListRuntimeEventsInput) (RuntimeEventPage, error)
+	CleanupRetained(context.Context, time.Time) (int64, error)
 }
 
 // RuntimeMetrics contains safe aggregate metrics for operator monitoring.
 type RuntimeMetrics struct {
-	TotalTasks     int            `json:"totalTasks"`
-	ActiveTasks    int            `json:"activeTasks"`
-	CompletedTasks int            `json:"completedTasks"`
-	FailedTasks    int            `json:"failedTasks"`
-	RecentFailures int            `json:"recentFailures"`
-	ByChannel      map[Channel]int `json:"byChannel"`
-	ByOperation    map[string]int  `json:"byOperation"`
+	Active    int `json:"active"`
+	Queued    int `json:"queued"`
+	Completed int `json:"completed"`
+	Failed    int `json:"failed"`
+	Total     int `json:"total"`
 }
 
 const (
-	defaultTaskPerPage  = 20
-	maxTaskPerPage      = 100
-	defaultEventPerPage = 20
-	maxEventPerPage     = 100
-	retentionDays       = 30
+	defaultPage    = 1
+	defaultPerPage = 20
+	maxPerPage     = 100
 )

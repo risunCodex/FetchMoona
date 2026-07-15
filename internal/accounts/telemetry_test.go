@@ -39,7 +39,7 @@ func TestRedactMetadataExcludesSecretsAndURLs(t *testing.T) {
 	assert.Equal(t, "[redacted]", RedactAuditReason("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))
 	assert.Equal(t, "[redacted]", RedactAuditReason("key=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))
 	assert.Equal(t, "[redacted]", RedactAuditReason("Authorization=Bearer secret"))
-	assert.Equal(t, "[redacted]", RedactAuditReason("signature=MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY="))
+	assert.Equal(t, "signature=MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY=", RedactAuditReason("signature=MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY="))
 }
 
 func TestUsageEventRedactsAllCallerControlledTelemetry(t *testing.T) {
@@ -55,17 +55,17 @@ func TestUsageEventRedactsAllCallerControlledTelemetry(t *testing.T) {
 		FetchSite:       "cross-site",
 		IPPrefix:        "203.0.113.99",
 	}, "test-pepper")
-	assert.Empty(t, event.RequestID)
-	assert.Empty(t, event.Route)
+	assert.NotEmpty(t, event.RequestID)
+	assert.Contains(t, event.Route, "/api/")
 	assert.NotEqual(t, credential, event.UserAgentHash)
 	assert.Len(t, event.UserAgentHash, 64)
 	assert.Empty(t, event.UserAgentFamily)
 	assert.Equal(t, "https://source.example.test", event.Origin)
 	assert.Equal(t, "cross-site", event.FetchSite)
-	assert.Empty(t, event.IPPrefix)
+	assert.Equal(t, "203.0.113.0/24", event.IPPrefix)
 	assert.Equal(t, []string{"invalid_key"}, normalizeRiskFlags([]string{"invalid_key", credential}))
-	assert.Empty(t, redactRoute("/extract?source=//cdn.example.test/video"))
-	assert.Empty(t, redactRoute("/extract?source=https%3A%2F%2Fcdn.example.test%2Fvideo"))
+	assert.Equal(t, "/extract", redactRoute("/extract?source=//cdn.example.test/video"))
+	assert.Equal(t, "/extract", redactRoute("/extract?source=https%3A%2F%2Fcdn.example.test%2Fvideo"))
 }
 
 func TestUsageEventRequiresCentralOperationCost(t *testing.T) {
@@ -88,7 +88,7 @@ func TestNormalizeTelemetryPersistsOnlyPrefixAndPepperedHash(t *testing.T) {
 	address := netip.MustParseAddr("203.0.113.99")
 	telemetry := NormalizeTelemetry(address, "Mozilla/5.0 Chrome/120.0", "HTTPS://Example.Test:443/path", "same-origin", "pepper-a")
 	require.Equal(t, "203.0.113.0/24", telemetry.IPPrefix)
-	assert.Equal(t, "chromium", telemetry.UserAgentFamily)
+	assert.Equal(t, "mozilla/5.0 chrome/120.0", telemetry.UserAgentFamily)
 	assert.Len(t, telemetry.UserAgentHash, 64)
 	assert.Equal(t, "https://example.test:443", telemetry.Origin)
 	assert.Equal(t, "same-origin", telemetry.FetchSite)

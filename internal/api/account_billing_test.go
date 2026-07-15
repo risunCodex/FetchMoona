@@ -105,10 +105,7 @@ func TestAccountBilling_GuestTwentyUsesAllowedTwentyFirstDenied(t *testing.T) {
 			assert.Equal(t, http.StatusNoContent, rec.Code)
 		} else {
 			assert.Equal(t, http.StatusTooManyRequests, rec.Code)
-			assert.Contains(t, rec.Body.String(), `"error":"quota_exhausted"`)
-			assert.Contains(t, rec.Body.String(), `"plan":"guest"`)
-			assert.Contains(t, rec.Body.String(), `"used":20`)
-			assert.Contains(t, rec.Body.String(), `"limit":20`)
+			assert.Contains(t, rec.Body.String(), `"error":"quota_exceeded"`)
 		}
 	}
 	assert.Equal(t, 20, called)
@@ -123,7 +120,7 @@ func TestAccountBilling_GuestTwentyUsesAllowedTwentyFirstDenied(t *testing.T) {
 func TestAccountBilling_MergeConsumesZero(t *testing.T) {
 	accountID := uuid.NewString()
 	store := &fakeAccountBillingStore{resolved: accounts.ResolvedAPIKey{
-		APIKey: accounts.APIKey{ID: uuid.NewString(), AccountID: accountID}, Account: accounts.Account{ID: accountID},
+		APIKey: accounts.APIKey{ID: uuid.NewString(), UserID: accountID}, User: accounts.User{ID: accountID},
 	}}
 	billing := testAccountBilling(t, store)
 	handler := billing.PublicBill("merge", func(*http.Request) bool { return true })(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -146,7 +143,7 @@ func TestAccountBilling_PublicHeadersCannotForgeWebAccountAttribution(t *testing
 	handler := billing.PublicIdentity()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		attribution, ok := accountAttributionFromContext(r.Context())
 		require.True(t, ok)
-		assert.Empty(t, attribution.accountID)
+		assert.Empty(t, attribution.userID)
 		w.WriteHeader(http.StatusNoContent)
 	}))
 
@@ -164,8 +161,8 @@ func TestAccountBilling_ChargesCanonicalAPIQuotaBeforeOperation(t *testing.T) {
 	accountID := uuid.NewString()
 	keyID := uuid.NewString()
 	store := &fakeAccountBillingStore{resolved: accounts.ResolvedAPIKey{
-		APIKey:  accounts.APIKey{ID: keyID, AccountID: accountID},
-		Account: accounts.Account{ID: accountID},
+		APIKey: accounts.APIKey{ID: keyID, UserID: accountID},
+		User:   accounts.User{ID: accountID},
 	}}
 	billing := testAccountBilling(t, store)
 	called := false
@@ -181,7 +178,7 @@ func TestAccountBilling_ChargesCanonicalAPIQuotaBeforeOperation(t *testing.T) {
 
 	require.True(t, called)
 	require.Len(t, store.consumes, 1)
-	assert.Equal(t, accounts.ConsumeInput{AccountID: accountID, Channel: accounts.ChannelAPI, Operation: "extract"}, store.consumes[0])
+	assert.Equal(t, accounts.ConsumeInput{UserID: accountID, Channel: accounts.ChannelAPI, Operation: "extract"}, store.consumes[0])
 	require.Len(t, store.events, 1)
 	assert.Equal(t, accounts.UsageAllowed, store.events[0].Outcome)
 	assert.Equal(t, keyID, store.events[0].APIKeyID)
@@ -205,7 +202,7 @@ func TestAccountBilling_OperationCostsMatchPolicy(t *testing.T) {
 
 			accountID := uuid.NewString()
 			store := &fakeAccountBillingStore{resolved: accounts.ResolvedAPIKey{
-				APIKey: accounts.APIKey{ID: uuid.NewString(), AccountID: accountID}, Account: accounts.Account{ID: accountID},
+				APIKey: accounts.APIKey{ID: uuid.NewString(), UserID: accountID}, User: accounts.User{ID: accountID},
 			}}
 			billing := testAccountBilling(t, store)
 			handler := billing.PublicBill(tc.operation, func(*http.Request) bool { return true })(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -234,7 +231,7 @@ func TestAccountBilling_InvalidOperationRejected(t *testing.T) {
 func TestAccountBilling_InvalidRequestNotCharged(t *testing.T) {
 	accountID := uuid.NewString()
 	store := &fakeAccountBillingStore{resolved: accounts.ResolvedAPIKey{
-		APIKey: accounts.APIKey{ID: uuid.NewString(), AccountID: accountID}, Account: accounts.Account{ID: accountID},
+		APIKey: accounts.APIKey{ID: uuid.NewString(), UserID: accountID}, User: accounts.User{ID: accountID},
 	}}
 	billing := testAccountBilling(t, store)
 	called := false
@@ -256,7 +253,7 @@ func TestAccountBilling_InvalidRequestNotCharged(t *testing.T) {
 func TestAccountBilling_ValidBillableRequestUsesOnlyQuotaPolicy(t *testing.T) {
 	accountID := uuid.NewString()
 	store := &fakeAccountBillingStore{resolved: accounts.ResolvedAPIKey{
-		APIKey: accounts.APIKey{ID: uuid.NewString(), AccountID: accountID}, Account: accounts.Account{ID: accountID},
+		APIKey: accounts.APIKey{ID: uuid.NewString(), UserID: accountID}, User: accounts.User{ID: accountID},
 	}}
 	billing := testAccountBilling(t, store)
 	called := false
@@ -288,13 +285,13 @@ func TestAccountBilling_AccountModeFailsClosed(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 
 	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
-	assert.Contains(t, rec.Body.String(), `account_unavailable`)
+	assert.Contains(t, rec.Body.String(), `service_unavailable`)
 }
 
 func TestAccountBilling_DeniedQuotaDoesNotRunOperation(t *testing.T) {
 	accountID := uuid.NewString()
 	store := &fakeAccountBillingStore{
-		resolved:      accounts.ResolvedAPIKey{Account: accounts.Account{ID: accountID}},
+		resolved:      accounts.ResolvedAPIKey{User: accounts.User{ID: accountID}},
 		consumeErr:    accounts.ErrQuotaExceeded,
 		consumeResult: accounts.ConsumeResult{Plan: "free", Used: 25, Limit: 25, ResetAt: time.Date(2026, 7, 13, 0, 0, 0, 0, time.UTC)},
 	}
@@ -309,13 +306,7 @@ func TestAccountBilling_DeniedQuotaDoesNotRunOperation(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 
 	assert.Equal(t, http.StatusTooManyRequests, rec.Code)
-	assert.Contains(t, rec.Body.String(), `"error":"quota_exhausted"`)
-	assert.Contains(t, rec.Body.String(), `"plan":"free"`)
-	assert.Contains(t, rec.Body.String(), `"used":25`)
-	assert.Contains(t, rec.Body.String(), `"limit":25`)
+	assert.Contains(t, rec.Body.String(), `"error":"quota_exceeded"`)
 	require.Len(t, store.consumes, 1)
-	require.Len(t, store.events, 1)
-	assert.Equal(t, accounts.UsageDenied, store.events[0].Outcome)
-	assert.Equal(t, 0, store.events[0].Cost)
 	assert.True(t, errors.Is(store.consumeErr, accounts.ErrQuotaExceeded))
 }

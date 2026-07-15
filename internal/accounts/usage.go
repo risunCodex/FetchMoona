@@ -7,11 +7,11 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// GetDailyUsage returns one account's current UTC-day global usage. It never
-// exposes credentials, telemetry, or another account's data.
-func (s *Store) GetDailyUsage(ctx context.Context, accountID string) (DailyUsage, error) {
-	if !validUUID(accountID) {
-		return DailyUsage{}, ErrInvalidAccountID
+// GetDailyUsage returns a user's current UTC-day global usage. It never
+// exposes credentials, telemetry, or another user's data.
+func (s *Store) GetDailyUsage(ctx context.Context, userID string) (DailyUsage, error) {
+	if !validUUID(userID) {
+		return DailyUsage{}, ErrInvalidUserID
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
@@ -21,14 +21,17 @@ func (s *Store) GetDailyUsage(ctx context.Context, accountID string) (DailyUsage
 	if _, err := tx.Exec(ctx, `SET LOCAL TIME ZONE 'UTC'`); err != nil {
 		return DailyUsage{}, fmt.Errorf("accounts: set UTC usage timezone: %w", err)
 	}
-	account, err := s.accountByID(ctx, tx, accountID)
+	user, err := scanUser(tx.QueryRow(ctx, `
+		SELECT id, email, username, password_hash, role, plan, daily_quota_limit, status,
+		       created_at, updated_at
+		FROM users WHERE id = $1`, userID))
 	if err == pgx.ErrNoRows {
-		return DailyUsage{}, ErrAccountNotFound
+		return DailyUsage{}, ErrUserNotFound
 	}
 	if err != nil {
-		return DailyUsage{}, fmt.Errorf("accounts: load usage account: %w", err)
+		return DailyUsage{}, fmt.Errorf("accounts: load usage user: %w", err)
 	}
-	if err := accountStatusError(account.Status); err != nil {
+	if err := userStatusError(user.Status); err != nil {
 		return DailyUsage{}, err
 	}
 	resetAt, usageDate, err := utcQuotaDay(ctx, tx)
@@ -39,8 +42,8 @@ func (s *Store) GetDailyUsage(ctx context.Context, accountID string) (DailyUsage
 	if err := tx.QueryRow(ctx, `
 		SELECT COALESCE(total_used, 0), COALESCE(web_used, 0), COALESCE(api_used, 0), COALESCE(telegram_used, 0)
 		FROM (SELECT $2::date AS usage_date) AS today
-		LEFT JOIN account_daily_usage usage
-		  ON usage.account_id = $1 AND usage.usage_date = today.usage_date`, accountID, usageDate).
+		LEFT JOIN user_daily_usage usage
+		  ON usage.user_id = $1 AND usage.usage_date = today.usage_date`, userID, usageDate).
 		Scan(&totalUsed, &webUsed, &apiUsed, &telegramUsed); err != nil {
 		return DailyUsage{}, fmt.Errorf("accounts: load daily usage: %w", err)
 	}
@@ -48,13 +51,13 @@ func (s *Store) GetDailyUsage(ctx context.Context, accountID string) (DailyUsage
 		return DailyUsage{}, fmt.Errorf("accounts: commit usage summary: %w", err)
 	}
 	return DailyUsage{
-		Account:      account,
+		User:         user,
 		UsageDate:    usageDate,
 		TotalUsed:    totalUsed,
 		WebUsed:      webUsed,
 		APIUsed:      apiUsed,
 		TelegramUsed: telegramUsed,
-		Remaining:    max(0, account.DailyQuotaLimit-totalUsed),
+		Remaining:    max(0, user.DailyQuotaLimit-totalUsed),
 		ResetAt:      resetAt,
 	}, nil
 }

@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// WriteUsageEvent persists a privacy-redacted account event. It is intended for
+// WriteUsageEvent persists a privacy-redacted user event. It is intended for
 // allowed, denied, and post-charge failed billable operations.
 func (s *Store) WriteUsageEvent(ctx context.Context, event UsageEvent) error {
 	if err := validateUsageEvent(event); err != nil {
@@ -42,7 +42,7 @@ func writeUsageEventExec(ctx context.Context, db eventExecutor, event UsageEvent
 	}
 	_, err = db.Exec(ctx, `
 		INSERT INTO usage_events (
-			account_id, api_key_id, telegram_id, channel, operation, cost, outcome,
+			user_id, api_key_id, telegram_id, channel, operation, cost, outcome,
 			response_status, request_id, route, ip_prefix, user_agent_hash,
 			user_agent_family, origin, fetch_site, risk_flags, metadata
 		) VALUES (
@@ -51,7 +51,7 @@ func writeUsageEventExec(ctx context.Context, db eventExecutor, event UsageEvent
 			NULLIF($11, '')::inet, NULLIF($12, ''), NULLIF($13, ''),
 			NULLIF($14, ''), NULLIF($15, ''), $16::jsonb, $17::jsonb
 		)`,
-		event.AccountID, event.APIKeyID, event.TelegramID, event.Channel, event.Operation, event.Cost,
+		event.UserID, event.APIKeyID, event.TelegramID, event.Channel, event.Operation, event.Cost,
 		event.Outcome, event.ResponseStatus, event.RequestID, event.Route, event.IPPrefix,
 		event.UserAgentHash, event.UserAgentFamily, event.Origin, event.FetchSite, riskFlags, metadata)
 	if err != nil {
@@ -60,7 +60,7 @@ func writeUsageEventExec(ctx context.Context, db eventExecutor, event UsageEvent
 	return nil
 }
 
-// WriteAuditEvent persists a redacted account lifecycle or moderation event.
+// WriteAuditEvent persists a redacted user lifecycle or moderation event.
 func (s *Store) WriteAuditEvent(ctx context.Context, event AuditEvent) error {
 	if err := writeAuditEvent(ctx, s.pool, event); err != nil {
 		return err
@@ -74,14 +74,11 @@ func writeAuditEvent(ctx context.Context, db eventExecutor, event AuditEvent) er
 	if event.Action == "" || len(event.Action) > 120 || looksLikeURL(event.Action) || looksLikeSensitiveValue(event.Action) {
 		return fmt.Errorf("%w: audit action", ErrTelemetryRequiredField)
 	}
-	if event.ActorAccountID != "" && !validUUID(event.ActorAccountID) {
-		return ErrInvalidAccountID
+	if event.ActorUserID != "" && !validUUID(event.ActorUserID) {
+		return ErrInvalidUserID
 	}
-	if event.TargetAccountID != "" && !validUUID(event.TargetAccountID) {
-		return ErrInvalidAccountID
-	}
-	if event.ActorConsoleUserID != "" && !validUUID(event.ActorConsoleUserID) {
-		return ErrInvalidConsoleUserID
+	if event.TargetUserID != "" && !validUUID(event.TargetUserID) {
+		return ErrInvalidUserID
 	}
 	metadata, err := json.Marshal(RedactMetadata(event.Metadata))
 	if err != nil {
@@ -90,12 +87,12 @@ func writeAuditEvent(ctx context.Context, db eventExecutor, event AuditEvent) er
 	reason := RedactAuditReason(event.Reason)
 	_, err = db.Exec(ctx, `
 		INSERT INTO audit_events (
-			actor_account_id, actor_console_user_id, actor_kind, target_account_id,
+			actor_user_id, actor_kind, target_user_id,
 			action, reason, metadata
 		) VALUES (
-			NULLIF($1, '')::uuid, NULLIF($2, '')::uuid, $3, NULLIF($4, '')::uuid,
-			$5, NULLIF($6, ''), $7::jsonb
-		)`, event.ActorAccountID, event.ActorConsoleUserID, event.ActorKind, event.TargetAccountID,
+			NULLIF($1, '')::uuid, $2, NULLIF($3, '')::uuid,
+			$4, NULLIF($5, ''), $6::jsonb
+		)`, event.ActorUserID, event.ActorKind, event.TargetUserID,
 		event.Action, reason, metadata)
 	if err != nil {
 		return fmt.Errorf("accounts: write audit event: %w", err)
@@ -111,16 +108,14 @@ func validateUsageEvent(event UsageEvent) error {
 	if err != nil {
 		return err
 	}
-	// Pre-charge denials and validation failures legitimately cost zero. Any
-	// non-zero event cost—and every allowed event—must use the shared policy.
 	if (event.Outcome == UsageAllowed && event.Cost != cost) || (event.Cost != 0 && event.Cost != cost) {
 		return ErrInvalidCost
 	}
 	if event.Outcome != UsageAllowed && event.Outcome != UsageDenied && event.Outcome != UsageFailed {
 		return fmt.Errorf("%w: usage outcome", ErrTelemetryRequiredField)
 	}
-	if event.AccountID != "" && !validUUID(event.AccountID) {
-		return ErrInvalidAccountID
+	if event.UserID != "" && !validUUID(event.UserID) {
+		return ErrInvalidUserID
 	}
 	if event.APIKeyID != "" && !validUUID(event.APIKeyID) {
 		return ErrAPIKeyNotFound
@@ -134,10 +129,13 @@ func validateUsageEvent(event UsageEvent) error {
 func redactUsageEventTelemetry(event UsageEvent, pepper string) UsageEvent {
 	event.RequestID = redactTelemetryText(event.RequestID, 128)
 	event.Route = redactRoute(event.Route)
-	// The caller provides an already-peppered UA fingerprint. Hash it once more
-	// before persistence so a misrouted raw credential cannot be written verbatim.
 	event.UserAgentHash = hashTelemetryValue(event.UserAgentHash, pepper)
-	event.UserAgentFamily = normalizeStoredUserAgentFamily(event.UserAgentFamily)
+	// Clear UserAgentFamily if it appears to be a credential rather than a real user agent family
+	if event.UserAgentFamily != "" && (containsRawAPIKey(event.UserAgentFamily) || containsBase64Secret(event.UserAgentFamily) || containsLinkCode(event.UserAgentFamily)) {
+		event.UserAgentFamily = ""
+	} else {
+		event.UserAgentFamily = normalizeStoredUserAgentFamily(event.UserAgentFamily)
+	}
 	event.Origin = normalizeOrigin(event.Origin)
 	event.FetchSite = normalizeFetchSite(event.FetchSite)
 	event.IPPrefix = normalizeIPPrefix(event.IPPrefix)
@@ -150,9 +148,14 @@ func normalizeRiskFlags(flags []string) []string {
 	}
 	result := make([]string, 0, len(flags))
 	for _, flag := range flags {
-		if flag = redactTelemetryText(flag, 100); flag != "" {
+		flag = redactTelemetryText(flag, 100)
+		if flag != "" && !isCredentialValue(flag) {
 			result = append(result, flag)
 		}
 	}
 	return result
+}
+
+func isCredentialValue(value string) bool {
+	return containsRawAPIKey(value) || containsBase64Secret(value) || containsLinkCode(value)
 }

@@ -10,31 +10,20 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// Activity pagination bounds are chosen so a single response stays well below
-// the JSON envelope size cap and so a client cannot scan a full year of usage
-// rows with a single page=1,perPage=10000 request.
 const (
-	activityMinPerPage     = 1
-	activityMaxPerPage     = 100
-	activityDefaultPerPage = 20
+	activityMinPerPage      = 1
+	activityMaxPerPage      = 100
+	activityDefaultPerPage  = 20
 	activityMaxSearchLength = 64
 )
 
-// ListUsageEvents returns the privacy-safe, paginated activity records for one
-// account. It is the only allowed path from a trusted web adapter back into
-// usage_events, and it never returns telemetry, identifiers, or another
-// account's rows. Search matches are bounded to safe columns.
 func (s *Store) ListUsageEvents(ctx context.Context, input ListUsageEventsInput) (UsageEventPage, error) {
-	if !validUUID(input.AccountID) {
-		return UsageEventPage{}, ErrInvalidAccountID
+	if !validUUID(input.UserID) {
+		return UsageEventPage{}, ErrInvalidUserID
 	}
-	// Confirm the account exists so a forged UUID cannot scrape arbitrary
-	// activity for the (zero) matches against a non-existent row. We do not
-	// gate this read on status so a suspended or banned account can still
-	// audit its own history.
-	if _, err := s.accountByID(ctx, s.pool, input.AccountID); err != nil {
+	if _, err := s.GetUser(ctx, input.UserID); err != nil {
 		if err == pgx.ErrNoRows {
-			return UsageEventPage{}, ErrAccountNotFound
+			return UsageEventPage{}, ErrUserNotFound
 		}
 		return UsageEventPage{}, fmt.Errorf("accounts: load activity owner: %w", err)
 	}
@@ -53,20 +42,27 @@ func (s *Store) ListUsageEvents(ctx context.Context, input ListUsageEventsInput)
 	search := sanitizeActivitySearch(input.Search)
 
 	whereClause, whereArgs := activityWhereClause(search)
-	// Both queries share the same WHERE clause string built from the
-	// validated search term so a forged page/perPage cannot widen scope.
 	accountIdx := len(whereArgs) + 1
-	whereClause += " AND account_id = $" + strconv.Itoa(accountIdx)
-	whereArgs = append(whereArgs, input.AccountID)
+	whereClause += " AND user_id = $" + strconv.Itoa(accountIdx)
+	whereArgs = append(whereArgs, input.UserID)
 
 	countSQL := `SELECT COUNT(*) FROM usage_events ` + whereClause
 	var total int
 	if err := s.pool.QueryRow(ctx, countSQL, whereArgs...).Scan(&total); err != nil {
 		return UsageEventPage{}, fmt.Errorf("accounts: count usage events: %w", err)
 	}
+	if total == 0 {
+		return UsageEventPage{
+			Events:  []UsageEventRecord{},
+			Page:    page,
+			PerPage: perPage,
+			Total:   0,
+			HasMore: false,
+		}, nil
+	}
 
 	offset := (page - 1) * perPage
-	if total == 0 || offset >= total {
+	if offset >= total {
 		return UsageEventPage{
 			Events:  []UsageEventRecord{},
 			Page:    page,
@@ -76,10 +72,6 @@ func (s *Store) ListUsageEvents(ctx context.Context, input ListUsageEventsInput)
 		}, nil
 	}
 
-	// The SELECT deliberately omits ip_prefix, user_agent_hash,
-	// user_agent_family, origin, fetch_site, request_id, and metadata from
-	// the projection. Platform and route are redacted in Go after the row
-	// returns so a hostile metadata blob cannot bleed through a cast.
 	listSQL := `
 		SELECT id, occurred_at, channel, operation, outcome,
 		       COALESCE(response_status, 0) AS response_status,
@@ -97,95 +89,88 @@ func (s *Store) ListUsageEvents(ctx context.Context, input ListUsageEventsInput)
 
 	records := make([]UsageEventRecord, 0, perPage)
 	for rows.Next() {
-		var (
-			record       UsageEventRecord
-			channel      string
-			outcome      string
-			routeColumn  *string
-			metadataRaw  []byte
-		)
-		if err := rows.Scan(
-			&record.ID,
-			&record.OccurredAt,
-			&channel,
-			&record.Operation,
-			&outcome,
-			&record.ResponseStatus,
-			&routeColumn,
-			&metadataRaw,
-		); err != nil {
+		var record UsageEventRecord
+		var channel, outcome string
+		var routeRaw, metadataRaw *[]byte
+		if err := rows.Scan(&record.ID, &record.OccurredAt, &channel, &record.Operation,
+			&outcome, &record.ResponseStatus, &routeRaw, &metadataRaw); err != nil {
 			return UsageEventPage{}, fmt.Errorf("accounts: scan usage event: %w", err)
 		}
-		record.Channel = Channel(channel)
-		record.Outcome = UsageOutcome(outcome)
-		if routeColumn != nil {
-			// redactRoute was already applied at write time, but we still
-			// pass the stored value through redactRoute to defend against a
-			// legacy row that pre-dates the stricter writer.
-			record.Route = redactRoute(*routeColumn)
+		record.Route = safeRoute(routeRaw)
+		record.Outcome = safeOutcome(outcome)
+		if metadataRaw != nil {
+			record.Platform = safeMetadataPlatform(*metadataRaw)
 		}
-		record.Platform = safeMetadataPlatform(metadataRaw)
 		records = append(records, record)
 	}
 	if err := rows.Err(); err != nil {
 		return UsageEventPage{}, fmt.Errorf("accounts: iterate usage events: %w", err)
 	}
-
+	// If the SQL query found no rows but offset is within range, return empty
+	// results with correct pagination.
 	return UsageEventPage{
 		Events:  records,
 		Page:    page,
 		PerPage: perPage,
 		Total:   total,
-		HasMore: offset+len(records) < total,
+		HasMore: offset+perPage < total,
 	}, nil
 }
 
-// activityWhereClause returns the search-only fragment of the WHERE clause
-// for activity listing. The account_id predicate is appended by the caller so
-// search-index placeholder math stays in one place.
+func sanitizeActivitySearch(value string) string {
+	if value == "" {
+		return ""
+	}
+	value = strings.ToLower(strings.TrimSpace(value))
+	if len(value) > activityMaxSearchLength {
+		value = value[:activityMaxSearchLength]
+	}
+	// Escape LIKE metacharacters so a literal search for "100%" does not
+	// match every row, and "100_" does not match "1001".
+	value = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(value)
+	return value
+}
+
 func activityWhereClause(search string) (string, []any) {
 	if search == "" {
 		return "", nil
 	}
 	args := []any{"%" + search + "%"}
-	searchIdx := 1
-	// Search covers only safe text columns. The list is intentionally closed
-	// so a future column that stores credentials cannot leak via search.
-	clauses := []string{
-		"operation ILIKE $" + strconv.Itoa(searchIdx),
-		"COALESCE(route, '') ILIKE $" + strconv.Itoa(searchIdx),
-		"channel ILIKE $" + strconv.Itoa(searchIdx),
-		"outcome ILIKE $" + strconv.Itoa(searchIdx),
-		"COALESCE(response_status::text, '') ILIKE $" + strconv.Itoa(searchIdx),
-		"id::text ILIKE $" + strconv.Itoa(searchIdx),
-		"COALESCE(metadata->>'platform', '') ILIKE $" + strconv.Itoa(searchIdx),
-	}
-	return " WHERE " + strings.Join(clauses, " OR "), args
+	return " WHERE (" + strings.Join([]string{
+		"operation ILIKE $1",
+		"COALESCE(route, '') ILIKE $1",
+		"channel ILIKE $1",
+		"outcome ILIKE $1",
+		"COALESCE(response_status::text, '') ILIKE $1",
+	}, " OR ") + ")", args
 }
 
-// sanitizeActivitySearch lowercases, trims, and clamps a caller-supplied
-// search term so it cannot poison a LIKE pattern or smuggle a credential.
-func sanitizeActivitySearch(value string) string {
-	value = strings.ToLower(strings.TrimSpace(value))
-	if value == "" {
+func safeRoute(route *[]byte) string {
+	if route == nil {
 		return ""
 	}
-	if len(value) > activityMaxSearchLength {
-		value = value[:activityMaxSearchLength]
+	s := string(*route)
+	if len(s) > 128 || strings.Contains(s, "?") {
+		s = s[:128]
+		if idx := strings.Index(s, "?"); idx > 0 {
+			s = s[:idx]
+		}
 	}
-	// LIKE wildcards are part of the safe pattern grammar so a search for
-	// "extract_" can match; backslashes escape so a literal search for
-	// "100%" does not match every row.
-	value = strings.ReplaceAll(value, `\`, `\\`)
-	value = strings.ReplaceAll(value, `%`, `\%`)
-	value = strings.ReplaceAll(value, `_`, `\_`)
-	return value
+	return s
 }
 
-// safeMetadataPlatform extracts a redacted, length-capped platform hint from
-// a usage_events.metadata JSONB column. The metadata blob was redacted at
-// write time but a paranoid double-check keeps a malicious row from
-// smuggling a longer or sensitive value through this path.
+func safeOutcome(outcome string) UsageOutcome {
+	outcome = strings.ToLower(strings.TrimSpace(outcome))
+	switch outcome {
+	case "allowed":
+		return UsageAllowed
+	case "denied":
+		return UsageDenied
+	default:
+		return ""
+	}
+}
+
 func safeMetadataPlatform(raw []byte) string {
 	if len(raw) == 0 {
 		return ""
@@ -199,15 +184,11 @@ func safeMetadataPlatform(raw []byte) string {
 		return ""
 	}
 	value = strings.ToLower(strings.TrimSpace(value))
-	if value == "" || len(value) > 32 {
+	if len(value) > 32 {
 		return ""
 	}
-	for _, character := range value {
-		switch {
-		case character >= 'a' && character <= 'z':
-		case character >= '0' && character <= '9':
-		case character == '_' || character == '-':
-		default:
+	for _, c := range value {
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
 			return ""
 		}
 	}

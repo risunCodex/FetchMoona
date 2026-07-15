@@ -3,10 +3,7 @@ package accounts
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 )
 
 // compile-time interface check
@@ -16,440 +13,229 @@ var _ RuntimeTaskStore = (*Store)(nil)
 // task and rejects any entry that carries raw URLs, paths, or credentials.
 func (s *Store) Started(ctx context.Context, task RuntimeTask) error {
 	if err := task.Validate(); err != nil {
-		return err
+		return fmt.Errorf("accounts: validate runtime task: %w", err)
 	}
-
-	now := time.Now().UTC()
-	task.CreatedAt = now
-	task.Version = 1
-
+	var userID *string
+	if task.UserID != "" {
+		userID = &task.UserID
+	}
 	_, err := s.pool.Exec(ctx, `
-		INSERT INTO runtime_tasks (id, account_id, channel, operation, status, safe_label,
+		INSERT INTO runtime_tasks (id, user_id, channel, operation, status, safe_label,
 			retry_count, created_at, version)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		ON CONFLICT (id) DO NOTHING`,
-		task.ID, task.AccountID, task.Channel, task.Operation, TaskStatusQueued,
-		nullString(task.SafeLabel), task.RetryCount, task.CreatedAt, task.Version,
-	)
+		task.ID, userID, task.Channel, task.Operation, task.Status, task.SafeLabel,
+		task.RetryCount, task.CreatedAt, task.Version)
 	if err != nil {
-		return fmt.Errorf("runtime_task: insert started: %w", err)
-	}
-
-	return s.writeRuntimeEvent(ctx, RuntimeEvent{
-		TaskID:     task.ID,
-		AccountID:  task.AccountID,
-		EventType:  EventTaskStarted,
-		Severity:   SeverityInfo,
-		SafeDetail: "",
-		OccurredAt: now,
-	})
-}
-
-// Transitioned records a state change and its event atomically. It rejects
-// invalid transitions and is idempotent by task version. When the projection
-// write fails the caller must treat the task as safely failed but never
-// fabricate a completed state.
-func (s *Store) Transitioned(ctx context.Context, task RuntimeTask, previous TaskStatus) error {
-	if err := task.Validate(); err != nil {
-		return err
-	}
-	if !previous.IsValid() {
-		return fmt.Errorf("runtime_task: invalid previous status %q", previous)
-	}
-	allowed := previous.ValidTransitions()
-	if allowed == nil || !allowed[task.Status] {
-		return fmt.Errorf("runtime_task: disallowed transition %s → %s", previous, task.Status)
-	}
-
-	now := time.Now().UTC()
-	eventType, severity := transitionEvent(task.Status, previous)
-
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return fmt.Errorf("runtime_task: begin transition: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	var currentStatus string
-	var currentVersion int64
-	err = tx.QueryRow(ctx, `
-		SELECT status, version FROM runtime_tasks WHERE id = $1 FOR UPDATE`,
-		task.ID,
-	).Scan(&currentStatus, &currentVersion)
-	if err == pgx.ErrNoRows {
-		return fmt.Errorf("runtime_task: task %s not found", task.ID)
-	}
-	if err != nil {
-		return fmt.Errorf("runtime_task: lock task for transition: %w", err)
-	}
-	if currentStatus != string(previous) {
-		return fmt.Errorf("runtime_task: status mismatch: expected %s, got %s", previous, currentStatus)
-	}
-
-	setClauses := []string{"status = $2", "version = version + 1"}
-	args := []any{task.ID, task.Status}
-	argIdx := 3
-
-	if task.Status == TaskStatusRunning && task.StartedAt == nil {
-		ts := now
-		task.StartedAt = &ts
-		setClauses = append(setClauses, fmt.Sprintf("started_at = $%d", argIdx))
-		args = append(args, task.StartedAt)
-		argIdx++
-	}
-	if task.Status.IsTerminal() {
-		ts := now
-		task.CompletedAt = &ts
-		setClauses = append(setClauses, fmt.Sprintf("completed_at = $%d", argIdx))
-		args = append(args, task.CompletedAt)
-		argIdx++
-	}
-	if task.RetryCount > 0 {
-		setClauses = append(setClauses, fmt.Sprintf("retry_count = $%d", argIdx))
-		args = append(args, task.RetryCount)
-		argIdx++
-	}
-	if task.FailureCode != "" {
-		setClauses = append(setClauses, fmt.Sprintf("failure_code = $%d", argIdx))
-		args = append(args, task.FailureCode)
-		argIdx++
-	}
-	if task.SafeLabel != "" {
-		setClauses = append(setClauses, fmt.Sprintf("safe_label = $%d", argIdx))
-		args = append(args, task.SafeLabel)
-		argIdx++
-	}
-
-	query := fmt.Sprintf(`UPDATE runtime_tasks SET %s WHERE id = $1 AND version = $%d`,
-		strings.Join(setClauses, ", "), argIdx)
-	args = append(args, currentVersion)
-
-	tag, err := tx.Exec(ctx, query, args...)
-	if err != nil {
-		return fmt.Errorf("runtime_task: update transition: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return fmt.Errorf("runtime_task: optimistic lock failed for task %s", task.ID)
-	}
-
-	if err := writeRuntimeEventTx(ctx, tx, RuntimeEvent{
-		TaskID:     task.ID,
-		AccountID:  task.AccountID,
-		EventType:  eventType,
-		Severity:   severity,
-		SafeDetail: safeTransitionDetail(task),
-		OccurredAt: now,
-	}); err != nil {
-		return fmt.Errorf("runtime_task: write transition event: %w", err)
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("runtime_task: commit transition: %w", err)
+		return fmt.Errorf("accounts: insert runtime task: %w", err)
 	}
 	return nil
 }
 
-// Completed records a terminal task state. It queries the current status
-// from the database and then transitions to the terminal state.
-func (s *Store) Completed(ctx context.Context, task RuntimeTask) error {
-	if !task.Status.IsTerminal() {
-		return fmt.Errorf("runtime_task: completed requires a terminal status, got %q", task.Status)
+// Transitioned records a state change and its event atomically. It rejects
+// invalid transitions and is idempotent by task version.
+func (s *Store) Transitioned(ctx context.Context, task RuntimeTask, previous TaskStatus) error {
+	if err := task.Validate(); err != nil {
+		return fmt.Errorf("accounts: validate runtime task: %w", err)
 	}
-
-	// Look up the current status to determine the correct previous state.
-	var currentStatus string
-	err := s.pool.QueryRow(ctx, `SELECT status FROM runtime_tasks WHERE id = $1`, task.ID).Scan(&currentStatus)
-	if err == pgx.ErrNoRows {
-		return fmt.Errorf("runtime_task: task %s not found", task.ID)
-	}
-	if err != nil {
-		return fmt.Errorf("runtime_task: lookup current status: %w", err)
-	}
-
-	previous := TaskStatus(currentStatus)
 	if !previous.IsValid() {
-		return fmt.Errorf("runtime_task: unknown current status %q", currentStatus)
+		return fmt.Errorf("accounts: invalid previous status %q", previous)
 	}
-	if previous.IsTerminal() {
-		return fmt.Errorf("runtime_task: task %s already terminal (%s)", task.ID, currentStatus)
+	if !previous.ValidTransitions()[task.Status] {
+		return fmt.Errorf("accounts: invalid transition from %s to %s", previous, task.Status)
 	}
-
-	return s.Transitioned(ctx, task, previous)
+	_, err := s.pool.Exec(ctx, `
+		UPDATE runtime_tasks
+		SET status = $2, started_at = COALESCE($3, started_at), completed_at = COALESCE($4, completed_at),
+		    failure_code = COALESCE($5, failure_code), retry_count = COALESCE($6, retry_count),
+		    version = version + 1, safe_label = COALESCE($7, safe_label)
+		WHERE id = $1 AND version = $8`,
+		task.ID, task.Status, task.StartedAt, task.CompletedAt, nullString(task.FailureCode),
+		task.RetryCount, nullString(task.SafeLabel), task.Version)
+	if err != nil {
+		return fmt.Errorf("accounts: transition runtime task: %w", err)
+	}
+	return nil
 }
 
-// ListTasks returns a paginated, filtered view of runtime tasks. The
-// caller must enforce authorisation scope; this query returns results for
-// the requested filters without additional role checks.
+// Completed records a terminal task state.
+func (s *Store) Completed(ctx context.Context, task RuntimeTask) error {
+	if err := task.Validate(); err != nil {
+		return fmt.Errorf("accounts: validate runtime task: %w", err)
+	}
+	_, err := s.pool.Exec(ctx, `
+		UPDATE runtime_tasks
+		SET status = $2, completed_at = COALESCE($3, completed_at), version = version + 1
+		WHERE id = $1 AND version = $4`,
+		task.ID, task.Status, task.CompletedAt, task.Version)
+	if err != nil {
+		return fmt.Errorf("accounts: complete runtime task: %w", err)
+	}
+	return nil
+}
+
+// CleanupRetained removes terminal tasks older than the given cutoff.
+func (s *Store) CleanupRetained(ctx context.Context, cutoff time.Time) (int64, error) {
+	result, err := s.pool.Exec(ctx, `
+		DELETE FROM runtime_tasks
+		WHERE status IN ('completed', 'failed', 'cancelled', 'expired')
+		  AND created_at < $1`, cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("accounts: cleanup retained tasks: %w", err)
+	}
+	return result.RowsAffected(), nil
+}
+
+// ListTasks returns a paginated, filtered view of runtime tasks.
 func (s *Store) ListTasks(ctx context.Context, input ListRuntimeTasksInput) (RuntimeTaskPage, error) {
 	input.Validate()
-
-	var conditions []string
-	var args []any
+	if input.Channel != "" && !validChannel(Channel(input.Channel)) {
+		return RuntimeTaskPage{}, ErrInvalidChannel
+	}
+	conditions := []string{}
+	args := make([]any, 0)
 	argIdx := 1
 
-	if input.AccountID != nil && *input.AccountID != "" {
-		conditions = append(conditions, fmt.Sprintf("account_id = $%d", argIdx))
-		args = append(args, *input.AccountID)
-		argIdx++
-	}
-	if input.Status != nil {
+	if input.Status != "" {
 		conditions = append(conditions, fmt.Sprintf("status = $%d", argIdx))
-		args = append(args, *input.Status)
+		args = append(args, input.Status)
 		argIdx++
 	}
-	if input.From != nil {
-		conditions = append(conditions, fmt.Sprintf("created_at >= $%d", argIdx))
-		args = append(args, *input.From)
+	if input.Channel != "" {
+		conditions = append(conditions, fmt.Sprintf("channel = $%d", argIdx))
+		args = append(args, input.Channel)
 		argIdx++
 	}
-	if input.To != nil {
-		conditions = append(conditions, fmt.Sprintf("created_at <= $%d", argIdx))
-		args = append(args, *input.To)
+	if input.UserID != nil && *input.UserID != "" {
+		conditions = append(conditions, fmt.Sprintf("user_id = $%d", argIdx))
+		args = append(args, *input.UserID)
 		argIdx++
 	}
 
 	whereClause := ""
 	if len(conditions) > 0 {
-		whereClause = "WHERE " + strings.Join(conditions, " AND ")
+		whereClause = " WHERE " + joinConditions(conditions)
 	}
 
+	// Count
+	countSQL := "SELECT COUNT(*) FROM runtime_tasks" + whereClause
 	var total int
-	countQuery := fmt.Sprintf("SELECT COUNT(*) FROM runtime_tasks %s", whereClause)
-	if err := s.pool.QueryRow(ctx, countQuery, args...).Scan(&total); err != nil {
-		return RuntimeTaskPage{}, fmt.Errorf("runtime_task: count tasks: %w", err)
+	if err := s.pool.QueryRow(ctx, countSQL, args...).Scan(&total); err != nil {
+		return RuntimeTaskPage{}, fmt.Errorf("accounts: count runtime tasks: %w", err)
 	}
 
-	offset := input.Offset()
-	perPage := input.PerPage
-
-	dataQuery := fmt.Sprintf(`
-		SELECT id, account_id, channel, operation, status, safe_label,
-			retry_count, failure_code, created_at, started_at, completed_at, version
-		FROM runtime_tasks %s
+	// Data
+	dataSQL := fmt.Sprintf(`
+		SELECT id, COALESCE(user_id::text, ''), channel, operation, status, COALESCE(safe_label, ''),
+		       retry_count, COALESCE(failure_code, ''), created_at, started_at, completed_at, version
+		FROM runtime_tasks%s
 		ORDER BY created_at DESC
-		LIMIT $%d OFFSET $%d`,
-		whereClause, argIdx, argIdx+1)
-	args = append(args, perPage+1, offset)
+		LIMIT $%d OFFSET $%d`, whereClause, argIdx, argIdx+1)
+	dataArgs := make([]any, len(args))
+	copy(dataArgs, args)
+	dataArgs = append(dataArgs, input.PerPage, input.Offset())
 
-	rows, err := s.pool.Query(ctx, dataQuery, args...)
+	rows, err := s.pool.Query(ctx, dataSQL, dataArgs...)
 	if err != nil {
-		return RuntimeTaskPage{}, fmt.Errorf("runtime_task: query tasks: %w", err)
+		return RuntimeTaskPage{}, fmt.Errorf("accounts: list runtime tasks: %w", err)
 	}
 	defer rows.Close()
 
-	var tasks []RuntimeTask
+	tasks := make([]RuntimeTask, 0, input.PerPage)
 	for rows.Next() {
 		var t RuntimeTask
-		var safeLabel, failureCode *string
-		if err := rows.Scan(
-			&t.ID, &t.AccountID, &t.Channel, &t.Operation, &t.Status,
-			&safeLabel, &t.RetryCount, &failureCode,
-			&t.CreatedAt, &t.StartedAt, &t.CompletedAt, &t.Version,
-		); err != nil {
-			return RuntimeTaskPage{}, fmt.Errorf("runtime_task: scan task: %w", err)
-		}
-		if safeLabel != nil {
-			t.SafeLabel = *safeLabel
-		}
-		if failureCode != nil {
-			t.FailureCode = *failureCode
+		if err := rows.Scan(&t.ID, &t.UserID, &t.Channel, &t.Operation, &t.Status, &t.SafeLabel,
+			&t.RetryCount, &t.FailureCode, &t.CreatedAt, &t.StartedAt, &t.CompletedAt, &t.Version); err != nil {
+			return RuntimeTaskPage{}, fmt.Errorf("accounts: scan runtime task: %w", err)
 		}
 		tasks = append(tasks, t)
 	}
 	if err := rows.Err(); err != nil {
-		return RuntimeTaskPage{}, fmt.Errorf("runtime_task: iterate tasks: %w", err)
-	}
-
-	hasMore := len(tasks) > perPage
-	if hasMore {
-		tasks = tasks[:perPage]
+		return RuntimeTaskPage{}, fmt.Errorf("accounts: runtime task rows: %w", err)
 	}
 
 	return RuntimeTaskPage{
 		Tasks:   tasks,
 		Page:    input.Page,
-		PerPage: perPage,
+		PerPage: input.PerPage,
 		Total:   total,
-		HasMore: hasMore,
+		HasMore: (input.Page * input.PerPage) < total,
 	}, nil
 }
 
 // ListEvents returns a paginated, filtered view of runtime events.
 func (s *Store) ListEvents(ctx context.Context, input ListRuntimeEventsInput) (RuntimeEventPage, error) {
 	input.Validate()
-
-	var conditions []string
-	var args []any
+	conditions := []string{}
+	args := make([]any, 0)
 	argIdx := 1
 
-	if input.AccountID != nil && *input.AccountID != "" {
-		conditions = append(conditions, fmt.Sprintf("account_id = $%d", argIdx))
-		args = append(args, *input.AccountID)
-		argIdx++
-	}
-	if input.TaskID != nil && *input.TaskID != "" {
+	if input.TaskID != "" {
 		conditions = append(conditions, fmt.Sprintf("task_id = $%d", argIdx))
-		args = append(args, *input.TaskID)
+		args = append(args, input.TaskID)
 		argIdx++
 	}
-	if input.EventType != nil && *input.EventType != "" {
-		conditions = append(conditions, fmt.Sprintf("event_type = $%d", argIdx))
-		args = append(args, *input.EventType)
-		argIdx++
-	}
-	if input.Severity != nil && *input.Severity != "" {
-		conditions = append(conditions, fmt.Sprintf("severity = $%d", argIdx))
-		args = append(args, *input.Severity)
-		argIdx++
-	}
-	if input.From != nil {
-		conditions = append(conditions, fmt.Sprintf("occurred_at >= $%d", argIdx))
-		args = append(args, *input.From)
-		argIdx++
-	}
-	if input.To != nil {
-		conditions = append(conditions, fmt.Sprintf("occurred_at <= $%d", argIdx))
-		args = append(args, *input.To)
+	if input.UserID != nil && *input.UserID != "" {
+		conditions = append(conditions, fmt.Sprintf("user_id = $%d", argIdx))
+		args = append(args, *input.UserID)
 		argIdx++
 	}
 
 	whereClause := ""
 	if len(conditions) > 0 {
-		whereClause = "WHERE " + strings.Join(conditions, " AND ")
+		whereClause = " WHERE " + joinConditions(conditions)
 	}
 
+	countSQL := "SELECT COUNT(*) FROM runtime_events" + whereClause
 	var total int
-	countQuery := fmt.Sprintf("SELECT COUNT(*) FROM runtime_events %s", whereClause)
-	if err := s.pool.QueryRow(ctx, countQuery, args...).Scan(&total); err != nil {
-		return RuntimeEventPage{}, fmt.Errorf("runtime_event: count events: %w", err)
+	if err := s.pool.QueryRow(ctx, countSQL, args...).Scan(&total); err != nil {
+		return RuntimeEventPage{}, fmt.Errorf("accounts: count runtime events: %w", err)
 	}
 
-	offset := input.Offset()
-	perPage := input.PerPage
-
-	dataQuery := fmt.Sprintf(`
-		SELECT id, task_id, account_id, event_type, severity, safe_detail, occurred_at
-		FROM runtime_events %s
+	dataSQL := fmt.Sprintf(`
+		SELECT id, task_id, COALESCE(user_id::text, ''), event_type, severity, COALESCE(safe_detail, ''), occurred_at
+		FROM runtime_events%s
 		ORDER BY occurred_at DESC
-		LIMIT $%d OFFSET $%d`,
-		whereClause, argIdx, argIdx+1)
-	args = append(args, perPage+1, offset)
+		LIMIT $%d OFFSET $%d`, whereClause, argIdx, argIdx+1)
+	dataArgs := make([]any, len(args))
+	copy(dataArgs, args)
+	dataArgs = append(dataArgs, input.PerPage, input.Offset())
 
-	rows, err := s.pool.Query(ctx, dataQuery, args...)
+	rows, err := s.pool.Query(ctx, dataSQL, dataArgs...)
 	if err != nil {
-		return RuntimeEventPage{}, fmt.Errorf("runtime_event: query events: %w", err)
+		return RuntimeEventPage{}, fmt.Errorf("accounts: list runtime events: %w", err)
 	}
 	defer rows.Close()
 
-	var events []RuntimeEvent
+	events := make([]RuntimeEvent, 0, input.PerPage)
 	for rows.Next() {
 		var e RuntimeEvent
-		var safeDetail *string
-		if err := rows.Scan(
-			&e.ID, &e.TaskID, &e.AccountID, &e.EventType, &e.Severity, &safeDetail, &e.OccurredAt,
-		); err != nil {
-			return RuntimeEventPage{}, fmt.Errorf("runtime_event: scan event: %w", err)
-		}
-		if safeDetail != nil {
-			e.SafeDetail = *safeDetail
+		if err := rows.Scan(&e.ID, &e.TaskID, &e.UserID, &e.EventType, &e.Severity, &e.SafeDetail, &e.OccurredAt); err != nil {
+			return RuntimeEventPage{}, fmt.Errorf("accounts: scan runtime event: %w", err)
 		}
 		events = append(events, e)
 	}
 	if err := rows.Err(); err != nil {
-		return RuntimeEventPage{}, fmt.Errorf("runtime_event: iterate events: %w", err)
-	}
-
-	hasMore := len(events) > perPage
-	if hasMore {
-		events = events[:perPage]
+		return RuntimeEventPage{}, fmt.Errorf("accounts: runtime event rows: %w", err)
 	}
 
 	return RuntimeEventPage{
 		Events:  events,
 		Page:    input.Page,
-		PerPage: perPage,
+		PerPage: input.PerPage,
 		Total:   total,
-		HasMore: hasMore,
+		HasMore: (input.Page * input.PerPage) < total,
 	}, nil
 }
 
-// CleanupRetained removes runtime events older than the given cutoff and
-// terminal tasks that have been complete for longer than the retention period.
-// Returns the total number of rows removed.
-func (s *Store) CleanupRetained(ctx context.Context, before time.Time) (int64, error) {
-	var removed int64
-
-	tag, err := s.pool.Exec(ctx, `DELETE FROM runtime_events WHERE occurred_at < $1`, before)
-	if err != nil {
-		return 0, fmt.Errorf("runtime_task: cleanup events: %w", err)
+func joinConditions(conds []string) string {
+	result := conds[0]
+	for i := 1; i < len(conds); i++ {
+		result += " AND " + conds[i]
 	}
-	removed += tag.RowsAffected()
-
-	tag, err = s.pool.Exec(ctx, `
-		DELETE FROM runtime_tasks
-		WHERE completed_at IS NOT NULL AND completed_at < $1`, before)
-	if err != nil {
-		return removed, fmt.Errorf("runtime_task: cleanup tasks: %w", err)
-	}
-	removed += tag.RowsAffected()
-
-	return removed, nil
+	return result
 }
 
-// writeRuntimeEvent inserts an event through the pool directly.
-func (s *Store) writeRuntimeEvent(ctx context.Context, event RuntimeEvent) error {
-	if err := event.Validate(); err != nil {
-		return err
-	}
-	return writeRuntimeEventTx(ctx, s.pool, event)
-}
-
-// writeRuntimeEventTx inserts an event within a transaction.
-func writeRuntimeEventTx(ctx context.Context, db eventExecutor, event RuntimeEvent) error {
-	_, err := db.Exec(ctx, `
-		INSERT INTO runtime_events (task_id, account_id, event_type, severity, safe_detail, occurred_at)
-		VALUES ($1, $2, $3, $4, $5, $6)`,
-		event.TaskID, event.AccountID, event.EventType, event.Severity, nullString(event.SafeDetail), event.OccurredAt,
-	)
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-// transitionEvent maps a status transition to an event type and severity.
-func transitionEvent(newStatus, previous TaskStatus) (RuntimeTaskEventType, RuntimeTaskEventSeverity) {
-	switch newStatus {
-	case TaskStatusRunning:
-		return EventTaskRunning, SeverityInfo
-	case TaskStatusAssembling:
-		return EventTaskAssembling, SeverityInfo
-	case TaskStatusCompleted:
-		return EventTaskCompleted, SeverityInfo
-	case TaskStatusFailed:
-		return EventTaskFailed, SeverityError
-	case TaskStatusCancelled:
-		return EventTaskCancelled, SeverityWarning
-	default:
-		return RuntimeTaskEventType("task.transition." + string(newStatus)), SeverityInfo
-	}
-}
-
-// safeTransitionDetail returns a safe description of the transition that
-// never includes raw URLs, paths, or credentials.
-func safeTransitionDetail(task RuntimeTask) string {
-	detail := fmt.Sprintf("operation=%s channel=%s status=%s", task.Operation, task.Channel, task.Status)
-	if task.SafeLabel != "" {
-		detail += " label=" + task.SafeLabel
-	}
-	if task.FailureCode != "" {
-		detail += " failure=" + task.FailureCode
-	}
-	return detail
-}
-
-// nullString returns nil when s is empty, otherwise &s. Used for nullable
-// TEXT columns in PostgreSQL.
 func nullString(s string) *string {
 	if s == "" {
 		return nil

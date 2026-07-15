@@ -42,8 +42,8 @@ func TestRuntimeTaskProjectionRegister(t *testing.T) {
 	if rt.Channel != accounts.ChannelWeb {
 		t.Errorf("expected web channel, got %s", rt.Channel)
 	}
-	if rt.AccountID == nil || *rt.AccountID != accountID {
-		t.Errorf("expected account ID %s, got %v", accountID, rt.AccountID)
+	if rt.UserID != accountID {
+		t.Errorf("expected account ID %s, got %v", accountID, rt.UserID)
 	}
 	if rt.Status != accounts.TaskStatusQueued {
 		t.Errorf("expected queued, got %s", rt.Status)
@@ -204,8 +204,8 @@ func TestMapDownloadStatus(t *testing.T) {
 		runtime  accounts.TaskStatus
 	}{
 		{StatusQueued, accounts.TaskStatusQueued},
-		{StatusDownloading, accounts.TaskStatusRunning},
-		{StatusAssembling, accounts.TaskStatusAssembling},
+		{StatusDownloading, accounts.TaskStatusActive},
+		{StatusAssembling, accounts.TaskStatusActive},
 		{StatusCompleted, accounts.TaskStatusCompleted},
 		{StatusFailed, accounts.TaskStatusFailed},
 		{StatusCancelled, accounts.TaskStatusCancelled},
@@ -254,7 +254,7 @@ func containsStr(s, substr string) bool {
 
 // fakeRuntimeTaskStore implements accounts.RuntimeTaskStore for testing.
 type fakeRuntimeTaskStore struct {
-	started   []accounts.RuntimeTask
+	started     []accounts.RuntimeTask
 	transitions []struct {
 		task     accounts.RuntimeTask
 		previous accounts.TaskStatus

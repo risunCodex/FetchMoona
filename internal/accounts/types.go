@@ -1,5 +1,5 @@
-// Package accounts owns canonical PostgreSQL-backed account identity, quota, keys,
-// Telegram linking, and account telemetry. It never stores raw API keys or link codes.
+// Package accounts owns canonical PostgreSQL-backed user identity, quota, keys,
+// Telegram linking, and telemetry. It never stores raw API keys or link codes.
 package accounts
 
 import (
@@ -8,6 +8,7 @@ import (
 	"time"
 )
 
+// Plan represents the entitlement tier for a user.
 type Plan string
 
 const (
@@ -16,14 +17,36 @@ const (
 	PlanCustom  Plan = "custom"
 )
 
-type AccountStatus string
+// DefaultQuota returns the daily quota limit for a given plan.
+func DefaultQuota(plan Plan) int {
+	switch plan {
+	case PlanPremium:
+		return 500
+	case PlanCustom:
+		return 5000
+	default:
+		return 25
+	}
+}
+
+// UserRole represents the authorization role.
+type UserRole string
 
 const (
-	AccountActive    AccountStatus = "active"
-	AccountSuspended AccountStatus = "suspended"
-	AccountBanned    AccountStatus = "banned"
+	UserRoleUser  UserRole = "user"
+	UserRoleAdmin UserRole = "admin"
 )
 
+// UserStatus represents the lifecycle state of a user.
+type UserStatus string
+
+const (
+	UserActive    UserStatus = "active"
+	UserSuspended UserStatus = "suspended"
+	UserBanned    UserStatus = "banned"
+)
+
+// Channel represents the source channel for a usage event.
 type Channel string
 
 const (
@@ -32,6 +55,7 @@ const (
 	ChannelTelegram Channel = "telegram"
 )
 
+// UsageOutcome represents the result of a billable operation.
 type UsageOutcome string
 
 const (
@@ -40,19 +64,25 @@ const (
 	UsageFailed  UsageOutcome = "failed"
 )
 
-type Account struct {
+// User is the merged identity/auth/entitlement row replacing
+// the old console_users + accounts split.
+type User struct {
 	ID              string
-	ConsoleUserID   string
+	Email           string
+	Username        string
+	PasswordHash    string
+	Role            UserRole
 	Plan            Plan
 	DailyQuotaLimit int
-	Status          AccountStatus
+	Status          UserStatus
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
 }
 
+// APIKey is a user-scoped API credential.
 type APIKey struct {
 	ID                string
-	AccountID         string
+	UserID            string
 	Name              string
 	Scopes            []string
 	RateLimitOverride json.RawMessage
@@ -61,54 +91,58 @@ type APIKey struct {
 	RevokedAt         *time.Time
 }
 
+// CreatedAPIKey wraps an APIKey with the one-time raw key string.
 type CreatedAPIKey struct {
 	APIKey
 	// RawKey is returned only by CreateAPIKey and RotateAPIKey. Never persist or log it.
 	RawKey string
 }
 
+// ResolvedAPIKey pairs an APIKey with its owning User.
 type ResolvedAPIKey struct {
 	APIKey
-	Account Account
+	User User
 }
 
+// CreateAPIKeyInput is the validated request to create a new API key.
 type CreateAPIKeyInput struct {
-	AccountID          string
-	Name               string
-	Scopes             []string
-	RateLimitOverride  json.RawMessage
-	ActorAccountID     string
-	ActorConsoleUserID string
-	AuditReason        string
+	UserID            string
+	Name              string
+	Scopes            []string
+	RateLimitOverride json.RawMessage
+	ActorUserID       string
+	AuditReason       string
 }
 
+// RotateAPIKeyInput is the validated request to rotate an existing API key.
 type RotateAPIKeyInput struct {
-	KeyID              string
-	AccountID          string
-	Name               string
-	Scopes             []string
-	RateLimitOverride  json.RawMessage
-	ActorAccountID     string
-	ActorConsoleUserID string
-	AuditReason        string
+	KeyID             string
+	UserID            string
+	Name              string
+	Scopes            []string
+	RateLimitOverride json.RawMessage
+	ActorUserID       string
+	AuditReason       string
 }
 
+// RevokeAPIKeyInput is the validated request to revoke an API key.
 type RevokeAPIKeyInput struct {
-	KeyID              string
-	AccountID          string
-	ActorAccountID     string
-	ActorConsoleUserID string
-	AuditReason        string
+	KeyID       string
+	UserID      string
+	ActorUserID string
+	AuditReason string
 }
 
+// ConsumeInput is the validated request to charge a user's daily quota.
 type ConsumeInput struct {
-	AccountID string
+	UserID    string
 	Channel   Channel
 	Operation string
 	Cost      int
 	RequestID string
 }
 
+// ConsumeResult is the outcome of a quota consumption attempt.
 type ConsumeResult struct {
 	Allowed   bool
 	Plan      string
@@ -118,6 +152,7 @@ type ConsumeResult struct {
 	ResetAt   time.Time
 }
 
+// GuestConsumeInput is the validated request to charge guest quota.
 type GuestConsumeInput struct {
 	Channel      Channel
 	IdentityHash string
@@ -125,6 +160,7 @@ type GuestConsumeInput struct {
 	Cost         int
 }
 
+// GuestConsumeResult is the outcome of a guest quota consumption attempt.
 type GuestConsumeResult struct {
 	Allowed   bool
 	Plan      string
@@ -134,10 +170,13 @@ type GuestConsumeResult struct {
 	ResetAt   time.Time
 }
 
-// DailyUsage is the current UTC-day global quota snapshot for one account.
+// GuestQuotaLimit is the compile-time constant for daily guest extract/download quota.
+const GuestQuotaLimit = 20
+
+// DailyUsage is the current UTC-day global quota snapshot for one user.
 // Channel counters are attribution only and always sum to TotalUsed.
 type DailyUsage struct {
-	Account      Account
+	User         User
 	UsageDate    time.Time
 	TotalUsed    int
 	WebUsed      int
@@ -147,6 +186,7 @@ type DailyUsage struct {
 	ResetAt      time.Time
 }
 
+// TelegramIdentityStatus represents the state of a Telegram identity.
 type TelegramIdentityStatus string
 
 const (
@@ -154,9 +194,10 @@ const (
 	TelegramBanned TelegramIdentityStatus = "banned"
 )
 
+// TelegramIdentity is the link between a Telegram account and a user.
 type TelegramIdentity struct {
 	TelegramID       int64
-	AccountID        string
+	UserID           string
 	ChatID           int64
 	UsernameSnapshot string
 	Language         string
@@ -167,6 +208,7 @@ type TelegramIdentity struct {
 	UpdatedAt        time.Time
 }
 
+// TelegramIdentityInput carries the mutable Telegram metadata for upsert.
 type TelegramIdentityInput struct {
 	TelegramID       int64
 	ChatID           int64
@@ -174,6 +216,7 @@ type TelegramIdentityInput struct {
 	Language         string
 }
 
+// TelegramConsumeInput charges the linked user's quota for a Telegram operation.
 type TelegramConsumeInput struct {
 	TelegramID int64
 	Operation  string
@@ -181,35 +224,38 @@ type TelegramConsumeInput struct {
 	RequestID  string
 }
 
+// IssueTelegramLinkCodeInput requests a one-time link code for a user.
 type IssueTelegramLinkCodeInput struct {
-	AccountID          string
-	ActorAccountID     string
-	ActorConsoleUserID string
-	AuditReason        string
+	UserID      string
+	ActorUserID string
+	AuditReason string
 }
 
+// IssuedTelegramLinkCode is the one-time code and its expiry returned to the caller.
 type IssuedTelegramLinkCode struct {
 	Code      string
 	ExpiresAt time.Time
 }
 
+// ConsumeTelegramLinkCodeInput carries the raw code and Telegram metadata for linking.
 type ConsumeTelegramLinkCodeInput struct {
 	Code             string
 	TelegramIdentity TelegramIdentityInput
 }
 
+// AuditEvent records a user lifecycle or admin action.
 type AuditEvent struct {
-	ActorAccountID     string
-	ActorConsoleUserID string
-	ActorKind          string
-	TargetAccountID    string
-	Action             string
-	Reason             string
-	Metadata           map[string]any
+	ActorUserID  string
+	ActorKind    string
+	TargetUserID string
+	Action       string
+	Reason       string
+	Metadata     map[string]any
 }
 
+// UsageEvent is a billable operation event for telemetry.
 type UsageEvent struct {
-	AccountID       string
+	UserID          string
 	APIKeyID        string
 	TelegramID      *int64
 	Channel         Channel
@@ -228,6 +274,7 @@ type UsageEvent struct {
 	Metadata        map[string]any
 }
 
+// Telemetry is the normalized, privacy-safe telemetry projection.
 type Telemetry struct {
 	IPPrefix        string
 	UserAgentHash   string
@@ -251,17 +298,17 @@ type UsageEventRecord struct {
 	Route          string       `json:"route,omitempty"`
 }
 
-// ListUsageEventsInput is the validated query for ListUsageEvents. AccountID is
+// ListUsageEventsInput is the validated query for ListUsageEvents. UserID is
 // always required and enforced by the trusted adapter; search and pagination
-// remain server-side only and never widen the result set beyond that account.
+// remain server-side only and never widen the result set beyond that user.
 type ListUsageEventsInput struct {
-	AccountID string
-	Page      int
-	PerPage   int
-	Search    string
+	UserID  string
+	Page    int
+	PerPage int
+	Search  string
 }
 
-// UsageEventPage is the safe paginated activity page returned to one account.
+// UsageEventPage is the safe paginated activity page returned to one user.
 type UsageEventPage struct {
 	Events  []UsageEventRecord `json:"events"`
 	Page    int                `json:"page"`
@@ -270,12 +317,13 @@ type UsageEventPage struct {
 	HasMore bool               `json:"hasMore"`
 }
 
+// Options configures the Store behaviour.
 type Options struct {
 	LinkCodeTTL     time.Duration
 	TelemetryPepper string
 }
 
-// QuotaService is the shared account-global entitlement boundary for web, API,
+// QuotaService is the shared user-global entitlement boundary for web, API,
 // and Telegram adapters. Callers may not implement per-channel quota pools.
 type QuotaService interface {
 	Consume(context.Context, ConsumeInput) (ConsumeResult, error)
@@ -289,8 +337,14 @@ type QuotaService interface {
 // It deliberately exposes no raw credential storage or legacy JSON quota APIs.
 type Repository interface {
 	QuotaService
-	ResolveConsoleUser(context.Context, string) (Account, error)
-	GetAccount(context.Context, string) (Account, error)
+	GetUser(context.Context, string) (User, error)
+	GetUserByEmail(context.Context, string) (User, error)
+	GetUserByUsername(context.Context, string) (User, error)
+	CreateUser(context.Context, string, string, string) (User, error)
+	CountUsers(context.Context) (int, error)
+	GetUserByEmailOrUsername(context.Context, string) (User, error)
+	UpdateProfile(context.Context, string, string, string, AuditEvent) error
+	UpdatePassword(context.Context, string, string, AuditEvent) error
 	GetDailyUsage(context.Context, string) (DailyUsage, error)
 	ResolveAPIKey(context.Context, string) (ResolvedAPIKey, error)
 	CreateAPIKey(context.Context, CreateAPIKeyInput) (CreatedAPIKey, error)
@@ -303,7 +357,7 @@ type Repository interface {
 	IssueTelegramLinkCode(context.Context, IssueTelegramLinkCodeInput) (IssuedTelegramLinkCode, error)
 	ConsumeTelegramLinkCode(context.Context, ConsumeTelegramLinkCodeInput) (TelegramIdentity, error)
 	UnlinkTelegram(context.Context, string, AuditEvent) error
-	SetAccountStatus(context.Context, string, AccountStatus, AuditEvent) error
+	SetUserStatus(context.Context, string, UserStatus, AuditEvent) error
 	WriteUsageEvent(context.Context, UsageEvent) error
 	WriteAuditEvent(context.Context, AuditEvent) error
 	ListUsageEvents(context.Context, ListUsageEventsInput) (UsageEventPage, error)
