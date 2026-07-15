@@ -11,19 +11,17 @@ import (
 const (
 	EnvironmentDevelopment = "development"
 	EnvironmentProduction  = "production"
-	defaultListenAddr      = "127.0.0.1:8082"
 	defaultMaxBodyBytes    = int64(1 << 20)
 )
 
-// Config is the dedicated bot runtime configuration. It deliberately does not
-// reuse the public API server configuration: Telegram has a separate trust
-// boundary, listener, webhook secret, and body limit.
+// Config is the Telegram runtime configuration. It shares the main server's
+// trust boundary and HTTP listener when mounted, with a dedicated webhook secret
+// and body limit.
 type Config struct {
 	Environment     string
 	BotToken        string
 	WebhookURL      string
 	WebhookSecret   string
-	ListenAddr      string
 	RedisURL        string
 	MaxBodyBytes    int64
 	ShutdownTimeout time.Duration
@@ -31,9 +29,6 @@ type Config struct {
 
 // WithDefaults applies safe runtime defaults without inferring an environment.
 func (c Config) WithDefaults() Config {
-	if c.ListenAddr == "" {
-		c.ListenAddr = defaultListenAddr
-	}
 	if c.MaxBodyBytes == 0 {
 		c.MaxBodyBytes = defaultMaxBodyBytes
 	}

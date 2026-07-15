@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -28,6 +29,7 @@ import (
 	"fetchmoona/internal/platform/tiktok"
 	"fetchmoona/internal/platform/twitter"
 	"fetchmoona/internal/platform/ytdlp"
+	"fetchmoona/internal/telegram"
 	"fetchmoona/internal/workspace"
 
 	"github.com/lmittmann/tint"
@@ -154,6 +156,39 @@ func main() {
 
 	fmt.Println()
 
+	// Telegram runtime (if configured).
+	var telegramRuntime *telegram.Runtime
+	var telegramCtx context.Context
+	var telegramCancel context.CancelFunc
+	var closeTelegramDeps func()
+	if cfg.TelegramBotToken != "" {
+		step("Telegram", "runtime initializing")
+		telegramConfig := telegram.Config{
+			Environment:     cfg.Environment,
+			BotToken:        cfg.TelegramBotToken,
+			WebhookURL:      cfg.TelegramWebhookURL,
+			WebhookSecret:   cfg.TelegramWebhookSecret,
+			RedisURL:        cfg.TelegramRedisURL,
+			MaxBodyBytes:    cfg.TelegramMaxBodyBytes,
+			ShutdownTimeout: cfg.ShutdownTimeout,
+		}
+		telegramDeps, closeDeps, err := telegramDependencies(context.Background(), cfg, accountStore, registry, engine)
+		if err != nil {
+			logger.Error("telegram runtime dependencies unavailable", "error", err)
+			os.Exit(1)
+		}
+		closeTelegramDeps = closeDeps
+
+		telegramRuntime, err = telegram.NewRuntime(telegramConfig, telegramDeps)
+		if err != nil {
+			closeTelegramDeps()
+			logger.Error("telegram runtime init failed", "error", err)
+			os.Exit(1)
+		}
+
+		telegramCtx, telegramCancel = context.WithCancel(context.Background())
+	}
+
 	// HTTP server.
 	var server *api.Server
 	if accountStore == nil {
@@ -161,10 +196,22 @@ func main() {
 	} else {
 		server = api.NewServer(cfg, logger, registry, engine, pool, extractCache, client, version, accountStore)
 	}
+
+	// Mount Telegram webhook handler if runtime is active.
+	if telegramRuntime != nil {
+		webhookHandler, err := telegramRuntime.Handler()
+		if err != nil {
+			closeTelegramDeps()
+			logger.Error("telegram webhook handler unavailable", "error", err)
+			os.Exit(1)
+		}
+		server.MountTelegramWebhook(webhookHandler)
+		step("Telegram", "webhook mounted on /webhook/telegram")
+	}
+
 	serverCtx, serverCancel := context.WithCancel(context.Background())
 	defer serverCancel()
 	srv := &http.Server{
-		Addr:              cfg.Addr(),
 		Handler:           server.Handler(serverCtx),
 		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
 		ReadTimeout:       cfg.ReadTimeout,
@@ -173,7 +220,158 @@ func main() {
 		MaxHeaderBytes:    1 << 20,
 	}
 
-	runServer(srv, cfg, logger)
+	// Start HTTP server with proper error handling to avoid deadlock
+	listenerReady := make(chan net.Listener, 1)
+	errorCh := make(chan error, 1)
+	go func() {
+		// Create listener first to ensure port is bound
+		ln, err := net.Listen("tcp", cfg.Addr())
+		if err != nil {
+			errorCh <- fmt.Errorf("failed to listen on %s: %w", cfg.Addr(), err)
+			return
+		}
+		listenerReady <- ln
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			errorCh <- err
+		}
+	}()
+
+	// Wait for listener or error - avoid deadlock on bind failure
+	var ln net.Listener
+	select {
+	case ln = <-listenerReady:
+		// Listener ready, proceed
+	case err := <-errorCh:
+		// Bind failed, exit immediately
+		logger.Error("server bind failed", "error", err)
+		os.Exit(1)
+	}
+
+	// Start Telegram runtime AFTER server is listening to ensure webhook registration succeeds
+	if telegramRuntime != nil {
+		defer closeTelegramDeps()
+		defer telegramCancel()
+		go func() {
+			if err := telegramRuntime.Run(telegramCtx); err != nil {
+				logger.Error("telegram runtime stopped", "error", err)
+			}
+		}()
+	}
+
+	step("Server", fmt.Sprintf("listening on %s", cfg.Addr()))
+	fmt.Println()
+
+	// Wait for shutdown or error
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+
+	select {
+	case err := <-errorCh:
+		logger.Error("server failed", "error", err)
+	case <-quit:
+		logger.Info("shutting down")
+		ctx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+		defer cancel()
+		if err := srv.Shutdown(ctx); err != nil {
+			logger.Error("shutdown error", "error", err)
+		}
+		logger.Info("server stopped")
+	}
+
+	// Close listener on shutdown
+	_ = ln.Close()
+}
+
+// telegramDependencies composes the Telegram runtime dependencies, reusing
+// the same extractors, download engine, and account store as the main API.
+func telegramDependencies(ctx context.Context, cfg config.Config, accountStore *accounts.Store, registry *extract.Registry, engine *download.Engine) (telegram.Dependencies, func(), error) {
+	// Account/quota adapter
+	var accountQuota telegram.AccountQuota
+	var closeStore func()
+	if accountStore != nil {
+		// Guest quota store (Redis in production, in-memory in development)
+		var guestQuota telegram.GuestQuotaStore
+		var closeGuestQuota func()
+		if cfg.Environment == "production" {
+			if cfg.TelegramRedisURL == "" {
+				return telegram.Dependencies{}, func() {}, fmt.Errorf("telegram: TELEGRAM_REDIS_URL required in production")
+			}
+			redisGuestQuota, err := telegram.NewRedisGuestQuotaStore(ctx, cfg.TelegramRedisURL, 3)
+			if err != nil {
+				return telegram.Dependencies{}, func() {}, fmt.Errorf("telegram: Redis guest quota store: %w", err)
+			}
+			guestQuota = redisGuestQuota
+			closeGuestQuota = func() { _ = redisGuestQuota.Close() }
+		} else {
+			devGuestQuota, err := telegram.NewDevelopmentGuestQuotaStore(cfg.Environment)
+			if err != nil {
+				return telegram.Dependencies{}, func() {}, fmt.Errorf("telegram: development guest quota store: %w", err)
+			}
+			guestQuota = devGuestQuota
+			closeGuestQuota = func() {}
+		}
+
+		combinedQuota, err := telegram.NewAccountQuotaAdapter(accountStore, guestQuota)
+		if err != nil {
+			closeGuestQuota()
+			return telegram.Dependencies{}, func() {}, fmt.Errorf("telegram: account quota adapter: %w", err)
+		}
+		accountQuota = combinedQuota
+		closeStore = func() { closeGuestQuota() }
+	} else {
+		// Development-only: no account store, use guest-only
+		devGuestQuota, err := telegram.NewDevelopmentGuestQuotaStore(cfg.Environment)
+		if err != nil {
+			return telegram.Dependencies{}, func() {}, fmt.Errorf("telegram: development guest quota store: %w", err)
+		}
+		guestOnlyQuota, err := telegram.NewAccountQuotaAdapter(nil, devGuestQuota)
+		if err != nil {
+			return telegram.Dependencies{}, func() {}, fmt.Errorf("telegram: guest quota adapter: %w", err)
+		}
+		accountQuota = guestOnlyQuota
+		closeStore = func() {}
+	}
+
+	// Media core adapter (registry and engine only, no pool/client needed)
+	mediaCore, err := telegram.NewMediaCoreAdapter(registry, engine)
+	if err != nil {
+		closeStore()
+		return telegram.Dependencies{}, func() {}, fmt.Errorf("telegram: media core adapter: %w", err)
+	}
+
+	// Callback store (Redis in production, in-memory in development)
+	var callbacks telegram.CallbackStore
+	var closeCallbacks func()
+	if cfg.Environment == "production" {
+		if cfg.TelegramRedisURL == "" {
+			closeStore()
+			return telegram.Dependencies{}, func() {}, fmt.Errorf("telegram: TELEGRAM_REDIS_URL required in production")
+		}
+		redisCallbacks, err := telegram.NewRedisCallbackStore(ctx, cfg.TelegramRedisURL, 10*time.Minute)
+		if err != nil {
+			closeStore()
+			return telegram.Dependencies{}, func() {}, fmt.Errorf("telegram: Redis callback store: %w", err)
+		}
+		callbacks = redisCallbacks
+		closeCallbacks = func() { _ = redisCallbacks.Close() }
+	} else {
+		devCallbacks, err := telegram.NewDevelopmentCallbackStore(cfg.Environment, 10*time.Minute)
+		if err != nil {
+			closeStore()
+			return telegram.Dependencies{}, func() {}, fmt.Errorf("telegram: development callback store: %w", err)
+		}
+		callbacks = devCallbacks
+		closeCallbacks = func() {}
+	}
+
+	return telegram.Dependencies{
+			Accounts:  accountQuota,
+			Media:     mediaCore,
+			Callbacks: callbacks,
+		}, func() {
+			closeCallbacks()
+			closeStore()
+		}, nil
 }
 
 func openAccountStore(ctx context.Context, cfg config.Config) (*accounts.Store, error) {

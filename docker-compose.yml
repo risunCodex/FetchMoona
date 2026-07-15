@@ -4,9 +4,8 @@
 #   docker compose logs -f          (tail logs)
 #   docker compose down             (stop + remove)
 #
-# Both services share the same built image but have distinct entrypoints.
-# The API does not depend on the bot and vice versa — they are peers that
-# share Postgres, Redis, and the downloads volume.
+# Single unified service: API server (port 8080) with Telegram webhook
+# mounted on /webhook/telegram. Shares Postgres, Redis, and downloads volume.
 
 services:
   fetchmoona:
@@ -25,28 +24,6 @@ services:
       - PORT=8080
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://127.0.0.1:8080/health"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 10s
-
-  telegram-bot:
-    image: fetchmoona:latest
-    container_name: fetchmoona-telegram-bot
-    restart: unless-stopped
-    ports:
-      - "127.0.0.1:8082:8082"
-    volumes:
-      - downloads:/home/fetchmoona/data
-    env_file:
-      - .env
-    environment:
-      # The bot's default ListenAddr is 127.0.0.1:8082; inside a container it
-      # must bind 0.0.0.0 so Docker port-mapping and the health check work.
-      - TELEGRAM_LISTEN_ADDR=0.0.0.0:8082
-    entrypoint: ["telegram-bot"]
-    healthcheck:
-      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8082/livez"]
       interval: 30s
       timeout: 5s
       retries: 3

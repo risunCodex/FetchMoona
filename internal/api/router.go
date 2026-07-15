@@ -17,17 +17,18 @@ import (
 
 // Server holds the HTTP handler and its dependencies.
 type Server struct {
-	cfg            config.Config
-	log            *slog.Logger
-	registry       *extract.Registry
-	engine         *download.Engine
-	pool           *cookie.Pool
-	cache          *cache.Cache
-	client         *httpx.Client
-	version        string
-	accountStore   accounts.Repository
-	circuitBreaker *CircuitBreaker
-	healthSvc      *healthService
+	cfg             config.Config
+	log             *slog.Logger
+	registry        *extract.Registry
+	engine          *download.Engine
+	pool            *cookie.Pool
+	cache           *cache.Cache
+	client          *httpx.Client
+	version         string
+	accountStore    accounts.Repository
+	circuitBreaker  *CircuitBreaker
+	healthSvc       *healthService
+	telegramWebhook http.Handler
 }
 
 // NewServer constructs an API server with all dependencies wired in. The
@@ -48,18 +49,25 @@ func NewServer(cfg config.Config, log *slog.Logger, registry *extract.Registry, 
 		ExtractorCount: extractorCount,
 	}
 	return &Server{
-		cfg:            cfg,
-		log:            log,
-		registry:       registry,
-		engine:         engine,
-		pool:           pool,
-		cache:          c,
-		client:         client,
-		version:        version,
-		accountStore:   accountStore,
-		circuitBreaker: NewCircuitBreaker(),
-		healthSvc:      newHealthService(version, engine, healthDeps, log),
+		cfg:             cfg,
+		log:             log,
+		registry:        registry,
+		engine:          engine,
+		pool:            pool,
+		cache:           c,
+		client:          client,
+		version:         version,
+		accountStore:    accountStore,
+		circuitBreaker:  NewCircuitBreaker(),
+		healthSvc:       newHealthService(version, engine, healthDeps, log),
+		telegramWebhook: nil,
 	}
+}
+
+// MountTelegramWebhook sets the Telegram webhook handler for mounting on /webhook/telegram.
+// This is called after server construction if Telegram runtime is active.
+func (s *Server) MountTelegramWebhook(handler http.Handler) {
+	s.telegramWebhook = handler
 }
 
 // Handler builds the separated programmatic, Nuxt, and root ingress handlers.
@@ -153,6 +161,18 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 		internalAuth.InternalHMACAuth(),
 	)
 
+	// Telegram webhook handler with independent trust boundary (no HMAC/CORS/general rate limit)
+	var telegramHandler http.Handler
+	if s.telegramWebhook != nil {
+		// Telegram-specific body limit in exact bytes (cfg.TelegramMaxBodyBytes), no MB conversion
+		telegramHandler = Chain(s.telegramWebhook,
+			Recover(s.log),
+			RequestID(),
+			Logger(s.log),
+			BodyLimitBytes(s.cfg.TelegramMaxBodyBytes),
+		)
+	}
+
 	// Root owns health and the separate loopback-or-bearer cookie-management boundary.
 	rootMux := http.NewServeMux()
 	rootMux.HandleFunc("GET /health/live", healthSvc.liveHandler)
@@ -165,6 +185,7 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 	rootMux.HandleFunc("POST /v1/cookies", internalOnly(TimedHandler(cookieH.add)))
 	rootMux.HandleFunc("GET /v1/cookies", internalOnly(TimedHandler(cookieH.list)))
 	rootMux.HandleFunc("DELETE /v1/cookies/{id}", internalOnly(TimedHandler(cookieH.remove)))
+
 	rootHandler := Chain(rootMux,
 		Recover(s.log),
 		RequestID(),
@@ -177,6 +198,13 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.URL.Path == "/webhook/telegram" && r.Method == "POST":
+			// Telegram webhook with independent trust boundary
+			if telegramHandler != nil {
+				telegramHandler.ServeHTTP(w, r)
+			} else {
+				http.Error(w, "Telegram webhook not configured", http.StatusServiceUnavailable)
+			}
 		case strings.HasPrefix(r.URL.Path, "/v1/cookies"):
 			// Internal-only cookie management — no HMAC, uses INTERNAL_API_KEY.
 			rootHandler.ServeHTTP(w, r)

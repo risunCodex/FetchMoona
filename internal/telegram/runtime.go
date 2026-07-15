@@ -2,9 +2,7 @@ package telegram
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"sync/atomic"
 	"time"
@@ -19,7 +17,8 @@ type Dependencies struct {
 	API       TelegramAPI
 }
 
-// Runtime owns the Telegram trust boundary and its dedicated HTTP server.
+// Runtime owns the Telegram trust boundary. It can run its own HTTP server
+// or expose a handler for mounting on an external server.
 type Runtime struct {
 	config     Config
 	api        TelegramAPI
@@ -61,88 +60,48 @@ func NewRuntime(config Config, deps Dependencies) (*Runtime, error) {
 	return &Runtime{config: config, api: api, dispatcher: dispatcher}, nil
 }
 
-// Handler exposes only liveness, readiness, and (in production) a guarded
-// webhook endpoint. http.Server.Shutdown drains in-flight webhook handlers.
+// Handler exposes only the (in production) guarded webhook endpoint for
+// mounting on an external server. Liveness/readiness are provided by the
+// hosting server.
 func (r *Runtime) Handler() (http.Handler, error) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	})
-	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
-		if !r.ready.Load() {
-			http.Error(w, "not ready", http.StatusServiceUnavailable)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	})
-	if !r.config.IsDevelopment() {
-		webhook, err := NewWebhookHandler(r.config.WebhookSecret, r.config.MaxBodyBytes, r.dispatcher)
-		if err != nil {
-			return nil, err
-		}
-		mux.Handle("POST /webhook/telegram", webhook)
+	if r.config.IsDevelopment() {
+		// Development mode uses polling; no webhook handler needed.
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "Telegram webhook not available in development mode", http.StatusServiceUnavailable)
+		}), nil
 	}
-	return mux, nil
+	webhook, err := NewWebhookHandler(r.config.WebhookSecret, r.config.MaxBodyBytes, r.dispatcher)
+	if err != nil {
+		return nil, err
+	}
+	return webhook, nil
 }
 
-// Run registers the production webhook or removes it for explicit development
-// polling, serves health endpoints, and drains HTTP handlers on cancellation.
+// Run starts the Telegram runtime: registers the production webhook or
+// removes it for development polling, and starts the poller in development.
+// When mounted on an external server, the caller is responsible for
+// graceful shutdown and context cancellation.
 func (r *Runtime) Run(ctx context.Context) error {
-	handler, err := r.Handler()
-	if err != nil {
-		return err
-	}
-	listener, err := net.Listen("tcp", r.config.ListenAddr)
-	if err != nil {
-		return fmt.Errorf("telegram: listen on %s: %w", r.config.ListenAddr, err)
-	}
-	srv := &http.Server{
-		Handler:           handler,
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      60 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		MaxHeaderBytes:    1 << 20,
-	}
-	errCh := make(chan error, 1)
-	go func() {
-		if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
-		}
-	}()
 	if r.config.IsDevelopment() {
 		if err := r.api.DeleteWebhook(ctx); err != nil {
-			_ = srv.Close()
 			return fmt.Errorf("telegram: delete development webhook: %w", err)
 		}
-	} else if err := r.api.SetWebhook(ctx, r.config.WebhookURL, r.config.WebhookSecret); err != nil {
-		_ = srv.Close()
+		poller, err := NewPoller(r.api, r.dispatcher)
+		if err != nil {
+			return err
+		}
+		r.ready.Store(true)
+		defer r.ready.Store(false)
+		return poller.Run(ctx)
+	}
+
+	// Production: register webhook
+	if err := r.api.SetWebhook(ctx, r.config.WebhookURL, r.config.WebhookSecret); err != nil {
 		return fmt.Errorf("telegram: register webhook: %w", err)
 	}
 	r.ready.Store(true)
-	if r.config.IsDevelopment() {
-		poller, err := NewPoller(r.api, r.dispatcher)
-		if err != nil {
-			_ = srv.Close()
-			return err
-		}
-		go func() {
-			if err := poller.Run(ctx); err != nil {
-				errCh <- err
-			}
-		}()
-	}
 	defer r.ready.Store(false)
 
-	select {
-	case err := <-errCh:
-		return fmt.Errorf("telegram: runtime server: %w", err)
-	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), r.config.ShutdownTimeout)
-		defer cancel()
-		if err := srv.Shutdown(shutdownCtx); err != nil {
-			return fmt.Errorf("telegram: drain HTTP handlers: %w", err)
-		}
-		return nil
-	}
+	<-ctx.Done()
+	return nil
 }

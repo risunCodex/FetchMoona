@@ -45,7 +45,6 @@ type Config struct {
 	TelegramBotToken      string
 	TelegramWebhookURL    string
 	TelegramWebhookSecret string
-	TelegramListenAddr    string
 	TelegramRedisURL      string
 	TelegramMaxBodyBytes  int64
 
@@ -111,7 +110,6 @@ func Load() Config {
 		TelegramBotToken:      envOr("TELEGRAM_BOT_TOKEN", ""),
 		TelegramWebhookURL:    envOr("TELEGRAM_WEBHOOK_URL", ""),
 		TelegramWebhookSecret: envOr("TELEGRAM_WEBHOOK_SECRET", ""),
-		TelegramListenAddr:    envOr("TELEGRAM_LISTEN_ADDR", "127.0.0.1:8082"),
 		TelegramRedisURL:      envOr("TELEGRAM_REDIS_URL", ""),
 
 		// Shared Redis for cross-replica ephemeral coordination.

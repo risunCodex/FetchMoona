@@ -131,6 +131,17 @@ func BodyLimit(maxMB int) Middleware {
 	}
 }
 
+// BodyLimitBytes enforces an exact byte limit (no MB conversion).
+// Used for Telegram webhook which requires precise byte-level enforcement.
+func BodyLimitBytes(maxBytes int64) Middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
 // statusRecorder captures the status code written to the response.
 type statusRecorder struct {
 	http.ResponseWriter
