@@ -20,7 +20,8 @@ import (
 	"fetchmoona/internal/security"
 )
 
-// downloadHandler handles the /api/v1/download endpoints.
+// Download public handler — routes at /v1/.
+// Web ingress (HMAC) routes at /v1/web/download/*.
 type downloadHandler struct {
 	engine     *download.Engine
 	log        *slog.Logger
@@ -46,7 +47,7 @@ type downloadRequest struct {
 	Ext      string `json:"ext,omitempty"`
 }
 
-// start handles POST /api/v1/download.
+// start handles POST /v1/download.
 func (h *downloadHandler) start(w http.ResponseWriter, r *http.Request) {
 	var req downloadRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -110,7 +111,7 @@ func (h *downloadHandler) start(w http.ResponseWriter, r *http.Request) {
 	respondOK(r, w, map[string]string{"task_id": id})
 }
 
-// status handles GET /api/v1/download/{id}.
+// status handles GET /v1/download/{id}.
 func (h *downloadHandler) status(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	task, ok := h.engine.GetTask(id)
@@ -121,7 +122,7 @@ func (h *downloadHandler) status(w http.ResponseWriter, r *http.Request) {
 	respondOK(r, w, task)
 }
 
-// cancel handles DELETE /api/v1/download/{id}.
+// cancel handles DELETE /v1/download/{id}.
 func (h *downloadHandler) cancel(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if err := h.engine.Cancel(id); err != nil {
@@ -136,7 +137,7 @@ func headersForURL(rawURL string) map[string]string {
 	return media.HeadersForCDN(rawURL)
 }
 
-// file handles GET /api/v1/download/{id}/file — serves the completed file to the client.
+// file handles GET /v1/download/{id}/file — serves the completed file to the client.
 func (h *downloadHandler) file(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 

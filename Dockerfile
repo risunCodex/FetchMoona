@@ -2,7 +2,15 @@
 # FetchMoona-go — Multi-stage Docker build
 # ============================================================
 
-# --- Stage 1: Build Go binary ---
+# ============================================================
+# FetchMoona-go — Multi-stage Docker build
+# ============================================================
+# Builds two binaries: fetchmoona (API server) and telegram-bot (dedicated
+# Telegram runtime). Both share the same runtime dependencies (ffmpeg, yt-dlp,
+# curl_cffi). Docker Compose runs each as a separate service with distinct
+# entrypoints.
+
+# --- Stage 1: Build Go binaries ---
 FROM golang:1.24-bookworm AS builder
 
 WORKDIR /src
@@ -11,7 +19,8 @@ RUN go mod download
 
 COPY . .
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-    go build -ldflags="-s -w" -o /fetchmoona ./cmd/fetchmoona
+    go build -ldflags="-s -w" -o /fetchmoona ./cmd/fetchmoona && \
+    go build -ldflags="-s -w" -o /telegram-bot ./cmd/telegram-bot
 
 # --- Stage 2: Runtime ---
 FROM debian:bookworm-slim
@@ -34,8 +43,8 @@ RUN pip3 install --no-cache-dir --break-system-packages \
     "yt-dlp @ https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/yt-dlp.tar.gz" \
     "curl_cffi>=0.10,<0.15"
 
-# Copy binary from builder
-COPY --from=builder /fetchmoona /usr/local/bin/fetchmoona
+# Copy both binaries from builder
+COPY --from=builder /fetchmoona /telegram-bot /usr/local/bin/
 
 # Create non-root user
 RUN useradd -m -s /bin/bash fetchmoona
@@ -53,6 +62,7 @@ ENV HOST=0.0.0.0 \
     MAX_CONCURRENT_DOWNLOADS=6 \
     RATE_LIMIT_RPM=120
 
-EXPOSE 8080
+EXPOSE 8080 8082
 
+# Default entrypoint (fetchmoona API). Override to "telegram-bot" for the bot.
 ENTRYPOINT ["fetchmoona"]

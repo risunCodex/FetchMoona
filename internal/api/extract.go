@@ -22,7 +22,7 @@ const (
 	minProbeSize = 200 // bytes — ignore probe results smaller than this
 )
 
-// extractHandler handles POST /api/v1/extract.
+// extractHandler handles POST /v1/extract.
 type extractHandler struct {
 	registry       *extract.Registry
 	cache          *cache.Cache

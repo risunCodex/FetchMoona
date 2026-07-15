@@ -38,16 +38,31 @@ func Chain(h http.Handler, mws ...Middleware) http.Handler {
 // CORS restricts cross-origin access to the configured allowed origin.
 // If no origin is configured, defaults to loopback-only access pattern.
 // In development (no ALLOWED_ORIGIN set), allows all origins for convenience.
+// CORS restricts cross-origin access to the configured allowed origin(s).
+// ALLOWED_ORIGIN may be a single origin or a comma-separated list (whitespace trimmed).
+// If no origin is configured, defaults to loopback-only access pattern.
+// In development (no ALLOWED_ORIGIN set), allows all origins for convenience.
 func CORS(allowedOrigin string) Middleware {
+	var origins []string
+	for _, o := range strings.Split(allowedOrigin, ",") {
+		o = strings.TrimSpace(o)
+		if o != "" {
+			origins = append(origins, o)
+		}
+	}
+
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			origin := r.Header.Get("Origin")
 
-			if allowedOrigin != "" {
-				// Production: strict origin check.
-				if origin == allowedOrigin {
-					w.Header().Set("Access-Control-Allow-Origin", allowedOrigin)
-					w.Header().Set("Vary", "Origin")
+			if len(origins) > 0 {
+				// Production: strict origin check against allowed list.
+				for _, o := range origins {
+					if origin == o {
+						w.Header().Set("Access-Control-Allow-Origin", origin)
+						w.Header().Set("Vary", "Origin")
+						break
+					}
 				}
 				// If origin doesn't match, no CORS headers = browser blocks it.
 			} else {
@@ -143,7 +158,7 @@ func Logger(log *slog.Logger) Middleware {
 			next.ServeHTTP(rec, r)
 
 			// Skip noisy poll endpoints entirely (progress script polls every 300ms).
-			if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/api/v1/download/") {
+			if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/v1/download/") {
 				return
 			}
 
@@ -240,17 +255,17 @@ func RateLimit(ctx context.Context, rpm int) Middleware {
 // Lightweight routes (polling, health) cost less to allow high-frequency status checks.
 func routeCost(method, path string) float64 {
 	// Extract routes: expensive (calls external APIs, parses HTML)
-	if method == http.MethodPost && path == "/api/v1/extract" {
+	if method == http.MethodPost && path == "/v1/extract" {
 		return 5.0
 	}
 
 	// Download initiation: very expensive (starts background goroutines, disk I/O)
-	if method == http.MethodPost && path == "/api/v1/download" {
+	if method == http.MethodPost && path == "/v1/download" {
 		return 10.0
 	}
 
 	// Download polling: cheap (just reads task status from memory)
-	if method == http.MethodGet && strings.HasPrefix(path, "/api/v1/download/") && !strings.HasSuffix(path, "/file") {
+	if method == http.MethodGet && strings.HasPrefix(path, "/v1/download/") && !strings.HasSuffix(path, "/file") {
 		return 0.5
 	}
 
@@ -260,7 +275,7 @@ func routeCost(method, path string) float64 {
 	}
 
 	// Merge/Convert: very expensive (ffmpeg subprocess, CPU intensive)
-	if method == http.MethodPost && (path == "/api/v1/merge" || path == "/api/v1/convert") {
+	if method == http.MethodPost && (path == "/v1/merge" || path == "/v1/convert") {
 		return 15.0
 	}
 

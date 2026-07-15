@@ -69,7 +69,7 @@ func TestTrustedWebAccountRejectsAbsentV2Account(t *testing.T) {
 	handler := TrustedWebAccount()(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		t.Fatal("handler must not run without signed account attribution")
 	}))
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/web/account/usage", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v1/web/account/usage", nil)
 	ctx := context.WithValue(req.Context(), internalChannelKey, "web")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req.WithContext(ctx))
@@ -80,7 +80,7 @@ func TestTrustedWebAccountIgnoresPublicAccountHeaders(t *testing.T) {
 	handler := TrustedWebAccount()(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		t.Fatal("caller-controlled headers must not authenticate an account")
 	}))
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/web/account/usage", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v1/web/account/usage", nil)
 	req.Header.Set("X-DA-Account-ID", uuid.NewString())
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -96,7 +96,7 @@ func TestWebAccountKeyRotationUsesOnlyTrustedAccount(t *testing.T) {
 		RawKey: "new-api-key-returned-once",
 	}}
 	handler := newAccountKeysHandler(store, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/web/account/keys/"+oldKeyID+"/rotate", strings.NewReader(`{"name":"rotated"}`))
+	req := httptest.NewRequest(http.MethodPost, "/v1/web/account/keys/"+oldKeyID+"/rotate", strings.NewReader(`{"name":"rotated"}`))
 	req.SetPathValue("id", oldKeyID)
 	req = req.WithContext(withAccountAttribution(req.Context(), accountAttribution{accountID: accountID}))
 	rec := httptest.NewRecorder()
@@ -121,7 +121,7 @@ func TestWebAccountUsageResponseIsGlobalAndSafe(t *testing.T) {
 		TotalUsed: 12, WebUsed: 3, APIUsed: 4, TelegramUsed: 5, Remaining: 88, ResetAt: resetAt,
 	}}
 	handler := newWebAccountHandler(store, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/web/account/usage", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v1/web/account/usage", nil)
 	req = req.WithContext(withAccountAttribution(req.Context(), accountAttribution{accountID: accountID}))
 	rec := httptest.NewRecorder()
 	handler.usage(rec, req)
@@ -142,7 +142,7 @@ func TestWebAccountTelegramLinkOperationsUseOnlyTrustedAccount(t *testing.T) {
 	handler := newWebAccountHandler(store, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	requestContext := withAccountAttribution(context.Background(), accountAttribution{accountID: accountID})
 
-	issueReq := httptest.NewRequest(http.MethodPost, "/api/v1/web/account/telegram/link-code", nil).WithContext(requestContext)
+	issueReq := httptest.NewRequest(http.MethodPost, "/v1/web/account/telegram/link-code", nil).WithContext(requestContext)
 	issueRec := httptest.NewRecorder()
 	handler.issueTelegramLinkCode(issueRec, issueReq)
 	require.Equal(t, http.StatusOK, issueRec.Code)
@@ -150,7 +150,7 @@ func TestWebAccountTelegramLinkOperationsUseOnlyTrustedAccount(t *testing.T) {
 	assert.Equal(t, accountID, store.issueInput.ActorAccountID)
 	assert.Contains(t, issueRec.Body.String(), `"code":"DA-ABCDEFGH-1234567890ABCDEF-1234"`)
 
-	unlinkReq := httptest.NewRequest(http.MethodDelete, "/api/v1/web/account/telegram/link", nil).WithContext(requestContext)
+	unlinkReq := httptest.NewRequest(http.MethodDelete, "/v1/web/account/telegram/link", nil).WithContext(requestContext)
 	unlinkRec := httptest.NewRecorder()
 	handler.unlinkTelegram(unlinkRec, unlinkReq)
 	require.Equal(t, http.StatusOK, unlinkRec.Code)
@@ -174,7 +174,7 @@ func TestWebAccountActivityRespectsAccountIsolation(t *testing.T) {
 	}}
 	handler := newWebAccountHandler(store, slog.New(slog.NewTextHandler(io.Discard, nil)))
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/web/account/activity?accountID="+spoofedAccount+"&accountId="+spoofedAccount, nil)
+	req := httptest.NewRequest(http.MethodGet, "/v1/web/account/activity?accountID="+spoofedAccount+"&accountId="+spoofedAccount, nil)
 	req.Header.Set("X-DA-Account-ID", spoofedAccount)
 	req.Header.Set("X-Account-ID", spoofedAccount)
 	req = req.WithContext(withAccountAttribution(req.Context(), accountAttribution{accountID: signedAccount}))
@@ -205,8 +205,8 @@ func TestWebAccountActivityRejectsMissingAccountIdentity(t *testing.T) {
 	handler := newWebAccountHandler(store, slog.New(slog.NewTextHandler(io.Discard, nil)))
 
 	for _, path := range []string{
-		"/api/v1/web/account/activity",
-		"/api/v1/web/account/activity?accountID=" + uuid.NewString(),
+		"/v1/web/account/activity",
+		"/v1/web/account/activity?accountID=" + uuid.NewString(),
 	} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		req.Header.Set("X-DA-Account-ID", uuid.NewString())
@@ -226,7 +226,7 @@ func TestWebAccountActivityPaginationAndSearchForwards(t *testing.T) {
 	handler := newWebAccountHandler(store, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	requestContext := withAccountAttribution(context.Background(), accountAttribution{accountID: accountID})
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/web/account/activity?page=2&perPage=5&search=extract&accountID="+uuid.NewString(), nil).WithContext(requestContext)
+	req := httptest.NewRequest(http.MethodGet, "/v1/web/account/activity?page=2&perPage=5&search=extract&accountID="+uuid.NewString(), nil).WithContext(requestContext)
 	rec := httptest.NewRecorder()
 	handler.activity(rec, req)
 
@@ -238,7 +238,7 @@ func TestWebAccountActivityPaginationAndSearchForwards(t *testing.T) {
 
 	// Forged perPage must clamp at the trusted boundary; the handler is
 	// the safe validator so a wildcard perPage cannot widen the result set.
-	req = httptest.NewRequest(http.MethodGet, "/api/v1/web/account/activity?perPage=999999", nil).WithContext(requestContext)
+	req = httptest.NewRequest(http.MethodGet, "/v1/web/account/activity?perPage=999999", nil).WithContext(requestContext)
 	rec = httptest.NewRecorder()
 	handler.activity(rec, req)
 	require.Equal(t, http.StatusOK, rec.Code)
@@ -247,7 +247,7 @@ func TestWebAccountActivityPaginationAndSearchForwards(t *testing.T) {
 	// Garbage pagination values must not panic; the store layer is the
 	// single source of truth for clamping so this test asserts the handler
 	// forwards the raw values without rejecting the request.
-	req = httptest.NewRequest(http.MethodGet, "/api/v1/web/account/activity?page=not-a-number&perPage=-3", nil).WithContext(requestContext)
+	req = httptest.NewRequest(http.MethodGet, "/v1/web/account/activity?page=not-a-number&perPage=-3", nil).WithContext(requestContext)
 	rec = httptest.NewRecorder()
 	handler.activity(rec, req)
 	require.Equal(t, http.StatusOK, rec.Code)
@@ -270,20 +270,20 @@ func TestWebAccountActivityRouteMountedBehindTrustedWebAccount(t *testing.T) {
 	handler := newWebAccountHandler(store, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	wrapped := TrustedWebAccount()(http.HandlerFunc(handler.activity))
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/web/account/activity", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v1/web/account/activity", nil)
 	rec := httptest.NewRecorder()
 	wrapped.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusUnauthorized, rec.Code, "missing signed channel/account must be rejected")
 	assert.Empty(t, store.activityInput.AccountID)
 
-	req = httptest.NewRequest(http.MethodGet, "/api/v1/web/account/activity", nil)
+	req = httptest.NewRequest(http.MethodGet, "/v1/web/account/activity", nil)
 	ctx := context.WithValue(req.Context(), internalChannelKey, "web")
 	rec = httptest.NewRecorder()
 	wrapped.ServeHTTP(rec, req.WithContext(ctx))
 	assert.Equal(t, http.StatusUnauthorized, rec.Code, "missing account ID must be rejected")
 	assert.Empty(t, store.activityInput.AccountID)
 
-	req = httptest.NewRequest(http.MethodGet, "/api/v1/web/account/activity", nil)
+	req = httptest.NewRequest(http.MethodGet, "/v1/web/account/activity", nil)
 	ctx = context.WithValue(req.Context(), internalChannelKey, "web")
 	ctx = context.WithValue(ctx, internalAccountIDKey, accountID)
 	rec = httptest.NewRecorder()

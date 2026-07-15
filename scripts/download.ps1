@@ -20,7 +20,7 @@ $body = $reqObj | ConvertTo-Json
 $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($body)
 
 try {
-    $resp = Invoke-WebRequest -Uri "$Server/api/v1/download" -Method Post -ContentType "application/json; charset=utf-8" -Body $bodyBytes -TimeoutSec 10
+    $resp = Invoke-WebRequest -Uri "$Server/v1/download" -Method Post -ContentType "application/json; charset=utf-8" -Body $bodyBytes -TimeoutSec 10
 } catch {
     Write-Host "  FAILED to start download: $_" -ForegroundColor Red
     exit 1
@@ -63,7 +63,7 @@ while ($true) {
     Start-Sleep -Milliseconds 300
 
     try {
-        $status = Invoke-RestMethod -Uri "$Server/api/v1/download/$taskId" -TimeoutSec 5
+        $status = Invoke-RestMethod -Uri "$Server/v1/download/$taskId" -TimeoutSec 5
     } catch {
         continue
     }

@@ -108,7 +108,7 @@ func cacheBillingHandler(t *testing.T, cached, fresh *extract.Result) (http.Hand
 }
 
 func serveAuthenticatedExtract(handler http.Handler) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/extract", bytes.NewBufferString(`{"url":"https://example.com/post"}`))
+	req := httptest.NewRequest(http.MethodPost, "/v1/extract", bytes.NewBufferString(`{"url":"https://example.com/post"}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-User-API-Key", "valid")
 	rec := httptest.NewRecorder()

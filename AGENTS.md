@@ -123,33 +123,37 @@ registry when empty) vs `external.dlp` (set explicitly by the yt-dlp extractor).
 
 All responses: `{"ok": bool, "data": {...}, "error": "code", "message": "...", "response_time_ms": N}`
 
-### Public (client-facing, requires server-to-server auth: API key + session + nonce + HMAC)
+### Public (client-facing, optional X-User-API-Key or guest quota)
 
 | Method | Path                              | Purpose                        |
 |--------|-----------------------------------|--------------------------------|
 | GET    | /health                           | status, version, memory, uptime (no auth) |
-| POST   | /api/v1/extract                   | `{url}` → media result (cached) |
-| POST   | /api/v1/download                  | `{url, filename?, author?, title?}` → task id |
-| GET    | /api/v1/download/{id}             | task status                    |
-| DELETE | /api/v1/download/{id}             | cancel + cleanup               |
-| GET    | /api/v1/download/{id}/file        | stream completed file          |
-| POST   | /api/v1/merge                     | `{video_url, audio_url, format?}` → output |
-| POST   | /api/v1/convert                   | `{url, format, audio_only?}` → output |
+| POST   | /v1/extract                   | `{url}` → media result (cached) |
+| POST   | /v1/download                  | `{url, filename?, author?, title?}` → task id |
+| GET    | /v1/download/{id}             | task status                    |
+| DELETE | /v1/download/{id}             | cancel + cleanup               |
+| GET    | /v1/download/{id}/file        | stream completed file          |
+| POST   | /v1/merge                     | `{video_url, audio_url, format?}` → output |
+| POST   | /v1/convert                   | `{url, format, audio_only?}` → output |
+| POST   | /v1/auth/keys                 | create personal API key        |
+| GET    | /v1/auth/keys                 | list personal API keys         |
+| DELETE | /v1/auth/keys/{id}            | revoke personal API key        |
+| GET    | /v1/openapi.json              | OpenAPI 3.0 specification      |
 
-### Nuxt upstream (server-to-server)
+### Nuxt upstream (server-to-server HMAC V2)
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| * | /api/v1/web/* | HMAC V2-authenticated browser-web proxy operations |
-| * | /api/v1/internal/operator/* | HMAC V2-authenticated canonical runtime monitoring |
+| * | /v1/web/* | HMAC V2-authenticated browser-web proxy operations |
+| * | /v1/internal/operator/* | HMAC V2-authenticated canonical runtime monitoring |
 
-### Internal (server management)
+### Internal (server management, loopback or INTERNAL_API_KEY)
 
 | Method | Path                              | Purpose                        |
 |--------|-----------------------------------|--------------------------------|
-| POST   | /api/v1/cookies                   | `{domain, cookies}`            |
-| GET    | /api/v1/cookies                   | list accounts + health         |
-| DELETE | /api/v1/cookies/{id}              | remove account                 |
+| POST   | /v1/cookies                   | `{domain, cookies}`            |
+| GET    | /v1/cookies                   | list accounts + health         |
+| DELETE | /v1/cookies/{id}              | remove account                 |
 
 ## Shared utility packages
 
@@ -189,7 +193,7 @@ copies of string/URL/quality utilities.
 - Logging: only lifecycle events at INFO; outgoing HTTP only logged on error (WRN); poll requests silenced
 - **SSRF validation on ALL user-supplied URLs** — including `audio_url`, redirect targets, tikwm responses
 - **ffmpeg paths validated** — reject protocol prefixes (`concat:`, `http://`, `pipe:`, etc.)
-- **Internal endpoints** (`/api/v1/cookies`) require loopback or `INTERNAL_API_KEY`
+- **Internal endpoints** (`/v1/cookies`) require loopback or `INTERNAL_API_KEY`
 
 ## Known Limitations & Workarounds
 
@@ -269,7 +273,7 @@ All outgoing requests pass through `security.ValidateURL` which blocks:
 
 ### Server-to-server HMAC (`internal/api/auth.go`)
 
-Only Nuxt-facing `/api/v1/web/*` and `/api/v1/internal/operator/*` routes require internal authentication. Nuxt sends an HMAC V2-SHA256 signature over the method, escaped path, canonical query, timestamp, nonce, raw-body hash, trusted web channel, account ID, and operator role where applicable. The backend verifies the signature before atomically consuming the one-time nonce.
+Only Nuxt-facing `/v1/web/*` and `/v1/internal/operator/*` routes require internal authentication. Nuxt sends an HMAC V2-SHA256 signature over the method, escaped path, canonical query, timestamp, nonce, raw-body hash, trusted web channel, account ID, and operator role where applicable. The backend verifies the signature before atomically consuming the one-time nonce.
 
 | Header | Protection |
 |---|---|
@@ -277,7 +281,7 @@ Only Nuxt-facing `/api/v1/web/*` and `/api/v1/internal/operator/*` routes requir
 | `X-Nonce` | 16 random bytes encoded as 32 lowercase hex; rejects replays |
 | `X-Signature` | Binds method, path, query, and exact request body to `HMAC_SECRET` |
 
-Direct public `/api/v1/*` media routes intentionally do not require internal HMAC headers. They use optional `X-User-API-Key` or the guest quota. The browser-facing Nuxt layer retains its own session, CSRF, origin, challenge, and rate-limit protections.
+Direct public `/v1/*` media routes intentionally do not require internal HMAC headers. They use optional `X-User-API-Key` or the guest quota. The browser-facing Nuxt layer retains its own session, CSRF, origin, challenge, and rate-limit protections.
 
 **Startup guard**: if `HOST` binds beyond loopback and `HMAC_SECRET` is empty, the server refuses to start (`config.ValidateStartupSecurity`).
 
@@ -310,12 +314,33 @@ Direct public `/api/v1/*` media routes intentionally do not require internal HMA
 - Per-IP sliding-window rate limiting (uses `RemoteAddr` only, ignores XFF)
   - Fails closed when IP tracking exceeds capacity (100k IPs)
 - Cookie values never exposed in list endpoint responses
-- Cookie-management endpoints (`/api/v1/cookies`) remain restricted:
+- Cookie-management endpoints (`/v1/cookies`) remain restricted:
   - Default: loopback-only (127.0.0.1, ::1)
   - With `INTERNAL_API_KEY`: Bearer token auth from any source
 - Request IDs sanitized (alphanumeric + dashes, max 64 chars)
 - Download chunks verified on assembly (size mismatch = error, not silent corruption)
 - yt-dlp subprocess: URL scheme whitelist (http/https only), stdout capped, process group kill
+
+## Docker
+
+Multi-stage `Dockerfile` builds both `fetchmoona` and `telegram-bot` binaries:
+
+```sh
+docker compose up -d --build    # build + start API (8080) + telegram-bot (8082)
+docker compose logs -f          # tail logs
+docker compose down             # stop + remove
+```
+
+Both services share the same image with distinct entrypoints. The API does not depend on the bot — they are peers that share Postgres, Redis, and the downloads volume.
+
+## Telegram Bot
+
+Production uses webhook at `/webhook/telegram` (secret-verified, body-limited).
+Development uses long polling (webhooks forbidden in dev).
+- Bot calls the shared Go extractor/download core directly (no public HTTP API)
+- Requires Redis (`TELEGRAM_REDIS_URL`) for one-time callbacks + unlinked-guest quota in production
+- Railway: public Nuxt service sets `TRUST_PROXY=true`; private FetchMoona + bot must not trust public XFF
+- Dedicated `cmd/telegram-bot/main.go` with `internal/telegram/` (client, runtime, webhook, poller, dispatcher)
 
 ## Testing
 

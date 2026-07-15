@@ -128,7 +128,7 @@ func sendTelegramWebhook(t *testing.T, webhook http.Handler, update Update) {
 	t.Helper()
 	body, err := json.Marshal(update)
 	require.NoError(t, err)
-	req := httptest.NewRequest(http.MethodPost, "/webhook", bytes.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, "/webhook/telegram", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(telegramSecretHeader, "telegram-integration-secret")
 	rec := httptest.NewRecorder()

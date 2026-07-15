@@ -9,7 +9,7 @@ import (
 	"fetchmoona/internal/httpx/cookie"
 )
 
-// cookieHandler handles the /api/v1/cookies endpoints.
+// cookieHandler handles the /v1/cookies endpoints.
 type cookieHandler struct {
 	pool *cookie.Pool
 	log  *slog.Logger
@@ -24,7 +24,7 @@ type cookieRequest struct {
 	Cookies string `json:"cookies"`
 }
 
-// add handles POST /api/v1/cookies.
+// add handles POST /v1/cookies.
 func (h *cookieHandler) add(w http.ResponseWriter, r *http.Request) {
 	var req cookieRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -45,7 +45,7 @@ func (h *cookieHandler) add(w http.ResponseWriter, r *http.Request) {
 	respondOK(r, w, map[string]string{"id": id, "domain": req.Domain})
 }
 
-// list handles GET /api/v1/cookies, omitting raw cookie values.
+// list handles GET /v1/cookies, omitting raw cookie values.
 func (h *cookieHandler) list(w http.ResponseWriter, r *http.Request) {
 	accounts := h.pool.List()
 
@@ -72,7 +72,7 @@ func (h *cookieHandler) list(w http.ResponseWriter, r *http.Request) {
 	respondOK(r, w, views)
 }
 
-// remove handles DELETE /api/v1/cookies/{id}.
+// remove handles DELETE /v1/cookies/{id}.
 func (h *cookieHandler) remove(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if !h.pool.Remove(id) {

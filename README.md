@@ -200,14 +200,14 @@ Get cookies from browser DevTools → Application → Cookies:
 | Method | Path | Purpose | Auth |
 |--------|------|---------|------|
 | `GET` | `/health` | Status, version, memory, uptime | None |
-| `GET` | `/api/v1/openapi.json` | OpenAPI 3.0 spec (machine-readable) | None |
-| `POST` | `/api/v1/extract` | Extract media from URL | Optional `X-User-API-Key` |
-| `POST` | `/api/v1/download` | Start download task | Optional `X-User-API-Key` |
-| `GET` | `/api/v1/download/{id}` | Task status | Optional `X-User-API-Key` |
-| `DELETE` | `/api/v1/download/{id}` | Cancel download | Optional `X-User-API-Key` |
-| `GET` | `/api/v1/download/{id}/file` | Stream completed file | Optional `X-User-API-Key` |
-| `POST` | `/api/v1/merge` | Merge video + audio (requires ffmpeg) | Optional `X-User-API-Key` |
-| `POST` | `/api/v1/convert` | Convert format (requires ffmpeg) | Optional `X-User-API-Key` |
+| `GET` | `/v1/openapi.json` | OpenAPI 3.0 spec (machine-readable) | None |
+| `POST` | `/v1/extract` | Extract media from URL | Optional `X-User-API-Key` |
+| `POST` | `/v1/download` | Start download task | Optional `X-User-API-Key` |
+| `GET` | `/v1/download/{id}` | Task status | Optional `X-User-API-Key` |
+| `DELETE` | `/v1/download/{id}` | Cancel download | Optional `X-User-API-Key` |
+| `GET` | `/v1/download/{id}/file` | Stream completed file | Optional `X-User-API-Key` |
+| `POST` | `/v1/merge` | Merge video + audio (requires ffmpeg) | Optional `X-User-API-Key` |
+| `POST` | `/v1/convert` | Convert format (requires ffmpeg) | Optional `X-User-API-Key` |
 
 ### User API-key lifecycle
 

@@ -21,14 +21,14 @@ cd /opt/fetchmoona
 
 ```
 Health:    GET    https://request-ate-efficiently-learn.trycloudflare.com/health
-OpenAPI:   GET    https://request-ate-efficiently-learn.trycloudflare.com/api/v1/openapi.json
-Extract:   POST   https://request-ate-efficiently-learn.trycloudflare.com/api/v1/extract
-Download:  POST   https://request-ate-efficiently-learn.trycloudflare.com/api/v1/download
-Status:    GET    https://request-ate-efficiently-learn.trycloudflare.com/api/v1/download/{id}
-File:      GET    https://request-ate-efficiently-learn.trycloudflare.com/api/v1/download/{id}/file
-Cancel:    DELETE https://request-ate-efficiently-learn.trycloudflare.com/api/v1/download/{id}
-Merge:     POST   https://request-ate-efficiently-learn.trycloudflare.com/api/v1/merge
-Convert:   POST   https://request-ate-efficiently-learn.trycloudflare.com/api/v1/convert
+OpenAPI:   GET    https://request-ate-efficiently-learn.trycloudflare.com/v1/openapi.json
+Extract:   POST   https://request-ate-efficiently-learn.trycloudflare.com/v1/extract
+Download:  POST   https://request-ate-efficiently-learn.trycloudflare.com/v1/download
+Status:    GET    https://request-ate-efficiently-learn.trycloudflare.com/v1/download/{id}
+File:      GET    https://request-ate-efficiently-learn.trycloudflare.com/v1/download/{id}/file
+Cancel:    DELETE https://request-ate-efficiently-learn.trycloudflare.com/v1/download/{id}
+Merge:     POST   https://request-ate-efficiently-learn.trycloudflare.com/v1/merge
+Convert:   POST   https://request-ate-efficiently-learn.trycloudflare.com/v1/convert
 Cookies:   POST   https://request-ate-efficiently-learn.trycloudflare.com/api/v1/cookies (internal)
 ```
 
@@ -81,10 +81,10 @@ $base = "https://request-ate-efficiently-learn.trycloudflare.com"
 Invoke-RestMethod "$base/health"
 
 # Extract TikTok
-Invoke-RestMethod -Uri "$base/api/v1/extract" -Method POST -ContentType "application/json" -Body '{"url":"https://www.tiktok.com/@khaborofficial/video/7510093618498697478"}'
+*    Invoke-RestMethod -Uri "$base/v1/extract" -Method POST -ContentType "application/json" -Body '{"url":"https://www.tiktok.com/@khaborofficial/video/7510093618498697478"}'
 
 # Extract YouTube
-Invoke-RestMethod -Uri "$base/api/v1/extract" -Method POST -ContentType "application/json" -Body '{"url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ"}'
+*    Invoke-RestMethod -Uri "$base/v1/extract" -Method POST -ContentType "application/json" -Body '{"url":"https://www.youtube.com/watch?v=dQw4w9WgQcX"}'
 
 # Full fetch (extract + download)
 .\scripts\fetch.ps1 "https://vt.tiktok.com/ZSxQSEubN/" -Server $base

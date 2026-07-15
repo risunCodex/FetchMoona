@@ -86,22 +86,22 @@ func TestCanonicalQuery(t *testing.T) {
 func TestCanonicalRequest(t *testing.T) {
 	body := []byte("raw\nbody")
 	bodyHash := sha256.Sum256(body)
-	wantV2 := "DOWNARIA-HMAC-V2\nPOST\n/api/v1/web/download/item%2Fpart\na=1&flag=\n1720699200\n0123456789abcdef0123456789abcdef\nweb\n8d3e5f4a-1b2c-4d6e-8f90-a1b2c3d4e5f6\n\n" + hex.EncodeToString(bodyHash[:])
-	assert.Equal(t, wantV2, CanonicalRequestV2("post", "/api/v1/web/download/item%2Fpart", "a=1&flag=", "1720699200", "0123456789abcdef0123456789abcdef", "web", "8d3e5f4a-1b2c-4d6e-8f90-a1b2c3d4e5f6", body))
+	wantV2 := "DOWNARIA-HMAC-V2\nPOST\n/v1/web/download/item%2Fpart\na=1&flag=\n1720699200\n0123456789abcdef0123456789abcdef\nweb\n8d3e5f4a-1b2c-4d6e-8f90-a1b2c3d4e5f6\n\n" + hex.EncodeToString(bodyHash[:])
+	assert.Equal(t, wantV2, CanonicalRequestV2("post", "/v1/web/download/item%2Fpart", "a=1&flag=", "1720699200", "0123456789abcdef0123456789abcdef", "web", "8d3e5f4a-1b2c-4d6e-8f90-a1b2c3d4e5f6", body))
 
-	wantV2Guest := "DOWNARIA-HMAC-V2\nPOST\n/api/v1/web/download/item%2Fpart\na=1&flag=\n1720699200\n0123456789abcdef0123456789abcdef\nweb\n\n\n" + hex.EncodeToString(bodyHash[:])
-	assert.Equal(t, wantV2Guest, CanonicalRequestV2("post", "/api/v1/web/download/item%2Fpart", "a=1&flag=", "1720699200", "0123456789abcdef0123456789abcdef", "web", "", body))
+	wantV2Guest := "DOWNARIA-HMAC-V2\nPOST\n/v1/web/download/item%2Fpart\na=1&flag=\n1720699200\n0123456789abcdef0123456789abcdef\nweb\n\n\n" + hex.EncodeToString(bodyHash[:])
+	assert.Equal(t, wantV2Guest, CanonicalRequestV2("post", "/v1/web/download/item%2Fpart", "a=1&flag=", "1720699200", "0123456789abcdef0123456789abcdef", "web", "", body))
 
 	// Operator V2 includes operatorRole after accountID.
-	wantV2Op := "DOWNARIA-HMAC-V2\nPOST\n/api/v1/internal/operator/runtime/tasks\na=1&flag=\n1720699200\n0123456789abcdef0123456789abcdef\nweb\n8d3e5f4a-1b2c-4d6e-8f90-a1b2c3d4e5f6\nadmin\n" + hex.EncodeToString(bodyHash[:])
-	assert.Equal(t, wantV2Op, CanonicalRequestV2Operator("post", "/api/v1/internal/operator/runtime/tasks", "a=1&flag=", "1720699200", "0123456789abcdef0123456789abcdef", "web", "8d3e5f4a-1b2c-4d6e-8f90-a1b2c3d4e5f6", "admin", body))
+	wantV2Op := "DOWNARIA-HMAC-V2\nPOST\n/v1/internal/operator/runtime/tasks\na=1&flag=\n1720699200\n0123456789abcdef0123456789abcdef\nweb\n8d3e5f4a-1b2c-4d6e-8f90-a1b2c3d4e5f6\nadmin\n" + hex.EncodeToString(bodyHash[:])
+	assert.Equal(t, wantV2Op, CanonicalRequestV2Operator("post", "/v1/internal/operator/runtime/tasks", "a=1&flag=", "1720699200", "0123456789abcdef0123456789abcdef", "web", "8d3e5f4a-1b2c-4d6e-8f90-a1b2c3d4e5f6", "admin", body))
 }
 
 func TestInternalHMACAuth_ValidCanonicalRequestRestoresBody(t *testing.T) {
 	auth := newTestAuth(t)
 	body := `{"url":"https://example.com/video"}`
 	timestamp := fmt.Sprintf("%d", time.Now().Unix())
-	req := signedInternalRequest(t, http.MethodPost, "/api/v1/web/extract?tag=two&tag=one&flag", timestamp, testNonce(1), body)
+	req := signedInternalRequest(t, http.MethodPost, "/v1/web/extract?tag=two&tag=one&flag", timestamp, testNonce(1), body)
 
 	handler := protectedHandler(auth, func(w http.ResponseWriter, r *http.Request) {
 		restored, err := io.ReadAll(r.Body)
@@ -121,7 +121,7 @@ func TestInternalHMACAuth_WebRequiresV2Attribution(t *testing.T) {
 	timestamp := fmt.Sprintf("%d", time.Now().Unix())
 	handler := protectedHandler(auth, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
 
-	guest := signedInternalRequest(t, http.MethodGet, "/api/v1/web/download/task", timestamp, testNonce(4), "")
+	guest := signedInternalRequest(t, http.MethodGet, "/v1/web/download/task", timestamp, testNonce(4), "")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, guest)
 	assert.Equal(t, http.StatusNoContent, rec.Code)
@@ -138,9 +138,9 @@ func TestInternalHMACAuth_WebRequiresV2Attribution(t *testing.T) {
 		{name: "duplicate account", mutate: func(req *http.Request) { req.Header.Add("X-DA-Account-ID", "8d3e5f4a-1b2c-4d6e-8f90-a1b2c3d4e5f6") }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			req := signedInternalRequest(t, http.MethodGet, "/api/v1/web/download/task", timestamp, testNonce(5+i), "")
+			req := signedInternalRequest(t, http.MethodGet, "/v1/web/download/task", timestamp, testNonce(5+i), "")
 			if test.name == "modified valid account" {
-				req = signedInternalRequestWithAccount(t, http.MethodGet, "/api/v1/web/download/task", timestamp, testNonce(5+i), "", "0d3e5f4a-1b2c-4d6e-8f90-a1b2c3d4e5f6")
+				req = signedInternalRequestWithAccount(t, http.MethodGet, "/v1/web/download/task", timestamp, testNonce(5+i), "", "0d3e5f4a-1b2c-4d6e-8f90-a1b2c3d4e5f6")
 			}
 			test.mutate(req)
 			rec := httptest.NewRecorder()
@@ -154,7 +154,7 @@ func TestInternalHMACAuth_WebNormalizesOptionalAccountUUID(t *testing.T) {
 	auth := newTestAuth(t)
 	timestamp := fmt.Sprintf("%d", time.Now().Unix())
 	canonicalAccountID := "8d3e5f4a-1b2c-4d6e-8f90-a1b2c3d4e5f6"
-	req := signedInternalRequestWithAccount(t, http.MethodGet, "/api/v1/web/download/task", timestamp, testNonce(20), "", canonicalAccountID)
+	req := signedInternalRequestWithAccount(t, http.MethodGet, "/v1/web/download/task", timestamp, testNonce(20), "", canonicalAccountID)
 	req.Header.Set("X-DA-Account-ID", strings.ToUpper(canonicalAccountID))
 	rec := httptest.NewRecorder()
 	protectedHandler(auth, func(w http.ResponseWriter, r *http.Request) {
@@ -173,7 +173,7 @@ func TestInternalHMACAuth_BindsAllCanonicalComponents(t *testing.T) {
 		mutate func(*http.Request)
 	}{
 		{name: "method", mutate: func(req *http.Request) { req.Method = http.MethodGet }},
-		{name: "path", mutate: func(req *http.Request) { req.URL.Path = "/api/v1/web/convert" }},
+		{name: "path", mutate: func(req *http.Request) { req.URL.Path = "/v1/web/convert" }},
 		{name: "query", mutate: func(req *http.Request) { req.URL.RawQuery = "tag=one&tag=three&flag" }},
 		{name: "body", mutate: func(req *http.Request) {
 			req.Body = io.NopCloser(strings.NewReader(`{"url":"https://example.com/other"}`))
@@ -188,7 +188,7 @@ func TestInternalHMACAuth_BindsAllCanonicalComponents(t *testing.T) {
 	for i, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
 			auth := newTestAuth(t)
-			req := signedInternalRequest(t, http.MethodPost, "/api/v1/web/extract?tag=two&tag=one&flag", timestamp, testNonce(i+10), body)
+			req := signedInternalRequest(t, http.MethodPost, "/v1/web/extract?tag=two&tag=one&flag", timestamp, testNonce(i+10), body)
 			test.mutate(req)
 			rec := httptest.NewRecorder()
 			protectedHandler(auth, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }).ServeHTTP(rec, req)
@@ -200,7 +200,7 @@ func TestInternalHMACAuth_BindsAllCanonicalComponents(t *testing.T) {
 func TestInternalHMACAuth_FileQueryIsSigned(t *testing.T) {
 	auth := newTestAuth(t)
 	timestamp := fmt.Sprintf("%d", time.Now().Unix())
-	target := "/api/v1/web/download/task-1/file?expires=1720699500&signature=anti-hotlink&tag=a%20b"
+	target := "/v1/web/download/task-1/file?expires=1720699500&signature=anti-hotlink&tag=a%20b"
 	valid := signedInternalRequest(t, http.MethodGet, target, timestamp, testNonce(30), "")
 	handler := protectedHandler(auth, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	rec := httptest.NewRecorder()
@@ -229,7 +229,7 @@ func TestInternalHMACAuth_RejectsMissingAndMalformedHeaders(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			auth := newTestAuth(t)
-			req := signedInternalRequest(t, http.MethodGet, "/api/v1/web/download/task", timestamp, testNonce(40), "")
+			req := signedInternalRequest(t, http.MethodGet, "/v1/web/download/task", timestamp, testNonce(40), "")
 			test.mutate(req)
 			rec := httptest.NewRecorder()
 			protectedHandler(auth, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }).ServeHTTP(rec, req)
@@ -247,7 +247,7 @@ func TestInternalHMACAuth_RejectsExpiredAndFutureTimestamps(t *testing.T) {
 	} {
 		t.Run(timestamp, func(t *testing.T) {
 			auth := newTestAuth(t)
-			req := signedInternalRequest(t, http.MethodGet, "/api/v1/web/download/task", timestamp, testNonce(50+i), "")
+			req := signedInternalRequest(t, http.MethodGet, "/v1/web/download/task", timestamp, testNonce(50+i), "")
 			rec := httptest.NewRecorder()
 			protectedHandler(auth, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }).ServeHTTP(rec, req)
 			assert.Equal(t, http.StatusUnauthorized, rec.Code)
@@ -261,18 +261,18 @@ func TestInternalHMACAuth_InvalidSignatureDoesNotConsumeNonce(t *testing.T) {
 	nonce := testNonce(60)
 	handler := protectedHandler(auth, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
 
-	invalid := signedInternalRequest(t, http.MethodGet, "/api/v1/web/download/task", timestamp, nonce, "")
+	invalid := signedInternalRequest(t, http.MethodGet, "/v1/web/download/task", timestamp, nonce, "")
 	invalid.Header.Set("X-Signature", strings.Repeat("0", 64))
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, invalid)
 	assert.Equal(t, http.StatusUnauthorized, rec.Code)
 
-	valid := signedInternalRequest(t, http.MethodGet, "/api/v1/web/download/task", timestamp, nonce, "")
+	valid := signedInternalRequest(t, http.MethodGet, "/v1/web/download/task", timestamp, nonce, "")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, valid)
 	assert.Equal(t, http.StatusNoContent, rec.Code)
 
-	replay := signedInternalRequest(t, http.MethodGet, "/api/v1/web/download/task", timestamp, nonce, "")
+	replay := signedInternalRequest(t, http.MethodGet, "/v1/web/download/task", timestamp, nonce, "")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, replay)
 	assert.Equal(t, http.StatusUnauthorized, rec.Code)
@@ -287,7 +287,7 @@ func TestNonceStore_FailsClosedAtCapacity(t *testing.T) {
 
 func TestInternalHMACAuth_FailsClosedWithoutSecret(t *testing.T) {
 	auth := newTestAuthWithConfig(t, config.Config{HMACMaxAge: time.Minute})
-	req := signedInternalRequest(t, http.MethodGet, "/api/v1/web/download/task", fmt.Sprintf("%d", time.Now().Unix()), testNonce(80), "")
+	req := signedInternalRequest(t, http.MethodGet, "/v1/web/download/task", fmt.Sprintf("%d", time.Now().Unix()), testNonce(80), "")
 	rec := httptest.NewRecorder()
 	protectedHandler(auth, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }).ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusUnauthorized, rec.Code)

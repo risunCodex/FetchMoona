@@ -28,6 +28,10 @@ Operation costs are extract = 1, download = 1, and merge = 0. A validated cached
 				"url":         "http://localhost:8080",
 				"description": "Local development server",
 			},
+			{
+				"url":         "https://api.downaria.web.id",
+				"description": "Production server",
+			},
 		},
 		"security": []map[string]interface{}{
 			{"UserAPIKey": []string{}},
@@ -53,7 +57,7 @@ Operation costs are extract = 1, download = 1, and merge = 0. A validated cached
 					},
 				},
 			},
-			"/api/v1/extract": map[string]interface{}{
+			"/v1/extract": map[string]interface{}{
 				"post": map[string]interface{}{
 					"summary":     "Extract media metadata",
 					"description": "Extracts media metadata from a URL. X-User-API-Key is optional; callers without one use the guest quota.",
@@ -112,7 +116,7 @@ Operation costs are extract = 1, download = 1, and merge = 0. A validated cached
 					},
 				},
 			},
-			"/api/v1/download": map[string]interface{}{
+			"/v1/download": map[string]interface{}{
 				"post": map[string]interface{}{
 					"summary":     "Start download",
 					"description": "Starts a new download task. Returns a task ID for tracking progress.",
@@ -161,7 +165,7 @@ Operation costs are extract = 1, download = 1, and merge = 0. A validated cached
 					},
 				},
 			},
-			"/api/v1/download/{id}": map[string]interface{}{
+			"/v1/download/{id}": map[string]interface{}{
 				"get": map[string]interface{}{
 					"summary":     "Get download status",
 					"description": "Returns the current status of a download task.",
@@ -239,7 +243,7 @@ Operation costs are extract = 1, download = 1, and merge = 0. A validated cached
 					},
 				},
 			},
-			"/api/v1/download/{id}/file": map[string]interface{}{
+			"/v1/download/{id}/file": map[string]interface{}{
 				"get": map[string]interface{}{
 					"summary":     "Download file",
 					"description": "Streams the completed download file. Supports optional signature parameter for anti-hotlinking.",
@@ -319,7 +323,7 @@ Operation costs are extract = 1, download = 1, and merge = 0. A validated cached
 					},
 				},
 			},
-			"/api/v1/merge": map[string]interface{}{
+			"/v1/merge": map[string]interface{}{
 				"post": map[string]interface{}{
 					"summary":     "Merge video and audio",
 					"description": "Downloads video and audio files, then merges them using ffmpeg.",
@@ -368,7 +372,7 @@ Operation costs are extract = 1, download = 1, and merge = 0. A validated cached
 					},
 				},
 			},
-			"/api/v1/convert": map[string]interface{}{
+			"/v1/convert": map[string]interface{}{
 				"post": map[string]interface{}{
 					"summary":     "Convert media format",
 					"description": "Downloads a media file and converts it to the specified format using ffmpeg.",
@@ -417,7 +421,7 @@ Operation costs are extract = 1, download = 1, and merge = 0. A validated cached
 					},
 				},
 			},
-			"/api/v1/auth/keys": map[string]interface{}{
+			"/v1/auth/keys": map[string]interface{}{
 				"post": map[string]interface{}{
 					"summary":     "Generate new API key",
 					"description": "Generates a new API key for the authenticated user. The key is returned only once.",
@@ -483,7 +487,7 @@ Operation costs are extract = 1, download = 1, and merge = 0. A validated cached
 					},
 				},
 			},
-			"/api/v1/auth/keys/{id}": map[string]interface{}{
+			"/v1/auth/keys/{id}": map[string]interface{}{
 				"delete": map[string]interface{}{
 					"summary":     "Revoke API key",
 					"description": "Revokes an API key for the authenticated user.",
@@ -533,7 +537,7 @@ Operation costs are extract = 1, download = 1, and merge = 0. A validated cached
 					},
 				},
 			},
-			"/api/v1/openapi.json": map[string]interface{}{
+			"/v1/openapi.json": map[string]interface{}{
 				"get": map[string]interface{}{
 					"summary":     "Get OpenAPI specification",
 					"description": "Returns the OpenAPI 3.0 specification for this API.",
@@ -1084,7 +1088,7 @@ Operation costs are extract = 1, download = 1, and merge = 0. A validated cached
 	}
 }
 
-// openAPIHandler serves the OpenAPI specification at GET /api/v1/openapi.json.
+// openAPIHandler serves the OpenAPI specification at GET /v1/openapi.json.
 func openAPIHandler(w http.ResponseWriter, r *http.Request) {
 	spec := GenerateOpenAPISpec()
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")

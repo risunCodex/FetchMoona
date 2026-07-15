@@ -95,7 +95,7 @@ func TestOperatorRuntimeIngressUsesHMACMux(t *testing.T) {
 	// The operator prefix must enter the HMAC-protected Nuxt mux. A missing
 	// signature is therefore rejected as 401; a root-mux 404 would mean the
 	// route is unreachable even for a correctly authenticated operator.
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/internal/operator/runtime/tasks", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v1/internal/operator/runtime/tasks", nil)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusUnauthorized, rec.Code)
@@ -106,14 +106,14 @@ func TestExtract_BadRequest(t *testing.T) {
 
 	// Missing URL
 	body := `{"url":""}`
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/extract", bytes.NewBufferString(body))
+	req := httptest.NewRequest(http.MethodPost, "/v1/extract", bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 
 	// Invalid JSON
-	req = httptest.NewRequest(http.MethodPost, "/api/v1/extract", bytes.NewBufferString("{invalid"))
+	req = httptest.NewRequest(http.MethodPost, "/v1/extract", bytes.NewBufferString("{invalid"))
 	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -123,7 +123,7 @@ func TestExtract_BadRequest(t *testing.T) {
 func TestExtract_UnsupportedPlatform(t *testing.T) {
 	handler := setupTestServer(t)
 	body := `{"url":"https://example.com/unknown"}`
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/extract", bytes.NewBufferString(body))
+	req := httptest.NewRequest(http.MethodPost, "/v1/extract", bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -137,7 +137,7 @@ func TestExtract_UnsupportedPlatform(t *testing.T) {
 func TestExtract_SSRFBlocked(t *testing.T) {
 	handler := setupTestServer(t)
 	body := `{"url":"http://169.254.169.254/metadata"}`
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/extract", bytes.NewBufferString(body))
+	req := httptest.NewRequest(http.MethodPost, "/v1/extract", bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -148,7 +148,7 @@ func TestDownload_BadRequest(t *testing.T) {
 	handler := setupTestServer(t)
 
 	body := `{"url":""}`
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/download", bytes.NewBufferString(body))
+	req := httptest.NewRequest(http.MethodPost, "/v1/download", bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -158,7 +158,7 @@ func TestDownload_BadRequest(t *testing.T) {
 func TestDownload_SSRFBlocked(t *testing.T) {
 	handler := setupTestServer(t)
 	body := `{"url":"http://10.0.0.1/secret"}`
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/download", bytes.NewBufferString(body))
+	req := httptest.NewRequest(http.MethodPost, "/v1/download", bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -170,7 +170,7 @@ func TestMerge_BadRequest(t *testing.T) {
 
 	// Missing video_url
 	body := `{"audio_url":"https://cdn.com/a.m4a"}`
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/merge", bytes.NewBufferString(body))
+	req := httptest.NewRequest(http.MethodPost, "/v1/merge", bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -180,7 +180,7 @@ func TestMerge_BadRequest(t *testing.T) {
 func TestMerge_SSRFBlocked(t *testing.T) {
 	handler := setupTestServer(t)
 	body := `{"video_url":"http://192.168.1.1/v.mp4","audio_url":"https://cdn.com/a.m4a"}`
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/merge", bytes.NewBufferString(body))
+	req := httptest.NewRequest(http.MethodPost, "/v1/merge", bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -192,7 +192,7 @@ func TestConvert_BadRequest(t *testing.T) {
 
 	// Missing format
 	body := `{"url":"https://cdn.com/v.mp4"}`
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/convert", bytes.NewBufferString(body))
+	req := httptest.NewRequest(http.MethodPost, "/v1/convert", bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -204,7 +204,7 @@ func TestCookies_AddAndList(t *testing.T) {
 
 	// Add
 	body := `{"domain":"test.com","cookies":"session=abc; token=xyz"}`
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/cookies", bytes.NewBufferString(body))
+	req := httptest.NewRequest(http.MethodPost, "/v1/cookies", bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.RemoteAddr = "127.0.0.1:12345"
 	rec := httptest.NewRecorder()
@@ -216,7 +216,7 @@ func TestCookies_AddAndList(t *testing.T) {
 	assert.True(t, addResp.OK)
 
 	// List
-	req = httptest.NewRequest(http.MethodGet, "/api/v1/cookies", nil)
+	req = httptest.NewRequest(http.MethodGet, "/v1/cookies", nil)
 	req.RemoteAddr = "127.0.0.1:12345"
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -225,7 +225,7 @@ func TestCookies_AddAndList(t *testing.T) {
 
 func TestCookies_DeleteNotFound(t *testing.T) {
 	handler := setupTestServer(t)
-	req := httptest.NewRequest(http.MethodDelete, "/api/v1/cookies/nonexistent-id", nil)
+	req := httptest.NewRequest(http.MethodDelete, "/v1/cookies/nonexistent-id", nil)
 	req.RemoteAddr = "127.0.0.1:12345"
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -234,7 +234,7 @@ func TestCookies_DeleteNotFound(t *testing.T) {
 
 func TestDownload_StatusNotFound(t *testing.T) {
 	handler := setupTestServer(t)
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/download/nonexistent", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v1/download/nonexistent", nil)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusNotFound, rec.Code)
@@ -245,7 +245,7 @@ func TestIngressContracts_ProgrammaticRoutesNeedNoInternalHeaders(t *testing.T) 
 
 	// Guest programmatic traffic reaches the public handler without an internal
 	// signature. A bad media request proves it was not rejected by auth first.
-	guest := httptest.NewRequest(http.MethodPost, "/api/v1/extract", bytes.NewBufferString(`{"url":""}`))
+	guest := httptest.NewRequest(http.MethodPost, "/v1/extract", bytes.NewBufferString(`{"url":""}`))
 	guest.Header.Set("Content-Type", "application/json")
 	guestRec := httptest.NewRecorder()
 	handler.ServeHTTP(guestRec, guest)
@@ -254,7 +254,7 @@ func TestIngressContracts_ProgrammaticRoutesNeedNoInternalHeaders(t *testing.T) 
 	// Programmatic API key traffic reaches the public handler without
 	// internal headers. With an API key present, the canonical billing
 	// middleware validates (or rejects) it but does not require HMAC.
-	programmatic := httptest.NewRequest(http.MethodPost, "/api/v1/extract", bytes.NewBufferString(`{"url":""}`))
+	programmatic := httptest.NewRequest(http.MethodPost, "/v1/extract", bytes.NewBufferString(`{"url":""}`))
 	programmatic.Header.Set("Content-Type", "application/json")
 	programmatic.Header.Set("X-User-API-Key", "any-api-key")
 	programmaticRec := httptest.NewRecorder()
@@ -272,8 +272,8 @@ func TestIngressContracts_UnsignedNuxtRoutesAreRejected(t *testing.T) {
 		path   string
 		body   string
 	}{
-		{name: "web", method: http.MethodPost, path: "/api/v1/web/extract", body: `{"url":""}`},
-		{name: "operator", method: http.MethodGet, path: "/api/v1/internal/operator/runtime/tasks"},
+		{name: "web", method: http.MethodPost, path: "/v1/web/extract", body: `{"url":""}`},
+		{name: "operator", method: http.MethodGet, path: "/v1/internal/operator/runtime/tasks"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			req := httptest.NewRequest(test.method, test.path, bytes.NewBufferString(test.body))
@@ -283,4 +283,47 @@ func TestIngressContracts_UnsignedNuxtRoutesAreRejected(t *testing.T) {
 			assert.Contains(t, rec.Body.String(), `"message":"unauthorized"`)
 		})
 	}
+}
+
+// TestPublicRouteMigration_OldAPIV1PathsRejected verifies that the old public
+// /api/v1/* routes (now at /v1/*) return 404, proving no aliases were left.
+func TestPublicRouteMigration_OldAPIV1PathsRejected(t *testing.T) {
+	handler := setupTestServer(t)
+	for _, path := range []string{
+		"/api/v1/extract",
+		"/api/v1/download",
+		"/api/v1/download/task",
+		"/api/v1/download/task/file",
+		"/api/v1/merge",
+		"/api/v1/convert",
+		"/api/v1/openapi.json",
+	} {
+		t.Run(path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusNotFound, rec.Code,
+				"old public path %s must return 404 — route migrated to /v1/*", path)
+		})
+	}
+	// Verify internal HMAC routes still live at /v1/web/* and /api/v1/internal/operator/*
+	for _, path := range []string{
+		"/v1/web/extract",
+		"/v1/internal/operator/runtime/tasks",
+	} {
+		t.Run(path+"(hmac)", func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusUnauthorized, rec.Code,
+				"HMAC route %s must still reach middleware (401 not 404)", path)
+		})
+	}
+	// Verify new /v1/ routes are reachable (bad request proves not 404)
+	req := httptest.NewRequest(http.MethodPost, "/v1/extract", bytes.NewBufferString(`{"url":""}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusBadRequest, rec.Code,
+		"new /v1/extract must reach public handler (400 not 404)")
 }

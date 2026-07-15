@@ -232,13 +232,13 @@ func (a *AuthSystem) InternalHMACAuth() Middleware {
 				return
 			}
 
-			if strings.HasPrefix(path, "/api/v1/web/") {
+			if strings.HasPrefix(path, "/v1/web/") {
 				channel, accountID, _ := webAttributionHeaders(r)
 				ctx := context.WithValue(r.Context(), internalChannelKey, channel)
 				ctx = context.WithValue(ctx, internalAccountIDKey, accountID)
 				r = r.WithContext(ctx)
 			}
-			if strings.HasPrefix(path, "/api/v1/internal/operator/") {
+			if strings.HasPrefix(path, "/v1/internal/operator/") {
 				channel, accountID, _ := webAttributionHeaders(r)
 				operatorRole := operatorRoleHeader(r)
 				ctx := context.WithValue(r.Context(), internalChannelKey, channel)
@@ -350,13 +350,13 @@ func canonicalRequest(version, method, escapedPath, canonicalQuery, timestamp, n
 
 func canonicalRequestForIngress(r *http.Request, escapedPath, canonicalQuery, timestamp, nonce string, rawBody []byte) (string, bool) {
 	switch {
-	case strings.HasPrefix(escapedPath, "/api/v1/web/"):
+	case strings.HasPrefix(escapedPath, "/v1/web/"):
 		channel, accountID, ok := webAttributionHeaders(r)
 		if !ok {
 			return "", false
 		}
 		return CanonicalRequestV2(r.Method, escapedPath, canonicalQuery, timestamp, nonce, channel, accountID, rawBody), true
-	case strings.HasPrefix(escapedPath, "/api/v1/internal/operator/"):
+	case strings.HasPrefix(escapedPath, "/v1/internal/operator/"):
 		channel, accountID, ok := webAttributionHeaders(r)
 		if !ok {
 			return "", false

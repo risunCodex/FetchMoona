@@ -78,7 +78,7 @@ func TestAccountBilling_PublicSuppliedInvalidKeyHasNoGuestFallback(t *testing.T)
 		w.WriteHeader(http.StatusNoContent)
 	}))
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/download/task", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v1/download/task", nil)
 	req.Header.Set("X-User-API-Key", "invalid")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -97,7 +97,7 @@ func TestAccountBilling_GuestTwentyUsesAllowedTwentyFirstDenied(t *testing.T) {
 	}))
 
 	for i := range 21 {
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/download", nil)
+		req := httptest.NewRequest(http.MethodPost, "/v1/download", nil)
 		req.RemoteAddr = "203.0.113.10:1234"
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
@@ -129,7 +129,7 @@ func TestAccountBilling_MergeConsumesZero(t *testing.T) {
 	handler := billing.PublicBill("merge", func(*http.Request) bool { return true })(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/merge", nil)
+	req := httptest.NewRequest(http.MethodPost, "/v1/merge", nil)
 	req.Header.Set("X-User-API-Key", "valid")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -150,7 +150,7 @@ func TestAccountBilling_PublicHeadersCannotForgeWebAccountAttribution(t *testing
 		w.WriteHeader(http.StatusNoContent)
 	}))
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/download/task", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v1/download/task", nil)
 	req.Header.Set("X-DA-Channel", "web")
 	req.Header.Set("X-DA-Account-ID", uuid.NewString())
 	rec := httptest.NewRecorder()
@@ -174,7 +174,7 @@ func TestAccountBilling_ChargesCanonicalAPIQuotaBeforeOperation(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/extract", nil)
+	req := httptest.NewRequest(http.MethodPost, "/v1/extract", nil)
 	req.Header.Set("X-User-API-Key", "valid")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -211,7 +211,7 @@ func TestAccountBilling_OperationCostsMatchPolicy(t *testing.T) {
 			handler := billing.PublicBill(tc.operation, func(*http.Request) bool { return true })(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(http.StatusNoContent)
 			}))
-			req := httptest.NewRequest(http.MethodPost, "/api/v1/"+tc.operation, nil)
+			req := httptest.NewRequest(http.MethodPost, "/v1/"+tc.operation, nil)
 			req.Header.Set("X-User-API-Key", "valid")
 			rec := httptest.NewRecorder()
 			handler.ServeHTTP(rec, req)
@@ -243,7 +243,7 @@ func TestAccountBilling_InvalidRequestNotCharged(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/extract", nil)
+	req := httptest.NewRequest(http.MethodPost, "/v1/extract", nil)
 	req.Header.Set("X-User-API-Key", "valid")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -265,7 +265,7 @@ func TestAccountBilling_ValidBillableRequestUsesOnlyQuotaPolicy(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/download", nil)
+	req := httptest.NewRequest(http.MethodPost, "/v1/download", nil)
 	req.Header.Set("X-User-API-Key", "valid")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -282,7 +282,7 @@ func TestAccountBilling_AccountModeFailsClosed(t *testing.T) {
 		t.Fatal("operation must not run when account resolution fails")
 	}))
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/download/task", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v1/download/task", nil)
 	req.Header.Set("X-User-API-Key", "valid")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -303,7 +303,7 @@ func TestAccountBilling_DeniedQuotaDoesNotRunOperation(t *testing.T) {
 		t.Fatal("operation must not run after quota denial")
 	}))
 
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/extract", nil)
+	req := httptest.NewRequest(http.MethodPost, "/v1/extract", nil)
 	req.Header.Set("X-User-API-Key", "valid")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)

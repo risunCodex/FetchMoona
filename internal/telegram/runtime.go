@@ -80,7 +80,7 @@ func (r *Runtime) Handler() (http.Handler, error) {
 		if err != nil {
 			return nil, err
 		}
-		mux.Handle("POST /webhook", webhook)
+		mux.Handle("POST /webhook/telegram", webhook)
 	}
 	return mux, nil
 }

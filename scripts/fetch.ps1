@@ -16,7 +16,7 @@ Write-Host "  Extracting..." -ForegroundColor Yellow -NoNewline
 
 $extractBody = [System.Text.Encoding]::UTF8.GetBytes((@{ url = $Url } | ConvertTo-Json))
 try {
-    $resp = Invoke-WebRequest -Uri "$Server/api/v1/extract" -Method Post -ContentType "application/json; charset=utf-8" -Body $extractBody -TimeoutSec 30
+    $resp = Invoke-WebRequest -Uri "$Server/v1/extract" -Method Post -ContentType "application/json; charset=utf-8" -Body $extractBody -TimeoutSec 30
 } catch {
     Write-Host " FAILED" -ForegroundColor Red
     Write-Host "  $_" -ForegroundColor Red
@@ -87,7 +87,7 @@ $dlBody = $dlPayload | ConvertTo-Json
 $dlBytes = [System.Text.Encoding]::UTF8.GetBytes($dlBody)
 
 try {
-    $dlResp = Invoke-WebRequest -Uri "$Server/api/v1/download" -Method Post -ContentType "application/json; charset=utf-8" -Body $dlBytes -TimeoutSec 10
+    $dlResp = Invoke-WebRequest -Uri "$Server/v1/download" -Method Post -ContentType "application/json; charset=utf-8" -Body $dlBytes -TimeoutSec 10
 } catch {
     Write-Host "  FAILED to start download: $_" -ForegroundColor Red
     exit 1
@@ -125,7 +125,7 @@ while ($true) {
     Start-Sleep -Milliseconds 300
 
     try {
-        $status = Invoke-RestMethod -Uri "$Server/api/v1/download/$taskId" -TimeoutSec 5
+        $status = Invoke-RestMethod -Uri "$Server/v1/download/$taskId" -TimeoutSec 5
     } catch {
         continue
     }
@@ -149,7 +149,7 @@ while ($true) {
         Write-Host "  Saving to local: $localPath" -ForegroundColor Yellow -NoNewline
         try {
             $wc = New-Object System.Net.WebClient
-            $wc.DownloadFile("$Server/api/v1/download/$taskId/file", $localPath)
+            $wc.DownloadFile("$Server/v1/download/$taskId/file", $localPath)
             $wc.Dispose()
             $localSize = [math]::Round((Get-Item -LiteralPath $localPath).Length / 1MB, 2)
             Write-Host " OK ($localSize MB)" -ForegroundColor Green

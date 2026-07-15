@@ -72,7 +72,7 @@ func TestOperatorRuntimeListTasks(t *testing.T) {
 
 	h := newOperatorRuntimeHandler(store, log)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/internal/operator/runtime/tasks?page=1&perPage=20", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v1/internal/operator/runtime/tasks?page=1&perPage=20", nil)
 	rec := httptest.NewRecorder()
 	h.listTasks(rec, req)
 
@@ -135,7 +135,7 @@ func TestOperatorRuntimeListTasksWithFilters(t *testing.T) {
 
 	h := newOperatorRuntimeHandler(store, log)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/internal/operator/runtime/tasks?status=completed&from=2026-01-01T00:00:00Z&to=2026-07-14T00:00:00Z&page=2&perPage=10", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v1/internal/operator/runtime/tasks?status=completed&from=2026-01-01T00:00:00Z&to=2026-07-14T00:00:00Z&page=2&perPage=10", nil)
 	rec := httptest.NewRecorder()
 	h.listTasks(rec, req)
 
@@ -181,7 +181,7 @@ func TestOperatorRuntimeListEvents(t *testing.T) {
 
 	h := newOperatorRuntimeHandler(store, log)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/internal/operator/runtime/events", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v1/internal/operator/runtime/events", nil)
 	rec := httptest.NewRecorder()
 	h.listEvents(rec, req)
 
@@ -219,7 +219,7 @@ func TestOperatorRuntimeHealth(t *testing.T) {
 
 	h := newOperatorRuntimeHandler(store, log)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/internal/operator/runtime/health", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v1/internal/operator/runtime/health", nil)
 	rec := httptest.NewRecorder()
 	h.health(rec, req)
 
@@ -243,7 +243,7 @@ func TestOperatorRuntimeHealthUnavailable(t *testing.T) {
 
 	h := newOperatorRuntimeHandler(store, log)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/internal/operator/runtime/health", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v1/internal/operator/runtime/health", nil)
 	rec := httptest.NewRecorder()
 	h.health(rec, req)
 
@@ -274,7 +274,7 @@ func TestOperatorRuntimeMetrics(t *testing.T) {
 
 	h := newOperatorRuntimeHandler(store, log)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/internal/operator/runtime/metrics", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v1/internal/operator/runtime/metrics", nil)
 	rec := httptest.NewRecorder()
 	h.metrics(rec, req)
 
@@ -311,7 +311,7 @@ func TestInternalOperatorAuthRejectsUnauthenticated(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/internal/operator/runtime/tasks", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v1/internal/operator/runtime/tasks", nil)
 	// No context values set — simulates missing HMAC auth
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)

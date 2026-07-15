@@ -17,7 +17,7 @@ import (
 	"fetchmoona/internal/workspace"
 )
 
-// mergeHandler handles POST /api/v1/merge and POST /api/v1/convert.
+// mergeHandler handles POST /v1/merge and POST /v1/convert.
 type mergeHandler struct {
 	engine *download.Engine
 	log    *slog.Logger
@@ -47,7 +47,7 @@ type mergeResponse struct {
 	Size       int64  `json:"size"`
 }
 
-// merge handles POST /api/v1/merge — downloads video+audio, merges with ffmpeg.
+// merge handles POST /v1/merge — downloads video+audio, merges with ffmpeg.
 func (h *mergeHandler) merge(w http.ResponseWriter, r *http.Request) {
 	var req mergeRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -126,7 +126,7 @@ func (h *mergeHandler) merge(w http.ResponseWriter, r *http.Request) {
 	respondOK(r, w, mergeResponse{OutputPath: filepath.Base(outputPath), Format: format})
 }
 
-// convert handles POST /api/v1/convert — downloads file, converts with ffmpeg.
+// convert handles POST /v1/convert — downloads file, converts with ffmpeg.
 func (h *mergeHandler) convert(w http.ResponseWriter, r *http.Request) {
 	var req convertRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {

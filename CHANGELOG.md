@@ -13,7 +13,7 @@
 - **Public programmatic API** — new `X-User-API-Key` header for external users on media endpoints (extract, download, merge, convert). Optional; without it, requests count against the IP-based guest tier.
 - **Console-issued programmatic keys** — DownAria console creates and manages the `X-User-API-Key` credentials used by external API consumers; raw keys are returned once only.
 - **Canonical account allowance** — authenticated web, API-key, and linked Telegram work share one PostgreSQL UTC daily entitlement. The database-backed guest policy is seeded at 20 usage units/day; extract costs 1, download costs 1, merge costs 0, and validated cached extracts cost 0.
-- **OpenAPI spec endpoint** — `GET /api/v1/openapi.json` returns the full OpenAPI 3.0 schema for SDK generation / client tooling.
+- **OpenAPI spec endpoint** — `GET /v1/openapi.json` returns the full OpenAPI 3.0 schema for SDK generation / client tooling.
 - **HMAC Nuxt ingress** — `/api/v1/web/*` and `/api/v1/internal/operator/*` accept only timestamped, single-use, canonical HMAC V2-signed Nuxt requests.
 
 ### Operations
@@ -42,7 +42,7 @@
 - **Chunked download engine** — auto-escalating concurrency 4→12 workers, server-wide cap (default 6)
 - **Auto-merge** — `audio_url` field triggers parallel video+audio download → ffmpeg merge → mp4
 - **Audio convert** — `audio_only: true, format: "mp3"` → download → ffmpeg extract → target format
-- **Progress polling** — real-time download progress via `GET /api/v1/download/{id}` status endpoint
+- **Progress polling** — real-time download progress via `GET /v1/download/{id}` status endpoint
 - **Cookie pool** — multi-account rotation for Instagram/Facebook, auto-detects JSON/Netscape/raw format
 - **Smart probe** — GET `Range: bytes=0-0` (no HEAD, more reliable across CDNs)
 - **CJK/Unicode filenames** — blacklist approach preserves all Unicode, only blocks dangerous chars

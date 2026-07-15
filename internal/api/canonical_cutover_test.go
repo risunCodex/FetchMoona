@@ -275,7 +275,7 @@ func TestCanonicalAccountActivity(t *testing.T) {
 
 func TestLegacyConsoleRoutesAreUnreachable(t *testing.T) {
 	// The active API must not carry a dormant JSON Console authority. Every
-	// retained operator read is served by /api/v1/internal/operator/runtime/*.
+	// retained operator read is served by /v1/internal/operator/runtime/*.
 	handler := setupTestServer(t)
 	for _, path := range []string{
 		"/api/v1/console/metrics",
@@ -301,9 +301,9 @@ func TestLegacyAuthRegisterAndQuotaNotRegistered(t *testing.T) {
 	accountKeysH := newAccountKeysHandler(store, log)
 
 	rootMux := http.NewServeMux()
-	rootMux.Handle("POST /api/v1/auth/keys", billing.PublicIdentity()(TimedHandler(accountKeysH.create)))
-	rootMux.Handle("GET /api/v1/auth/keys", billing.PublicIdentity()(TimedHandler(accountKeysH.list)))
-	rootMux.Handle("DELETE /api/v1/auth/keys/{id}", billing.PublicIdentity()(TimedHandler(accountKeysH.revoke)))
+	rootMux.Handle("POST /v1/auth/keys", billing.PublicIdentity()(TimedHandler(accountKeysH.create)))
+	rootMux.Handle("GET /v1/auth/keys", billing.PublicIdentity()(TimedHandler(accountKeysH.list)))
+	rootMux.Handle("DELETE /v1/auth/keys/{id}", billing.PublicIdentity()(TimedHandler(accountKeysH.revoke)))
 
 	// Legacy JSON-backed /api/v1/auth/register must not be registered.
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", nil)
@@ -325,11 +325,11 @@ func TestOpenAPIExposesOnlyActivePublicContract(t *testing.T) {
 	paths, ok := spec["paths"].(map[string]interface{})
 	require.True(t, ok)
 
-	assert.Contains(t, paths, "/api/v1/extract")
-	assert.Contains(t, paths, "/api/v1/auth/keys")
+	assert.Contains(t, paths, "/v1/extract")
+	assert.Contains(t, paths, "/v1/auth/keys")
 	assert.NotContains(t, paths, "/api/v1/auth/quota")
-	assert.NotContains(t, paths, "/api/v1/web/extract")
-	assert.NotContains(t, paths, "/api/v1/internal/operator/runtime/tasks")
+	assert.NotContains(t, paths, "/v1/web/extract")
+	assert.NotContains(t, paths, "/v1/internal/operator/runtime/tasks")
 
 	info, ok := spec["info"].(map[string]interface{})
 	require.True(t, ok)
@@ -347,17 +347,17 @@ func TestCanonicalRootAuthKeysRequiresAuthentication(t *testing.T) {
 	accountKeysH := newAccountKeysHandler(store, log)
 
 	rootMux := http.NewServeMux()
-	rootMux.Handle("GET /api/v1/auth/keys", billing.PublicIdentity()(TimedHandler(accountKeysH.list)))
+	rootMux.Handle("GET /v1/auth/keys", billing.PublicIdentity()(TimedHandler(accountKeysH.list)))
 
 	// No API key header — billing.PublicIdentity must return 401.
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/keys", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v1/auth/keys", nil)
 	rec := httptest.NewRecorder()
 	rootMux.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusUnauthorized, rec.Code,
-		"canonical /api/v1/auth/keys must require authentication")
+		"canonical /v1/auth/keys must require authentication")
 
 	// Invalid API key — canonical store reject must return 401.
-	req = httptest.NewRequest(http.MethodGet, "/api/v1/auth/keys", nil)
+	req = httptest.NewRequest(http.MethodGet, "/v1/auth/keys", nil)
 	req.Header.Set("X-User-API-Key", "invalid-key")
 	rec = httptest.NewRecorder()
 	rootMux.ServeHTTP(rec, req)
