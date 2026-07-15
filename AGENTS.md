@@ -281,7 +281,7 @@ Only Nuxt-facing `/v1/web/*` and `/v1/internal/operator/*` routes require intern
 | `X-Nonce` | 16 random bytes encoded as 32 lowercase hex; rejects replays |
 | `X-Signature` | Binds method, path, query, and exact request body to `HMAC_SECRET` |
 
-Direct public `/v1/*` media routes intentionally do not require internal HMAC headers. They use optional `X-User-API-Key` or the guest quota. The browser-facing Nuxt layer retains its own session, CSRF, origin, challenge, and rate-limit protections.
+Direct public `/v1/*` media routes intentionally do not require internal HMAC headers. They use optional `X-User-API-Key` or the guest quota. The browser-facing Nuxt layer retains its own session, CSRF, origin, fetch-metadata, and rate-limit protections.
 
 **Startup guard**: if `HOST` binds beyond loopback and `HMAC_SECRET` is empty, the server refuses to start (`config.ValidateStartupSecurity`).
 
