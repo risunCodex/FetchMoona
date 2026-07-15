@@ -89,19 +89,11 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 		return true
 	}
 
-	// Public programmatic API at /v1/*. These routes intentionally require neither an
-	// internal HMAC nor any server-only header; user keys are optional.
+	// Media and account-key operations are browser-only. They are exposed only
+	// through the HMAC-authenticated Nuxt ingress below; no direct HTTP-client
+	// /v1 media surface is registered on the backend.
 	publicMux := http.NewServeMux()
-	publicMux.Handle("POST /v1/extract", billing.PublicBill("extract", cacheAwareExtract)(TimedHandler(extractH.handle)))
-	publicMux.Handle("POST /v1/download", billing.PublicBill("download", validateBillableDownload)(TimedHandler(downloadH.start)))
-	publicMux.Handle("GET /v1/download/{id}", billing.PublicIdentity()(TimedHandler(downloadH.status)))
-	publicMux.Handle("DELETE /v1/download/{id}", billing.PublicIdentity()(TimedHandler(downloadH.cancel)))
-	publicMux.Handle("GET /v1/download/{id}/file", billing.PublicIdentity()(TimedHandler(downloadH.file)))
-	publicMux.Handle("POST /v1/merge", billing.PublicBill("merge", validateBillableMerge)(TimedHandler(mergeH.merge)))
-	publicMux.Handle("POST /v1/convert", billing.PublicBill("convert", validateBillableConvert)(TimedHandler(mergeH.convert)))
-	publicMux.Handle("POST /v1/auth/keys", billing.PublicIdentity()(TimedHandler(accountKeys.create)))
-	publicMux.Handle("GET /v1/auth/keys", billing.PublicIdentity()(TimedHandler(accountKeys.list)))
-	publicMux.Handle("DELETE /v1/auth/keys/{id}", billing.PublicIdentity()(TimedHandler(accountKeys.revoke)))
+	publicMux.HandleFunc("GET /v1/openapi.json", openAPIHandler)
 	publicHandler := Chain(publicMux,
 		Recover(s.log),
 		RequestID(),
@@ -191,8 +183,11 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 		case strings.HasPrefix(r.URL.Path, "/v1/web/"),
 			strings.HasPrefix(r.URL.Path, "/v1/internal/operator/"):
 			nuxtHandler.ServeHTTP(w, r)
-		case strings.HasPrefix(r.URL.Path, "/v1/"):
+		case r.URL.Path == "/v1/openapi.json":
 			publicHandler.ServeHTTP(w, r)
+		case strings.HasPrefix(r.URL.Path, "/v1/"):
+			// Direct programmatic media/account routes are intentionally absent.
+			rootHandler.ServeHTTP(w, r)
 		default:
 			rootHandler.ServeHTTP(w, r)
 		}

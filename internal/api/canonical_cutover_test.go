@@ -311,8 +311,9 @@ func TestOpenAPIExposesOnlyActivePublicContract(t *testing.T) {
 	paths, ok := spec["paths"].(map[string]interface{})
 	require.True(t, ok)
 
-	assert.Contains(t, paths, "/v1/extract")
-	assert.Contains(t, paths, "/v1/auth/keys")
+	assert.Contains(t, paths, "/v1/openapi.json")
+	assert.NotContains(t, paths, "/v1/extract")
+	assert.NotContains(t, paths, "/v1/auth/keys")
 	assert.NotContains(t, paths, "/api/v1/auth/quota")
 	assert.NotContains(t, paths, "/v1/web/extract")
 	assert.NotContains(t, paths, "/v1/internal/operator/runtime/tasks")
@@ -321,9 +322,8 @@ func TestOpenAPIExposesOnlyActivePublicContract(t *testing.T) {
 	require.True(t, ok)
 	description, ok := info["description"].(string)
 	require.True(t, ok)
-	assert.Contains(t, description, "20 usage units")
-	assert.Contains(t, description, "extract = 1, download = 1, and merge = 0")
-	assert.Contains(t, description, "validated cached extract response costs 0")
+	assert.Contains(t, description, "Browser-only ingress")
+	assert.Contains(t, description, "Direct HTTP clients must not call backend media routes")
 }
 
 func TestCanonicalRootAuthKeysRequiresAuthentication(t *testing.T) {

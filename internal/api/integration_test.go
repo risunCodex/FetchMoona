@@ -110,14 +110,14 @@ func TestExtract_BadRequest(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, http.StatusNotFound, rec.Code)
 
 	// Invalid JSON
 	req = httptest.NewRequest(http.MethodPost, "/v1/extract", bytes.NewBufferString("{invalid"))
 	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, http.StatusNotFound, rec.Code)
 }
 
 func TestExtract_UnsupportedPlatform(t *testing.T) {
@@ -127,11 +127,7 @@ func TestExtract_UnsupportedPlatform(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusBadRequest, rec.Code)
-
-	var resp Response
-	json.Unmarshal(rec.Body.Bytes(), &resp)
-	assert.Equal(t, "bad_request", resp.Error)
+	assert.Equal(t, http.StatusNotFound, rec.Code)
 }
 
 func TestExtract_SSRFBlocked(t *testing.T) {
@@ -141,7 +137,7 @@ func TestExtract_SSRFBlocked(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, http.StatusNotFound, rec.Code)
 }
 
 func TestDownload_BadRequest(t *testing.T) {
@@ -152,7 +148,7 @@ func TestDownload_BadRequest(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, http.StatusNotFound, rec.Code)
 }
 
 func TestDownload_SSRFBlocked(t *testing.T) {
@@ -162,7 +158,7 @@ func TestDownload_SSRFBlocked(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, http.StatusNotFound, rec.Code)
 }
 
 func TestMerge_BadRequest(t *testing.T) {
@@ -174,7 +170,7 @@ func TestMerge_BadRequest(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, http.StatusNotFound, rec.Code)
 }
 
 func TestMerge_SSRFBlocked(t *testing.T) {
@@ -184,7 +180,7 @@ func TestMerge_SSRFBlocked(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, http.StatusNotFound, rec.Code)
 }
 
 func TestConvert_BadRequest(t *testing.T) {
@@ -196,7 +192,7 @@ func TestConvert_BadRequest(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, http.StatusNotFound, rec.Code)
 }
 
 func TestCookies_AddAndList(t *testing.T) {
@@ -240,28 +236,27 @@ func TestDownload_StatusNotFound(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, rec.Code)
 }
 
-func TestIngressContracts_ProgrammaticRoutesNeedNoInternalHeaders(t *testing.T) {
+func TestIngressContracts_DirectMediaRoutesAreRejected(t *testing.T) {
 	handler := setupTestServer(t)
-
-	// Guest programmatic traffic reaches the public handler without an internal
-	// signature. A bad media request proves it was not rejected by auth first.
-	guest := httptest.NewRequest(http.MethodPost, "/v1/extract", bytes.NewBufferString(`{"url":""}`))
-	guest.Header.Set("Content-Type", "application/json")
-	guestRec := httptest.NewRecorder()
-	handler.ServeHTTP(guestRec, guest)
-	assert.Equal(t, http.StatusBadRequest, guestRec.Code)
-
-	// Programmatic API key traffic reaches the public handler without
-	// internal headers. With an API key present, the canonical billing
-	// middleware validates (or rejects) it but does not require HMAC.
-	programmatic := httptest.NewRequest(http.MethodPost, "/v1/extract", bytes.NewBufferString(`{"url":""}`))
-	programmatic.Header.Set("Content-Type", "application/json")
-	programmatic.Header.Set("X-User-API-Key", "any-api-key")
-	programmaticRec := httptest.NewRecorder()
-	handler.ServeHTTP(programmaticRec, programmatic)
-	// The canonical billing middleware must reject an unknown API key
-	// with 401, proving auth middleware ran without requiring HMAC headers.
-	assert.Equal(t, http.StatusUnauthorized, programmaticRec.Code)
+	for _, route := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{method: http.MethodPost, path: "/v1/extract", body: `{"url":"https://example.com"}`},
+		{method: http.MethodPost, path: "/v1/download", body: `{"url":"https://example.com"}`},
+		{method: http.MethodGet, path: "/v1/download/task"},
+		{method: http.MethodPost, path: "/v1/merge", body: `{}`},
+		{method: http.MethodPost, path: "/v1/convert", body: `{}`},
+	} {
+		t.Run(route.method+" "+route.path, func(t *testing.T) {
+			req := httptest.NewRequest(route.method, route.path, bytes.NewBufferString(route.body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusNotFound, rec.Code)
+		})
+	}
 }
 
 func TestIngressContracts_UnsignedNuxtRoutesAreRejected(t *testing.T) {
@@ -319,11 +314,11 @@ func TestPublicRouteMigration_OldAPIV1PathsRejected(t *testing.T) {
 				"HMAC route %s must still reach middleware (401 not 404)", path)
 		})
 	}
-	// Verify new /v1/ routes are reachable (bad request proves not 404)
+	// Direct /v1 media routes are intentionally absent; only the Nuxt HMAC
+	// ingress may reach media handlers.
 	req := httptest.NewRequest(http.MethodPost, "/v1/extract", bytes.NewBufferString(`{"url":""}`))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusBadRequest, rec.Code,
-		"new /v1/extract must reach public handler (400 not 404)")
+	assert.Equal(t, http.StatusNotFound, rec.Code)
 }

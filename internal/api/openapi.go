@@ -7,17 +7,15 @@ import (
 
 // GenerateOpenAPISpec returns the OpenAPI 3.0 specification for the FetchMoona API.
 // The spec is manually constructed for full control over schema definitions and documentation.
-func GenerateOpenAPISpec() map[string]interface{} {
+func generateOpenAPISpec() map[string]interface{} {
 	return map[string]interface{}{
 		"openapi": "3.0.3",
 		"info": map[string]interface{}{
 			"title": "FetchMoona API",
 			"description": `Media extraction and download backend for DownAria. Supports native platform extractors plus yt-dlp universal fallback.
 
-## Authentication and quota
-Public media endpoints accept an optional **X-User-API-Key**. A valid key resolves its canonical account; authenticated web, API-key, and linked Telegram work share that account's single UTC daily allowance. Requests without a key use the bounded database-backed guest policy, seeded at 20 usage units per UTC day (ten ordinary extract-plus-download flows).
-
-Operation costs are extract = 1, download = 1, and merge = 0. A validated cached extract response costs 0; expired, malformed, or unavailable cached media is evicted and charged as a fresh extract. Quotas reset at midnight UTC. API keys are issued and managed through the DownAria console.`,
+## Browser-only ingress
+Media extraction, downloads, merge/convert, and API-key lifecycle operations are available only through the DownAria browser application. The application signs its server-to-server requests with HMAC V2 and binds authenticated account operations to the Nuxt console session. Direct HTTP clients must not call backend media routes.`,
 			"version": "3.1.0",
 			"contact": map[string]interface{}{
 				"name": "DownAria Project",
@@ -33,9 +31,7 @@ Operation costs are extract = 1, download = 1, and merge = 0. A validated cached
 				"description": "Production server",
 			},
 		},
-		"security": []map[string]interface{}{
-			{"UserAPIKey": []string{}},
-		},
+		"security": nil,
 		"paths": map[string]interface{}{
 			"/health": map[string]interface{}{
 				"get": map[string]interface{}{
@@ -1086,6 +1082,19 @@ Operation costs are extract = 1, download = 1, and merge = 0. A validated cached
 			},
 		},
 	}
+}
+
+// GenerateOpenAPISpec returns only the public discovery contract. Media and
+// account routes are intentionally omitted because they are browser-only.
+func GenerateOpenAPISpec() map[string]interface{} {
+	spec := generateOpenAPISpec()
+	paths, _ := spec["paths"].(map[string]interface{})
+	for path := range paths {
+		if path != "/health" && path != "/health/live" && path != "/health/ready" && path != "/v1/openapi.json" {
+			delete(paths, path)
+		}
+	}
+	return spec
 }
 
 // openAPIHandler serves the OpenAPI specification at GET /v1/openapi.json.

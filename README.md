@@ -195,29 +195,18 @@ Get cookies from browser DevTools → Application → Cookies:
 
 ## API Endpoints
 
-### Public (client-facing)
+### Browser-only public surface
+
+The public website is the only supported client. Media extraction, downloads,
+merge/convert, and API-key lifecycle operations are served through the Nuxt
+browser application, which adds browser session/CSRF/origin protections and
+signs the private Nuxt-to-Go request with HMAC V2. Direct HTTP clients receive
+`404` for backend media routes.
 
 | Method | Path | Purpose | Auth |
 |--------|------|---------|------|
 | `GET` | `/health` | Status, version, memory, uptime | None |
-| `GET` | `/v1/openapi.json` | OpenAPI 3.0 spec (machine-readable) | None |
-| `POST` | `/v1/extract` | Extract media from URL | Optional `X-User-API-Key` |
-| `POST` | `/v1/download` | Start download task | Optional `X-User-API-Key` |
-| `GET` | `/v1/download/{id}` | Task status | Optional `X-User-API-Key` |
-| `DELETE` | `/v1/download/{id}` | Cancel download | Optional `X-User-API-Key` |
-| `GET` | `/v1/download/{id}/file` | Stream completed file | Optional `X-User-API-Key` |
-| `POST` | `/v1/merge` | Merge video + audio (requires ffmpeg) | Optional `X-User-API-Key` |
-| `POST` | `/v1/convert` | Convert format (requires ffmpeg) | Optional `X-User-API-Key` |
-
-### User API-key lifecycle
-
-| Method | Path | Purpose | Auth |
-|--------|------|---------|------|
-| `POST` | `/api/v1/auth/keys` | Generate an additional API key | `X-User-API-Key` (strict) |
-| `GET` | `/api/v1/auth/keys` | List API keys | `X-User-API-Key` (strict) |
-| `DELETE` | `/api/v1/auth/keys/{id}` | Revoke an API key | `X-User-API-Key` (strict) |
-
-API keys are issued through the DownAria console; the server-controlled issuance route is not part of the public API.
+| `GET` | `/v1/openapi.json` | Browser-ingress contract metadata | None |
 
 ### Server-managed endpoints
 
@@ -235,12 +224,11 @@ Two distinct key types, two distinct trust boundaries:
 
 Nuxt signs its private `/api/v1/web/*` and `/api/v1/internal/operator/*` upstream calls with `HMAC_SECRET`. HMAC V2 binds the canonical method, path, query, timestamp, nonce, raw-body hash, trusted web channel, account ID, and (for operator routes) operator role. A valid signature is required before the backend consumes the nonce. This secret never reaches browser or programmatic clients.
 
-### Public programmatic auth (`X-User-API-Key`)
+### Account and quota boundary
 
-Optional header on every media endpoint. Per-user credential issued via the
-DownAria web console (registration is web-only). Charged to one of these quotas:
-
-When `ACCOUNTS_ENABLED=true`, each key resolves one canonical account. Every authenticated web request, linked Telegram request, and API-key request consumes that account's **single UTC daily allowance**, whose entitlement is stored in PostgreSQL. Channel counts are attribution only; no key or channel has a separate allowance. The bounded database-backed guest policy is seeded at **20 usage units per UTC day** (ten ordinary extract-plus-download flows). Extract costs 1, download costs 1, merge costs 0, and a validated cached extract costs 0; unusable cache entries are evicted and billed as fresh extracts. Quotas reset at 00:00 UTC. External programmatic users use only `X-User-API-Key` (or no header at all for guest); they never receive the internal HMAC signing secret.
+Accounts, API keys, quotas, Telegram linking, and media operations are used by
+the browser application through the authenticated Nuxt ingress. No public
+programmatic API key path is exposed by the backend.
 
 ## Account platform and Telegram deployment
 
