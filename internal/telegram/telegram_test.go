@@ -123,7 +123,7 @@ func TestWebhookRejectsUntrustedAndInvalidRequests(t *testing.T) {
 		{name: "secret", method: http.MethodPost, secret: "wrong", contentType: "application/json", body: valid, wantStatus: http.StatusForbidden},
 		{name: "oversize", method: http.MethodPost, secret: "secret", contentType: "application/json", body: strings.Repeat("x", 129), wantStatus: http.StatusRequestEntityTooLarge},
 		{name: "malformed", method: http.MethodPost, secret: "secret", contentType: "application/json", body: `{`, wantStatus: http.StatusBadRequest},
-		{name: "unknown field", method: http.MethodPost, secret: "secret", contentType: "application/json", body: `{"update_id":1,"unexpected":true}`, wantStatus: http.StatusBadRequest},
+		{name: "unknown field", method: http.MethodPost, secret: "secret", contentType: "application/json", body: `{"update_id":1,"unexpected":true,"message":{"message_id":1,"chat":{"id":2},"from":{"id":3}}}`, wantStatus: http.StatusNoContent},
 		{name: "content type", method: http.MethodPost, secret: "secret", contentType: "text/plain", body: valid, wantStatus: http.StatusUnsupportedMediaType},
 		{name: "valid", method: http.MethodPost, secret: "secret", contentType: "application/json", body: valid, wantStatus: http.StatusNoContent},
 	}
@@ -143,8 +143,8 @@ func TestWebhookRejectsUntrustedAndInvalidRequests(t *testing.T) {
 			}
 		})
 	}
-	if len(dispatcher.updates) != 1 {
-		t.Fatalf("dispatched %d updates, want exactly one", len(dispatcher.updates))
+	if len(dispatcher.updates) != 2 {
+		t.Fatalf("dispatched %d updates, want exactly two (valid + unknown field)", len(dispatcher.updates))
 	}
 }
 

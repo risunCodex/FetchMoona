@@ -141,7 +141,6 @@ func (h *WebhookHandler) validSecret(got string) bool {
 func (h *WebhookHandler) decodeUpdate(w http.ResponseWriter, r *http.Request) (Update, error) {
 	var update Update
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, h.maxBodyBytes))
-	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&update); err != nil {
 		return Update{}, err
 	}
