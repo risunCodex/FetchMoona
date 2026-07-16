@@ -1,0 +1,351 @@
+// Package server owns process configuration, dependency composition, and lifecycle.
+package server
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"fetchmoona/internal/accounts"
+	"fetchmoona/internal/browser"
+	"fetchmoona/internal/downloader"
+	"fetchmoona/internal/downloader/engine"
+	"fetchmoona/internal/providers/facebook"
+	"fetchmoona/internal/providers/instagram"
+	"fetchmoona/internal/providers/pinterest"
+	"fetchmoona/internal/providers/pixiv"
+	"fetchmoona/internal/providers/threads"
+	"fetchmoona/internal/providers/tiktok"
+	"fetchmoona/internal/providers/twitter"
+	"fetchmoona/internal/providers/ytdlp"
+	httptransport "fetchmoona/internal/transport/http"
+	telegramtransport "fetchmoona/internal/transport/telegram"
+
+	"github.com/joho/godotenv"
+	"github.com/lmittmann/tint"
+)
+
+const version = "4.0.0"
+
+type Config struct {
+	Host, Port, LogLevel, LogFormat                                                            string
+	ExtractTimeout, DownloadStaleTimeout                                                       time.Duration
+	DownloadConcurrency, MaxConcurrentDownloads, MaxConcurrentPerIP                            int
+	DownloadQueueTimeout                                                                       time.Duration
+	MaxFileSizeMB, RateLimitRPM, BodySizeLimitMB                                               int
+	ShutdownTimeout, TaskTTL                                                                   time.Duration
+	MaxTrackedTasks                                                                            int
+	DownloadDir                                                                                string
+	MinDiskSpaceGB                                                                             int
+	DatabaseURL                                                                                string
+	DatabaseMaxConns, DatabaseMinConns                                                         int
+	AccountsEnabled                                                                            bool
+	AccountLinkCodeTTL                                                                         time.Duration
+	AccountTelemetryPepper                                                                     string
+	Environment, TelegramBotToken, TelegramWebhookURL, TelegramWebhookSecret, TelegramRedisURL string
+	TelegramMaxBodyBytes                                                                       int64
+	RedisURL                                                                                   string
+	RedisMaxConns, RedisMinConns                                                               int
+	HMACSecret, AllowedOrigin                                                                  string
+	HMACMaxAge                                                                                 time.Duration
+	ReadHeaderTimeout, ReadTimeout, WriteTimeout, IdleTimeout                                  time.Duration
+}
+
+func Load() (Config, error) {
+	if err := godotenv.Load(".env"); err != nil && !os.IsNotExist(err) {
+		return Config{}, fmt.Errorf("server: load .env: %w", err)
+	}
+	cfg := Config{
+		Host: envOr("HOST", "127.0.0.1"), Port: envOr("PORT", "8080"), LogLevel: envOr("LOG_LEVEL", "info"), LogFormat: envOr("LOG_FORMAT", "pretty"),
+		ExtractTimeout: envDuration("EXTRACT_TIMEOUT", 60*time.Second), DownloadStaleTimeout: envDuration("DOWNLOAD_STALE_TIMEOUT", 100*time.Second), DownloadConcurrency: envIntClamped("DOWNLOAD_CONCURRENCY", 8, 1, 64), MaxConcurrentDownloads: envIntClamped("MAX_CONCURRENT_DOWNLOADS", 20, 1, 100), MaxConcurrentPerIP: envIntClamped("MAX_CONCURRENT_PER_IP", 3, 1, 20), DownloadQueueTimeout: envDuration("DOWNLOAD_QUEUE_TIMEOUT", 10*time.Second), MaxFileSizeMB: envIntClamped("MAX_FILE_SIZE_MB", 892, 0, 10240), RateLimitRPM: envIntClamped("RATE_LIMIT_RPM", 60, 0, 1000), BodySizeLimitMB: envIntClamped("BODY_SIZE_LIMIT_MB", 10, 1, 100), ShutdownTimeout: envDuration("SHUTDOWN_TIMEOUT", 15*time.Second), TaskTTL: envDuration("TASK_TTL", 30*time.Minute), MaxTrackedTasks: envIntClamped("MAX_TRACKED_TASKS", 100, 10, 10000), DownloadDir: envOr("DOWNLOAD_DIR", filepath.Join(os.TempDir(), "fetchmoona")), MinDiskSpaceGB: envIntClamped("MIN_DISK_SPACE_GB", 0, 0, 1000),
+		DatabaseURL: envOr("DATABASE_URL", ""), DatabaseMaxConns: envIntClamped("DATABASE_MAX_CONNS", 10, 1, 100), DatabaseMinConns: envIntClamped("DATABASE_MIN_CONNS", 0, 0, 100), AccountsEnabled: envBool("ACCOUNTS_ENABLED", false), AccountLinkCodeTTL: envDuration("ACCOUNT_LINK_CODE_TTL", 10*time.Minute), AccountTelemetryPepper: envOr("ACCOUNT_TELEMETRY_PEPPER", ""),
+		Environment: envOr("APP_ENV", ""), TelegramBotToken: envOr("TELEGRAM_BOT_TOKEN", ""), TelegramWebhookURL: envOr("TELEGRAM_WEBHOOK_URL", ""), TelegramWebhookSecret: envOr("TELEGRAM_WEBHOOK_SECRET", ""), TelegramRedisURL: envOr("TELEGRAM_REDIS_URL", ""), TelegramMaxBodyBytes: int64(envIntClamped("TELEGRAM_MAX_BODY_BYTES", 1048576, 1, 4194304)),
+		RedisURL: envOr("REDIS_URL", ""), RedisMaxConns: envIntClamped("REDIS_MAX_CONNS", 10, 1, 100), RedisMinConns: envIntClamped("REDIS_MIN_CONNS", 0, 0, 100), HMACSecret: envOr("HMAC_SECRET", ""), AllowedOrigin: envOr("ALLOWED_ORIGIN", ""), HMACMaxAge: envDuration("HMAC_MAX_AGE", 5*time.Minute), ReadHeaderTimeout: envDuration("READ_HEADER_TIMEOUT", 10*time.Second), ReadTimeout: envDuration("READ_TIMEOUT", 30*time.Second), WriteTimeout: envDuration("WRITE_TIMEOUT", 60*time.Second), IdleTimeout: envDuration("IDLE_TIMEOUT", 60*time.Second),
+	}
+	if err := cfg.validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+func (c Config) Addr() string { return net.JoinHostPort(c.Host, c.Port) }
+func (c Config) validate() error {
+	if c.HMACSecret == "" && !isLoopbackBind(c.Host) {
+		return fmt.Errorf("server: HMAC_SECRET is required when HOST=%q is reachable beyond loopback", c.Host)
+	}
+	if c.AccountsEnabled {
+		if c.DatabaseURL == "" {
+			return fmt.Errorf("server: DATABASE_URL is required when ACCOUNTS_ENABLED=true")
+		}
+		if c.AccountTelemetryPepper == "" {
+			return fmt.Errorf("server: ACCOUNT_TELEMETRY_PEPPER is required when ACCOUNTS_ENABLED=true")
+		}
+	}
+	if c.DatabaseMinConns > c.DatabaseMaxConns {
+		return fmt.Errorf("server: DATABASE_MIN_CONNS must not exceed DATABASE_MAX_CONNS")
+	}
+	if c.RedisMinConns > c.RedisMaxConns {
+		return fmt.Errorf("server: REDIS_MIN_CONNS must not exceed REDIS_MAX_CONNS")
+	}
+	if c.Environment == telegramtransport.EnvironmentProduction {
+		if !c.AccountsEnabled {
+			return fmt.Errorf("server: ACCOUNTS_ENABLED=true is required in production")
+		}
+		if c.HMACSecret == "" {
+			return fmt.Errorf("server: HMAC_SECRET is required in production")
+		}
+		if c.RedisURL == "" {
+			return fmt.Errorf("server: REDIS_URL is required in production")
+		}
+	}
+	if c.TelegramBotToken != "" {
+		tg := telegramtransport.Config{Environment: c.Environment, BotToken: c.TelegramBotToken, WebhookURL: c.TelegramWebhookURL, WebhookSecret: c.TelegramWebhookSecret, RedisURL: c.TelegramRedisURL, MaxBodyBytes: c.TelegramMaxBodyBytes, ShutdownTimeout: c.ShutdownTimeout}
+		if err := tg.Validate(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type Server struct {
+	cfg             Config
+	log             *slog.Logger
+	store           *accounts.Store
+	client          *browser.Client
+	pool            *browser.Pool
+	engine          *engine.Engine
+	service         *downloader.Service
+	telegram        *telegramtransport.Runtime
+	telegramClosers []func()
+	http            *http.Server
+	readiness       *httptransport.ReadinessDeps
+	closeOnce       sync.Once
+}
+
+func New(cfg Config) (*Server, error) {
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	log := newLogger(cfg)
+	slog.SetDefault(log)
+	startupCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	defer cancel()
+	var store *accounts.Store
+	if cfg.AccountsEnabled {
+		pool, err := accounts.NewPoolWithConfig(startupCtx, cfg.DatabaseURL, int32(cfg.DatabaseMaxConns), int32(cfg.DatabaseMinConns))
+		if err != nil {
+			return nil, err
+		}
+		store, err = accounts.NewStore(pool, accounts.Options{LinkCodeTTL: cfg.AccountLinkCodeTTL, TelemetryPepper: cfg.AccountTelemetryPepper})
+		if err != nil {
+			pool.Close()
+			return nil, err
+		}
+		if err = store.Migrate(startupCtx); err != nil {
+			store.Close()
+			return nil, err
+		}
+	} else {
+		return nil, fmt.Errorf("server: account store is required; set ACCOUNTS_ENABLED=true and DATABASE_URL")
+	}
+	fail := func(err error) (*Server, error) { store.Close(); return nil, err }
+	client := browser.NewClient(browser.WithLogger(log))
+	if client == nil {
+		return fail(fmt.Errorf("server: initialize browser client"))
+	}
+	cookiePool := browser.NewPool()
+	if err := os.MkdirAll(cfg.DownloadDir, 0o755); err != nil {
+		return fail(fmt.Errorf("server: create artifact root: %w", err))
+	}
+	engineCfg := engine.DefaultConfig()
+	engineCfg.Concurrency = cfg.DownloadConcurrency
+	engineCfg.MaxConcurrentDownloads = cfg.MaxConcurrentDownloads
+	engineCfg.MaxConcurrentPerIP = cfg.MaxConcurrentPerIP
+	engineCfg.QueueTimeout = cfg.DownloadQueueTimeout
+	engineCfg.StaleTimeout = cfg.DownloadStaleTimeout
+	engineCfg.MinDiskSpaceGB = cfg.MinDiskSpaceGB
+	if cfg.MaxFileSizeMB == 0 {
+		engineCfg.MaxFileSize = 1<<62 - 1
+	} else {
+		engineCfg.MaxFileSize = int64(cfg.MaxFileSizeMB) * 1024 * 1024
+	}
+	eng := engine.NewEngine(client, engineCfg, cfg.DownloadDir)
+	registry := downloader.NewRegistry(cfg.ExtractTimeout, twitter.NewExtractor(client, cookiePool), facebook.NewExtractor(client, cookiePool), instagram.NewExtractor(client, cookiePool), tiktok.NewExtractor(client, cookiePool), threads.NewExtractor(client, cookiePool), pixiv.NewExtractor(client, cookiePool), pinterest.NewExtractor(client, cookiePool), ytdlp.NewExtractor(cookiePool, filepath.Join(cfg.DownloadDir, "ytdlp")))
+	cache, err := downloader.NewCache(10*time.Minute, 256)
+	if err != nil {
+		return fail(err)
+	}
+	service, err := downloader.NewService(downloader.ServiceConfig{Accounts: storeAccountAccess{store}, Registry: registry, Cache: cache, Engine: eng, Browser: client})
+	if err != nil {
+		return fail(err)
+	}
+	s := &Server{cfg: cfg, log: log, store: store, client: client, pool: cookiePool, engine: eng, service: service, readiness: &httptransport.ReadinessDeps{DownloadDir: cfg.DownloadDir, MinDiskSpaceGB: cfg.MinDiskSpaceGB, ExtractorCount: 8}}
+	var webhook http.Handler
+	if cfg.TelegramBotToken != "" {
+		runtime, closers, err := s.newTelegram(startupCtx)
+		if err != nil {
+			return fail(err)
+		}
+		s.telegram = runtime
+		s.telegramClosers = closers
+		webhook, err = runtime.Handler()
+		if err != nil {
+			s.closeTelegram()
+			return fail(err)
+		}
+		s.readiness.BotMode = cfg.Environment
+		s.readiness.BotPostgresReady.Store(true)
+		s.readiness.BotRedisReady.Store(true)
+	}
+	httpRuntime, err := httptransport.New(httptransport.Config{AllowedOrigin: cfg.AllowedOrigin, HMACSecret: cfg.HMACSecret, HMACMaxAge: cfg.HMACMaxAge, RateLimitRPM: cfg.RateLimitRPM, BodySizeLimitMB: cfg.BodySizeLimitMB, TelegramMaxBodyBytes: cfg.TelegramMaxBodyBytes}, log, service, store, cookiePool, version, webhook, s.readiness)
+	if err != nil {
+		s.closeTelegram()
+		return fail(err)
+	}
+	s.http = &http.Server{Handler: httpRuntime.Handler(context.Background()), ReadHeaderTimeout: cfg.ReadHeaderTimeout, ReadTimeout: cfg.ReadTimeout, WriteTimeout: cfg.WriteTimeout, IdleTimeout: cfg.IdleTimeout, MaxHeaderBytes: 1 << 20}
+	return s, nil
+}
+
+type storeAccountAccess struct{ store *accounts.Store }
+
+func (a storeAccountAccess) Authorize(ctx context.Context, p downloader.Principal, operation string) error {
+	if p.Channel == "telegram" {
+		return nil
+	}
+	if p.AccountID == "" {
+		return fmt.Errorf("downloader: account identity is required")
+	}
+	_, err := a.store.Consume(ctx, accounts.ConsumeInput{UserID: p.AccountID, Channel: accounts.ChannelWeb, Operation: operation, Cost: 1})
+	return err
+}
+
+func (s *Server) newTelegram(ctx context.Context) (*telegramtransport.Runtime, []func(), error) {
+	var guests telegramtransport.GuestQuotaStore
+	var callbacks telegramtransport.CallbackStore
+	closers := []func(){}
+	if s.cfg.Environment == telegramtransport.EnvironmentProduction {
+		g, err := telegramtransport.NewRedisGuestQuotaStore(ctx, s.cfg.TelegramRedisURL, 3)
+		if err != nil {
+			return nil, nil, err
+		}
+		guests = g
+		closers = append(closers, func() { _ = g.Close() })
+		c, err := telegramtransport.NewRedisCallbackStore(ctx, s.cfg.TelegramRedisURL, 10*time.Minute)
+		if err != nil {
+			for _, closeFn := range closers {
+				closeFn()
+			}
+			return nil, nil, err
+		}
+		callbacks = c
+		closers = append(closers, func() { _ = c.Close() })
+	} else {
+		g, err := telegramtransport.NewDevelopmentGuestQuotaStore(s.cfg.Environment)
+		if err != nil {
+			return nil, nil, err
+		}
+		guests = g
+		c, err := telegramtransport.NewDevelopmentCallbackStore(s.cfg.Environment, 10*time.Minute)
+		if err != nil {
+			return nil, nil, err
+		}
+		callbacks = c
+	}
+	quota, err := telegramtransport.NewAccountQuotaAdapter(s.store, guests)
+	if err != nil {
+		return nil, nil, err
+	}
+	runtime, err := telegramtransport.NewRuntime(telegramtransport.Config{Environment: s.cfg.Environment, BotToken: s.cfg.TelegramBotToken, WebhookURL: s.cfg.TelegramWebhookURL, WebhookSecret: s.cfg.TelegramWebhookSecret, RedisURL: s.cfg.TelegramRedisURL, MaxBodyBytes: s.cfg.TelegramMaxBodyBytes, ShutdownTimeout: s.cfg.ShutdownTimeout}, telegramtransport.Dependencies{Accounts: quota, Downloader: s.service, Callbacks: callbacks})
+	if err != nil {
+		for _, closeFn := range closers {
+			closeFn()
+		}
+		return nil, nil, err
+	}
+	return runtime, closers, nil
+}
+
+func (s *Server) closeTelegram() {
+	for i := len(s.telegramClosers) - 1; i >= 0; i-- {
+		s.telegramClosers[i]()
+	}
+	s.telegramClosers = nil
+}
+func newLogger(cfg Config) *slog.Logger {
+	level := slog.LevelInfo
+	switch strings.ToLower(cfg.LogLevel) {
+	case "debug":
+		level = slog.LevelDebug
+	case "warn":
+		level = slog.LevelWarn
+	case "error":
+		level = slog.LevelError
+	}
+	opts := &slog.HandlerOptions{Level: level}
+	if cfg.LogFormat == "json" {
+		return slog.New(slog.NewJSONHandler(os.Stdout, opts))
+	}
+	return slog.New(tint.NewHandler(os.Stdout, &tint.Options{Level: level, TimeFormat: time.Kitchen}))
+}
+func isLoopbackBind(host string) bool {
+	if host == "" || host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+func envOr(k, d string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return d
+}
+func envBool(k string, d bool) bool {
+	v := os.Getenv(k)
+	if v == "" {
+		return d
+	}
+	n, e := strconv.ParseBool(v)
+	if e != nil {
+		return d
+	}
+	return n
+}
+func envDuration(k string, d time.Duration) time.Duration {
+	v := os.Getenv(k)
+	if v == "" {
+		return d
+	}
+	n, e := time.ParseDuration(v)
+	if e != nil {
+		return d
+	}
+	return n
+}
+func envIntClamped(k string, d, min, max int) int {
+	v := os.Getenv(k)
+	if v == "" {
+		return d
+	}
+	n, e := strconv.Atoi(v)
+	if e != nil {
+		return d
+	}
+	if n < min {
+		slog.Warn("server: clamping env var", "key", k, "value", n, "min", min)
+		return min
+	}
+	if n > max {
+		slog.Warn("server: clamping env var", "key", k, "value", n, "max", max)
+		return max
+	}
+	return n
+}

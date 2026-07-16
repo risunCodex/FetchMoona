@@ -1,4 +1,4 @@
-# FetchMoona-go v3
+# FetchMoona-go v4
 
 Media extraction and download backend for [DownAria](https://downaria.vercel.app).
 Paste a social media URL, get back downloadable media with metadata.
@@ -108,7 +108,7 @@ Keep every secret server-side and use **distinct random values per environment**
 | `INTERNAL_API_KEY` | Optional remote access credential for protected cookie endpoints. | Existing remote callers lose access until updated. |
 | `DATABASE_URL` | PostgreSQL credentials for canonical account data. | Update both Nuxt and Go deployment configuration if they share the same database. |
 
-All optional. Server runs with zero config except the relevant feature flags: account mode requires `DATABASE_URL` + `ACCOUNT_TELEMETRY_PEPPER`, and production Telegram requires its token/webhook/Redis configuration.
+The unified server requires the canonical account platform: set `ACCOUNTS_ENABLED=true`, `DATABASE_URL`, and `ACCOUNT_TELEMETRY_PEPPER`. Production additionally requires HMAC and shared Redis configuration; Telegram requires its token/webhook/Redis values when enabled.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -198,7 +198,7 @@ Get cookies from browser DevTools → Application → Cookies:
 ### Browser-only public surface
 
 The public website is the only supported client. Media extraction, downloads,
-merge/convert, and API-key lifecycle operations are served through the Nuxt
+and merge/convert operations are served through the Nuxt
 browser application, which adds browser session/CSRF/origin protections and
 signs the private Nuxt-to-Go request with HMAC V2. Direct HTTP clients receive
 `404` for backend media routes.
@@ -218,7 +218,7 @@ signs the private Nuxt-to-Go request with HMAC V2. Direct HTTP clients receive
 
 ## Authentication
 
-Two distinct key types, two distinct trust boundaries:
+The runtime has two distinct server-side trust boundaries:
 
 ### Server-to-server HMAC signing
 
@@ -226,9 +226,9 @@ Nuxt signs its private `/v1/web/*` and `/v1/internal/operator/*` upstream calls 
 
 ### Account and quota boundary
 
-Accounts, API keys, quotas, Telegram linking, and media operations are used by
-the browser application through the authenticated Nuxt ingress. No public
-programmatic API key path is exposed by the backend.
+Accounts, quotas, Telegram linking, and media operations are used by the
+browser application through the authenticated Nuxt ingress. Account API keys
+and direct programmatic media access do not exist.
 
 ## Account platform and Telegram deployment
 

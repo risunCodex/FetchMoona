@@ -1,0 +1,153 @@
+package http
+
+import (
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+
+	"fetchmoona/internal/downloader"
+)
+
+type mediaHandler struct{ service *downloader.Service }
+
+func principalFromRequest(r *http.Request) downloader.Principal {
+	accountID := InternalAccountIDFromContext(r.Context())
+	return downloader.Principal{AccountID: accountID, Channel: InternalChannelFromContext(r.Context()), ClientIP: clientIP(r), Guest: accountID == ""}
+}
+
+func (h *mediaHandler) extract(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		URL string `json:"url"`
+	}
+	if json.NewDecoder(r.Body).Decode(&body) != nil {
+		respondErr(r, w, http.StatusBadRequest, "bad_request", "invalid JSON body")
+		return
+	}
+	result, err := h.service.Extract(r.Context(), principalFromRequest(r), downloader.ExtractRequest{URL: body.URL})
+	if err != nil {
+		respondServiceError(r, w, err)
+		return
+	}
+	respondOK(r, w, result)
+}
+
+func (h *mediaHandler) download(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		URL         string `json:"url"`
+		AudioURL    string `json:"audio_url,omitempty"`
+		Filename    string `json:"filename,omitempty"`
+		Concurrency int    `json:"concurrency,omitempty"`
+		Author      string `json:"author,omitempty"`
+		Title       string `json:"title,omitempty"`
+		Platform    string `json:"platform,omitempty"`
+		PostID      string `json:"post_id,omitempty"`
+		Ext         string `json:"ext,omitempty"`
+	}
+	if json.NewDecoder(r.Body).Decode(&body) != nil {
+		respondErr(r, w, http.StatusBadRequest, "bad_request", "invalid JSON body")
+		return
+	}
+	task, err := h.service.Download(r.Context(), principalFromRequest(r), downloader.DownloadRequest{URL: body.URL, AudioURL: body.AudioURL, Filename: body.Filename, Concurrency: body.Concurrency, Author: body.Author, Title: body.Title, Platform: body.Platform, PostID: body.PostID, Ext: body.Ext})
+	if err != nil {
+		respondServiceError(r, w, err)
+		return
+	}
+	respondOK(r, w, task)
+}
+
+func (h *mediaHandler) merge(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		VideoURL string `json:"video_url"`
+		AudioURL string `json:"audio_url"`
+		Format   string `json:"format,omitempty"`
+		Filename string `json:"filename,omitempty"`
+	}
+	if json.NewDecoder(r.Body).Decode(&body) != nil {
+		respondErr(r, w, http.StatusBadRequest, "bad_request", "invalid JSON body")
+		return
+	}
+	task, err := h.service.Merge(r.Context(), principalFromRequest(r), downloader.MergeRequest{VideoURL: body.VideoURL, AudioURL: body.AudioURL, Format: body.Format, Filename: body.Filename})
+	if err != nil {
+		respondServiceError(r, w, err)
+		return
+	}
+	respondOK(r, w, task)
+}
+
+func (h *mediaHandler) convert(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		URL       string `json:"url"`
+		Format    string `json:"format"`
+		AudioOnly bool   `json:"audio_only,omitempty"`
+		Filename  string `json:"filename,omitempty"`
+	}
+	if json.NewDecoder(r.Body).Decode(&body) != nil {
+		respondErr(r, w, http.StatusBadRequest, "bad_request", "invalid JSON body")
+		return
+	}
+	task, err := h.service.Convert(r.Context(), principalFromRequest(r), downloader.ConvertRequest{URL: body.URL, Format: body.Format, AudioOnly: body.AudioOnly, Filename: body.Filename})
+	if err != nil {
+		respondServiceError(r, w, err)
+		return
+	}
+	respondOK(r, w, task)
+}
+
+func (h *mediaHandler) status(w http.ResponseWriter, r *http.Request) {
+	task, ok := h.service.Status(r.PathValue("id"))
+	if !ok {
+		respondErr(r, w, http.StatusNotFound, "not_found", "task not found")
+		return
+	}
+	respondOK(r, w, task)
+}
+func (h *mediaHandler) cancel(w http.ResponseWriter, r *http.Request) {
+	if err := h.service.Cancel(r.PathValue("id")); err != nil {
+		respondServiceError(r, w, err)
+		return
+	}
+	respondOK(r, w, map[string]string{"status": "cancelled"})
+}
+func (h *mediaHandler) file(w http.ResponseWriter, r *http.Request) {
+	task, ok := h.service.Status(r.PathValue("id"))
+	if !ok {
+		respondErr(r, w, http.StatusNotFound, "not_found", "task not found")
+		return
+	}
+	if task.Status != "completed" || task.OutputPath == "" {
+		respondErr(r, w, http.StatusConflict, "not_ready", "download is not complete")
+		return
+	}
+	path := h.service.ResolvePath(filepath.Base(task.OutputPath))
+	if path == "" {
+		respondErr(r, w, http.StatusNotFound, "not_found", "file not found")
+		return
+	}
+	if _, err := os.Stat(path); err != nil {
+		respondErr(r, w, http.StatusNotFound, "not_found", "file not found")
+		return
+	}
+	w.Header().Set("Content-Disposition", `attachment; filename="`+filepath.Base(path)+`"`)
+	http.ServeFile(w, r, path)
+}
+
+func respondServiceError(r *http.Request, w http.ResponseWriter, err error) {
+	status, code := http.StatusInternalServerError, "internal_error"
+	if e, ok := err.(*downloader.ExtractError); ok {
+		code = string(e.Kind)
+		switch e.Kind {
+		case downloader.KindBadRequest:
+			status = http.StatusBadRequest
+		case downloader.KindUnsupported, downloader.KindNoMedia:
+			status = http.StatusUnprocessableEntity
+		case downloader.KindAuthRequired:
+			status = http.StatusUnauthorized
+		case downloader.KindTimeout:
+			status = http.StatusGatewayTimeout
+		default:
+			status = http.StatusBadGateway
+		}
+	}
+	respondErr(r, w, status, code, err.Error())
+}

@@ -2,10 +2,202 @@ package accounts
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
-
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
 )
+
+// Consume atomically charges an active user's one UTC-day global quota.
+// Channel counters are incremented only as attribution and always sum to TotalUsed.
+func (s *Store) Consume(ctx context.Context, input ConsumeInput) (ConsumeResult, error) {
+	input, err := ValidateConsumeInput(input)
+	if err != nil {
+		return ConsumeResult{}, err
+	}
+	tx, err := s.beginQuotaTx(ctx)
+	if err != nil {
+		return ConsumeResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	result, err := s.consumeTx(ctx, tx, input)
+	if err != nil {
+		return result, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ConsumeResult{}, fmt.Errorf("accounts: commit quota consumption: %w", err)
+	}
+	return result, nil
+}
+
+// ConsumeAndWriteUsage makes an allowed quota charge and its billing
+// authorization event one transaction. It must run before execution: if the
+// event cannot be stored, the quota increment rolls back and the caller must
+// not execute the billed operation. A later handler failure is necessarily a
+// separate, non-atomic outcome observation because user work may have begun.
+func (s *Store) ConsumeAndWriteUsage(ctx context.Context, input ConsumeInput, event UsageEvent) (ConsumeResult, error) {
+	input, err := ValidateConsumeInput(input)
+	if err != nil {
+		return ConsumeResult{}, err
+	}
+	if event.UserID != input.UserID || event.Channel != input.Channel ||
+		!strings.EqualFold(event.Operation, input.Operation) || event.Outcome != UsageAllowed || event.Cost != input.Cost {
+		return ConsumeResult{}, fmt.Errorf("%w: allowed billing event does not match charge", ErrTelemetryRequiredField)
+	}
+	if err := validateUsageEvent(event); err != nil {
+		return ConsumeResult{}, err
+	}
+	event.Operation = strings.ToLower(strings.TrimSpace(event.Operation))
+	event = redactUsageEventTelemetry(event, s.options.TelemetryPepper)
+	tx, err := s.beginQuotaTx(ctx)
+	if err != nil {
+		return ConsumeResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	result, err := s.consumeTx(ctx, tx, input)
+	if err != nil {
+		return result, err
+	}
+	if err := writeUsageEvent(ctx, tx, event); err != nil {
+		return ConsumeResult{}, fmt.Errorf("%w: %v", ErrTelemetryPersistence, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ConsumeResult{}, fmt.Errorf("accounts: commit billed telemetry: %w", err)
+	}
+	return result, nil
+}
+
+// ConsumeGuest atomically charges the guest pool for a hashed, channel-scoped
+// guest identity. Raw addresses or client identifiers never enter PostgreSQL.
+func (s *Store) ConsumeGuest(ctx context.Context, input GuestConsumeInput) (GuestConsumeResult, error) {
+	input, err := ValidateGuestConsumeInput(input)
+	if err != nil {
+		return GuestConsumeResult{}, err
+	}
+	tx, err := s.beginQuotaTx(ctx)
+	if err != nil {
+		return GuestConsumeResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	resetAt, usageDate, err := utcQuotaDay(ctx, tx)
+	if err != nil {
+		return GuestConsumeResult{}, err
+	}
+	var plan string
+	var limit int
+	// Guest quota is a compile-time constant, not a DB policy table.
+	limit = GuestQuotaLimit
+	plan = "guest"
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO guest_daily_usage (channel, identity_hash, usage_date)
+		VALUES ($1, $2, $3)
+		ON CONFLICT (channel, identity_hash, usage_date) DO NOTHING`, input.Channel, input.IdentityHash, usageDate); err != nil {
+		return GuestConsumeResult{}, fmt.Errorf("accounts: initialize guest daily usage: %w", err)
+	}
+	var used int
+	err = tx.QueryRow(ctx, `
+		UPDATE guest_daily_usage
+		SET used = used + $4, updated_at = now()
+		WHERE channel = $1 AND identity_hash = $2 AND usage_date = $3 AND used + $4 <= $5
+		RETURNING used`, input.Channel, input.IdentityHash, usageDate, input.Cost, limit).Scan(&used)
+	if err == pgx.ErrNoRows {
+		if err := tx.QueryRow(ctx, `
+			SELECT used FROM guest_daily_usage WHERE channel = $1 AND identity_hash = $2 AND usage_date = $3`, input.Channel, input.IdentityHash, usageDate).Scan(&used); err != nil {
+			return GuestConsumeResult{}, fmt.Errorf("accounts: read exhausted guest quota: %w", err)
+		}
+		return GuestConsumeResult{Allowed: false, Plan: plan, Used: used, Limit: limit, Remaining: max(0, limit-used), ResetAt: resetAt}, ErrQuotaExceeded
+	}
+	if err != nil {
+		return GuestConsumeResult{}, fmt.Errorf("accounts: charge guest daily quota: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return GuestConsumeResult{}, fmt.Errorf("accounts: commit guest quota consumption: %w", err)
+	}
+	return GuestConsumeResult{Allowed: true, Plan: plan, Used: used, Limit: limit, Remaining: limit - used, ResetAt: resetAt}, nil
+}
+
+func (s *Store) beginQuotaTx(ctx context.Context) (pgx.Tx, error) {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("accounts: begin quota consumption: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `SET LOCAL TIME ZONE 'UTC'`); err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, fmt.Errorf("accounts: set UTC quota timezone: %w", err)
+	}
+	return tx, nil
+}
+
+func (s *Store) consumeTx(ctx context.Context, tx pgx.Tx, input ConsumeInput) (ConsumeResult, error) {
+	var status UserStatus
+	var plan Plan
+	var limit int
+	if err := tx.QueryRow(ctx, `
+		SELECT status, plan, daily_quota_limit FROM users WHERE id = $1 FOR UPDATE`, input.UserID).Scan(&status, &plan, &limit); err != nil {
+		if err == pgx.ErrNoRows {
+			return ConsumeResult{}, ErrUserNotFound
+		}
+		return ConsumeResult{}, fmt.Errorf("accounts: lock quota user: %w", err)
+	}
+	resetAt, usageDate, err := utcQuotaDay(ctx, tx)
+	if err != nil {
+		return ConsumeResult{}, err
+	}
+	if statusErr := userStatusError(status); statusErr != nil {
+		return ConsumeResult{Plan: string(plan), Limit: limit, ResetAt: resetAt}, statusErr
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO user_daily_usage (user_id, usage_date)
+		VALUES ($1, $2)
+		ON CONFLICT (user_id, usage_date) DO NOTHING`, input.UserID, usageDate); err != nil {
+		return ConsumeResult{}, fmt.Errorf("accounts: initialize daily usage: %w", err)
+	}
+	var used int
+	err = tx.QueryRow(ctx, `
+		UPDATE user_daily_usage
+		SET total_used = total_used + $3,
+			web_used = web_used + CASE WHEN $4 = 'web' THEN $3 ELSE 0 END,
+			telegram_used = telegram_used + CASE WHEN $4 = 'telegram' THEN $3 ELSE 0 END,
+			updated_at = now()
+		WHERE user_id = $1 AND usage_date = $2 AND total_used + $3 <= $5
+		RETURNING total_used`, input.UserID, usageDate, input.Cost, input.Channel, limit).Scan(&used)
+	if err == pgx.ErrNoRows {
+		if err := tx.QueryRow(ctx, `
+			SELECT total_used FROM user_daily_usage WHERE user_id = $1 AND usage_date = $2`, input.UserID, usageDate).Scan(&used); err != nil {
+			return ConsumeResult{}, fmt.Errorf("accounts: read exhausted quota: %w", err)
+		}
+		return ConsumeResult{Allowed: false, Plan: string(plan), Used: used, Limit: limit, Remaining: max(0, limit-used), ResetAt: resetAt}, ErrQuotaExceeded
+	}
+	if err != nil {
+		return ConsumeResult{}, fmt.Errorf("accounts: charge daily quota: %w", err)
+	}
+	return ConsumeResult{Allowed: true, Plan: string(plan), Used: used, Limit: limit, Remaining: limit - used, ResetAt: resetAt}, nil
+}
+
+func utcQuotaDay(ctx context.Context, tx pgx.Tx) (time.Time, time.Time, error) {
+	var usageDate time.Time
+	if err := tx.QueryRow(ctx, `SELECT CURRENT_DATE`).Scan(&usageDate); err != nil {
+		return time.Time{}, time.Time{}, fmt.Errorf("accounts: obtain UTC quota day: %w", err)
+	}
+	usageDate = usageDate.UTC()
+	resetAt := time.Date(usageDate.Year(), usageDate.Month(), usageDate.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, 1)
+	return resetAt, usageDate, nil
+}
+
+func max(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
 
 // GetDailyUsage returns a user's current UTC-day global usage. It never
 // exposes credentials, telemetry, or another user's data.
@@ -38,13 +230,13 @@ func (s *Store) GetDailyUsage(ctx context.Context, userID string) (DailyUsage, e
 	if err != nil {
 		return DailyUsage{}, err
 	}
-	var totalUsed, webUsed, apiUsed, telegramUsed int
+	var totalUsed, webUsed, telegramUsed int
 	if err := tx.QueryRow(ctx, `
-		SELECT COALESCE(total_used, 0), COALESCE(web_used, 0), COALESCE(api_used, 0), COALESCE(telegram_used, 0)
+		SELECT COALESCE(total_used, 0), COALESCE(web_used, 0), COALESCE(telegram_used, 0)
 		FROM (SELECT $2::date AS usage_date) AS today
 		LEFT JOIN user_daily_usage usage
 		  ON usage.user_id = $1 AND usage.usage_date = today.usage_date`, userID, usageDate).
-		Scan(&totalUsed, &webUsed, &apiUsed, &telegramUsed); err != nil {
+		Scan(&totalUsed, &webUsed, &telegramUsed); err != nil {
 		return DailyUsage{}, fmt.Errorf("accounts: load daily usage: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -55,9 +247,588 @@ func (s *Store) GetDailyUsage(ctx context.Context, userID string) (DailyUsage, e
 		UsageDate:    usageDate,
 		TotalUsed:    totalUsed,
 		WebUsed:      webUsed,
-		APIUsed:      apiUsed,
 		TelegramUsed: telegramUsed,
 		Remaining:    max(0, user.DailyQuotaLimit-totalUsed),
 		ResetAt:      resetAt,
 	}, nil
+}
+
+const (
+	activityMinPerPage      = 1
+	activityMaxPerPage      = 100
+	activityDefaultPerPage  = 20
+	activityMaxSearchLength = 64
+)
+
+func (s *Store) ListUsageEvents(ctx context.Context, input ListUsageEventsInput) (UsageEventPage, error) {
+	if !validUUID(input.UserID) {
+		return UsageEventPage{}, ErrInvalidUserID
+	}
+	if _, err := s.GetUser(ctx, input.UserID); err != nil {
+		if err == pgx.ErrNoRows {
+			return UsageEventPage{}, ErrUserNotFound
+		}
+		return UsageEventPage{}, fmt.Errorf("accounts: load activity owner: %w", err)
+	}
+
+	page := input.Page
+	if page < 1 {
+		page = 1
+	}
+	perPage := input.PerPage
+	if perPage < activityMinPerPage {
+		perPage = activityDefaultPerPage
+	}
+	if perPage > activityMaxPerPage {
+		perPage = activityMaxPerPage
+	}
+	search := sanitizeActivitySearch(input.Search)
+
+	whereClause, whereArgs := activityWhereClause(search)
+	accountIdx := len(whereArgs) + 1
+	if whereClause == "" {
+		whereClause = " WHERE user_id = $" + strconv.Itoa(accountIdx)
+	} else {
+		whereClause += " AND user_id = $" + strconv.Itoa(accountIdx)
+	}
+	whereArgs = append(whereArgs, input.UserID)
+
+	countSQL := `SELECT COUNT(*) FROM usage_events ` + whereClause
+	var total int
+	if err := s.pool.QueryRow(ctx, countSQL, whereArgs...).Scan(&total); err != nil {
+		return UsageEventPage{}, fmt.Errorf("accounts: count usage events: %w", err)
+	}
+	if total == 0 {
+		return UsageEventPage{
+			Events:  []UsageEventRecord{},
+			Page:    page,
+			PerPage: perPage,
+			Total:   0,
+			HasMore: false,
+		}, nil
+	}
+
+	offset := (page - 1) * perPage
+	if offset >= total {
+		return UsageEventPage{
+			Events:  []UsageEventRecord{},
+			Page:    page,
+			PerPage: perPage,
+			Total:   total,
+			HasMore: false,
+		}, nil
+	}
+
+	listSQL := `
+		SELECT id, occurred_at, channel, operation, outcome,
+		       COALESCE(response_status, 0) AS response_status,
+		       route, metadata
+		FROM usage_events
+	` + whereClause + `
+		ORDER BY occurred_at DESC, id DESC
+		LIMIT $` + strconv.Itoa(len(whereArgs)+1) + ` OFFSET $` + strconv.Itoa(len(whereArgs)+2)
+	listArgs := append(append([]any{}, whereArgs...), perPage, offset)
+	rows, err := s.pool.Query(ctx, listSQL, listArgs...)
+	if err != nil {
+		return UsageEventPage{}, fmt.Errorf("accounts: query usage events: %w", err)
+	}
+	defer rows.Close()
+
+	records := make([]UsageEventRecord, 0, perPage)
+	for rows.Next() {
+		var record UsageEventRecord
+		var channel, outcome string
+		var routeRaw, metadataRaw *[]byte
+		if err := rows.Scan(&record.ID, &record.OccurredAt, &channel, &record.Operation,
+			&outcome, &record.ResponseStatus, &routeRaw, &metadataRaw); err != nil {
+			return UsageEventPage{}, fmt.Errorf("accounts: scan usage event: %w", err)
+		}
+		record.Route = safeRoute(routeRaw)
+		record.Outcome = safeOutcome(outcome)
+		if metadataRaw != nil {
+			record.Platform = safeMetadataPlatform(*metadataRaw)
+		}
+		records = append(records, record)
+	}
+	if err := rows.Err(); err != nil {
+		return UsageEventPage{}, fmt.Errorf("accounts: iterate usage events: %w", err)
+	}
+	// If the SQL query found no rows but offset is within range, return empty
+	// results with correct pagination.
+	return UsageEventPage{
+		Events:  records,
+		Page:    page,
+		PerPage: perPage,
+		Total:   total,
+		HasMore: offset+perPage < total,
+	}, nil
+}
+
+func sanitizeActivitySearch(value string) string {
+	if value == "" {
+		return ""
+	}
+	value = strings.ToLower(strings.TrimSpace(value))
+	if len(value) > activityMaxSearchLength {
+		value = value[:activityMaxSearchLength]
+	}
+	// Escape LIKE metacharacters so a literal search for "100%" does not
+	// match every row, and "100_" does not match "1001".
+	value = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(value)
+	return value
+}
+
+func activityWhereClause(search string) (string, []any) {
+	if search == "" {
+		return "", nil
+	}
+	args := []any{"%" + search + "%"}
+	return " WHERE (" + strings.Join([]string{
+		"operation ILIKE $1",
+		"COALESCE(route, '') ILIKE $1",
+		"channel ILIKE $1",
+		"outcome ILIKE $1",
+		"COALESCE(response_status::text, '') ILIKE $1",
+	}, " OR ") + ")", args
+}
+
+func safeRoute(route *[]byte) string {
+	if route == nil {
+		return ""
+	}
+	s := string(*route)
+	if len(s) > 128 || strings.Contains(s, "?") {
+		s = s[:128]
+		if idx := strings.Index(s, "?"); idx > 0 {
+			s = s[:idx]
+		}
+	}
+	return s
+}
+
+func safeOutcome(outcome string) UsageOutcome {
+	outcome = strings.ToLower(strings.TrimSpace(outcome))
+	switch outcome {
+	case "allowed":
+		return UsageAllowed
+	case "denied":
+		return UsageDenied
+	default:
+		return ""
+	}
+}
+
+func safeMetadataPlatform(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var metadata map[string]any
+	if err := json.Unmarshal(raw, &metadata); err != nil {
+		return ""
+	}
+	value, ok := metadata["platform"].(string)
+	if !ok {
+		return ""
+	}
+	value = strings.ToLower(strings.TrimSpace(value))
+	if len(value) > 32 {
+		return ""
+	}
+	for _, c := range value {
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return ""
+		}
+	}
+	return value
+}
+
+// WriteUsageEvent persists a privacy-redacted user event. It is intended for
+// allowed, denied, and post-charge failed billable operations.
+func (s *Store) WriteUsageEvent(ctx context.Context, event UsageEvent) error {
+	if err := validateUsageEvent(event); err != nil {
+		return err
+	}
+	event.Operation = strings.ToLower(strings.TrimSpace(event.Operation))
+	event = redactUsageEventTelemetry(event, s.options.TelemetryPepper)
+	if err := writeUsageEvent(ctx, s.pool, event); err != nil {
+		return err
+	}
+	return nil
+}
+
+func writeUsageEvent(ctx context.Context, db eventExecutor, event UsageEvent) error {
+	return writeUsageEventExec(ctx, db, event)
+}
+
+type eventExecutor interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}
+
+func writeUsageEventExec(ctx context.Context, db eventExecutor, event UsageEvent) error {
+	metadata, err := json.Marshal(RedactMetadata(event.Metadata))
+	if err != nil {
+		return fmt.Errorf("accounts: encode usage event metadata: %w", err)
+	}
+	riskFlags, err := json.Marshal(normalizeRiskFlags(event.RiskFlags))
+	if err != nil {
+		return fmt.Errorf("accounts: encode usage event risk flags: %w", err)
+	}
+	_, err = db.Exec(ctx, `
+		INSERT INTO usage_events (
+			user_id, telegram_id, channel, operation, cost, outcome,
+			response_status, request_id, route, ip_prefix, user_agent_hash,
+			user_agent_family, origin, fetch_site, risk_flags, metadata
+		) VALUES (
+			NULLIF($1, '')::uuid, $2, $3, $4, $5, $6,
+			NULLIF($7, 0)::smallint, NULLIF($8, ''), NULLIF($9, ''),
+			NULLIF($10, '')::inet, NULLIF($11, ''), NULLIF($12, ''),
+			NULLIF($13, ''), NULLIF($14, ''), $15::jsonb, $16::jsonb
+		)`,
+		event.UserID, event.TelegramID, event.Channel, event.Operation, event.Cost,
+		event.Outcome, event.ResponseStatus, event.RequestID, event.Route, event.IPPrefix,
+		event.UserAgentHash, event.UserAgentFamily, event.Origin, event.FetchSite, riskFlags, metadata)
+	if err != nil {
+		return fmt.Errorf("accounts: write usage event: %w", err)
+	}
+	return nil
+}
+
+// WriteAuditEvent persists a redacted user lifecycle or moderation event.
+func (s *Store) WriteAuditEvent(ctx context.Context, event AuditEvent) error {
+	if err := writeAuditEvent(ctx, s.pool, event); err != nil {
+		return err
+	}
+	return nil
+}
+
+func writeAuditEvent(ctx context.Context, db eventExecutor, event AuditEvent) error {
+	event.ActorKind = nonemptyActorKind(event.ActorKind)
+	event.Action = strings.TrimSpace(event.Action)
+	if !validAuditAction(event.Action) {
+		return fmt.Errorf("%w: audit action", ErrTelemetryRequiredField)
+	}
+	if event.ActorUserID != "" && !validUUID(event.ActorUserID) {
+		return ErrInvalidUserID
+	}
+	if event.TargetUserID != "" && !validUUID(event.TargetUserID) {
+		return ErrInvalidUserID
+	}
+	metadata, err := json.Marshal(RedactMetadata(event.Metadata))
+	if err != nil {
+		return fmt.Errorf("accounts: encode audit event metadata: %w", err)
+	}
+	reason := RedactAuditReason(event.Reason)
+	_, err = db.Exec(ctx, `
+		INSERT INTO audit_events (
+			actor_user_id, actor_kind, target_user_id,
+			action, reason, metadata
+		) VALUES (
+			NULLIF($1, '')::uuid, $2, NULLIF($3, '')::uuid,
+			$4, NULLIF($5, ''), $6::jsonb
+		)`, event.ActorUserID, event.ActorKind, event.TargetUserID,
+		event.Action, reason, metadata)
+	if err != nil {
+		return fmt.Errorf("accounts: write audit event: %w", err)
+	}
+	return nil
+}
+
+func validAuditAction(action string) bool {
+	if action == "" || len(action) > 120 || action[0] == '.' || action[len(action)-1] == '.' {
+		return false
+	}
+	previousDot := false
+	for _, char := range action {
+		if char == '.' {
+			if previousDot {
+				return false
+			}
+			previousDot = true
+			continue
+		}
+		previousDot = false
+		if (char < 'a' || char > 'z') && (char < '0' || char > '9') && char != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func validateUsageEvent(event UsageEvent) error {
+	if event.Channel != ChannelWeb && event.Channel != ChannelTelegram {
+		return ErrInvalidChannel
+	}
+	cost, err := CostForOperation(event.Operation)
+	if err != nil {
+		return err
+	}
+	if (event.Outcome == UsageAllowed && event.Cost != cost) || (event.Cost != 0 && event.Cost != cost) {
+		return ErrInvalidCost
+	}
+	if event.Outcome != UsageAllowed && event.Outcome != UsageDenied && event.Outcome != UsageFailed {
+		return fmt.Errorf("%w: usage outcome", ErrTelemetryRequiredField)
+	}
+	if event.UserID != "" && !validUUID(event.UserID) {
+		return ErrInvalidUserID
+	}
+	if event.TelegramID != nil && *event.TelegramID <= 0 {
+		return ErrInvalidTelegramID
+	}
+	return nil
+}
+
+func redactUsageEventTelemetry(event UsageEvent, pepper string) UsageEvent {
+	event.RequestID = redactTelemetryText(event.RequestID, 128)
+	event.Route = redactRoute(event.Route)
+	event.UserAgentHash = hashTelemetryValue(event.UserAgentHash, pepper)
+	// Clear UserAgentFamily if it appears to be a credential rather than a real user agent family
+	if event.UserAgentFamily != "" && (containsHexCredential(event.UserAgentFamily) || containsBase64Secret(event.UserAgentFamily) || containsLinkCode(event.UserAgentFamily)) {
+		event.UserAgentFamily = ""
+	} else {
+		event.UserAgentFamily = normalizeStoredUserAgentFamily(event.UserAgentFamily)
+	}
+	event.Origin = normalizeOrigin(event.Origin)
+	event.FetchSite = normalizeFetchSite(event.FetchSite)
+	event.IPPrefix = normalizeIPPrefix(event.IPPrefix)
+	return event
+}
+
+func normalizeRiskFlags(flags []string) []string {
+	if len(flags) == 0 {
+		return []string{}
+	}
+	result := make([]string, 0, len(flags))
+	for _, flag := range flags {
+		flag = redactTelemetryText(flag, 100)
+		if flag != "" && !isCredentialValue(flag) {
+			result = append(result, flag)
+		}
+	}
+	return result
+}
+
+func isCredentialValue(value string) bool {
+	return containsHexCredential(value) || containsBase64Secret(value) || containsLinkCode(value)
+}
+
+var sensitiveMetadataFragments = []string{
+	"authorization", "cookie", "credential", "hmac", "nonce", "opaque", "link", "password", "secret", "signature", "token", "url", "uri", "api",
+}
+
+// RedactMetadata returns a recursive copy without values which could contain
+// credentials, internal HMAC material, or full source/CDN URLs.
+func RedactMetadata(metadata map[string]any) map[string]any {
+	if metadata == nil {
+		return map[string]any{}
+	}
+	result := make(map[string]any, len(metadata))
+	for k, v := range metadata {
+		if sensitiveMetadataKey(k) {
+			continue
+		}
+		redacted, ok := redactMetadataValue(v)
+		if ok {
+			result[k] = redacted
+		}
+	}
+	return result
+}
+
+func sensitiveMetadataKey(key string) bool {
+	key = strings.ToLower(key)
+	for _, fragment := range sensitiveMetadataFragments {
+		if strings.Contains(key, fragment) {
+			return true
+		}
+	}
+	return false
+}
+
+func redactMetadataValue(value any) (any, bool) {
+	switch val := value.(type) {
+	case string:
+		if looksLikeURL(val) || looksLikeSensitiveValue(val) {
+			return nil, false
+		}
+		return val, true
+	case map[string]any:
+		return RedactMetadata(val), true
+	case []any:
+		result := make([]any, 0, len(val))
+		for _, item := range val {
+			if r, ok := redactMetadataValue(item); ok {
+				result = append(result, r)
+			}
+		}
+		return result, len(result) > 0
+	default:
+		return val, true
+	}
+}
+
+// RedactAuditReason preserves ordinary operator context while removing any
+// free-form value that resembles a credential, authorization value, or URL.
+func RedactAuditReason(reason string) string {
+	if reason == "" {
+		return ""
+	}
+	if looksLikeURL(reason) || looksLikeSensitiveValue(reason) {
+		return "[redacted]"
+	}
+	return reason
+}
+
+func looksLikeURL(value string) bool {
+	return strings.Contains(value, "://") || strings.HasPrefix(value, "/")
+}
+
+func looksLikeSensitiveValue(value string) bool {
+	if len(value) >= 32 {
+		_, err := netip.ParseAddr(value)
+		if err == nil {
+			return true
+		}
+		if containsHexCredential(value) || containsLinkCode(value) {
+			return true
+		}
+	}
+	if len(value) > 0 && containsSensitiveLabel(value) {
+		return true
+	}
+	return strings.ContainsAny(value, ".:/\\")
+}
+
+func containsSensitiveLabel(value string) bool {
+	lower := strings.ToLower(value)
+	for _, word := range []string{"password", "secret", "token", "key", "api", "hmac"} {
+		if strings.Contains(lower, word) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsBase64Secret(value string) bool {
+	if len(value) >= 44 {
+		hasEquals := strings.Contains(value, "=")
+		if !hasEquals {
+			return false
+		}
+		for _, c := range value {
+			if !strings.ContainsRune("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=", c) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func containsHexCredential(value string) bool {
+	if len(value) == 64 {
+		_, err := hex.DecodeString(value)
+		return err == nil
+	}
+	return false
+}
+
+func containsLinkCode(value string) bool {
+	return len(value) >= 3 && strings.Count(value, "-") >= 3
+}
+
+func redactTelemetryText(value string, maximum int) string {
+	if len(value) > maximum {
+		value = value[:maximum]
+	}
+	return value
+}
+
+func redactRoute(route string) string {
+	if strings.Contains(route, "?") {
+		route, _, _ = strings.Cut(route, "?")
+	}
+	if len(route) > 128 {
+		route = route[:128]
+	}
+	return route
+}
+
+func hashTelemetryValue(value, pepper string) string {
+	h := sha256.Sum256([]byte(value + pepper))
+	return hex.EncodeToString(h[:])
+}
+
+func normalizeStoredUserAgentFamily(value string) string {
+	if value == "" {
+		return ""
+	}
+	return strings.ToLower(value)
+}
+
+func normalizeIPPrefix(value string) string {
+	ip, err := netip.ParseAddr(value)
+	if err != nil {
+		return ""
+	}
+	if ip.Is4() {
+		b := ip.As4()
+		return netip.AddrFrom4([4]byte{b[0], b[1], b[2], 0}).String() + "/24"
+	}
+	if ip.Is6() {
+		b := ip.As16()
+		return netip.AddrFrom16([16]byte{b[0], b[1], b[2], b[3], b[4], b[5], b[6], 0, 0, 0, 0, 0, 0, 0, 0, 0}).String() + "/56"
+	}
+	return ""
+}
+
+func NormalizeTelemetry(address netip.Addr, userAgent, origin, fetchSite, pepper string) Telemetry {
+	return Telemetry{
+		IPPrefix:        normalizeIPPrefix(address.String()),
+		UserAgentHash:   hashTelemetryValue(userAgent, pepper),
+		UserAgentFamily: normalizeStoredUserAgentFamily(userAgent),
+		Origin:          normalizeOrigin(origin),
+		FetchSite:       normalizeFetchSite(fetchSite),
+	}
+}
+
+func normalizeUserAgentFamily(userAgent string) string {
+	userAgent = strings.ToLower(userAgent)
+	if strings.Contains(userAgent, "chrome") {
+		return "chrome"
+	}
+	if strings.Contains(userAgent, "firefox") {
+		return "firefox"
+	}
+	if strings.Contains(userAgent, "safari") && !strings.Contains(userAgent, "chrome") {
+		return "safari"
+	}
+	return strings.SplitN(userAgent, "/", 2)[0]
+}
+
+func normalizeOrigin(origin string) string {
+	origin = strings.TrimSpace(origin)
+	if origin == "" || strings.EqualFold(origin, "null") {
+		return ""
+	}
+	// Strip path/query and canonicalize scheme+host+port only
+	if u, err := url.Parse(origin); err == nil {
+		u.Path = ""
+		u.RawQuery = ""
+		u.Fragment = ""
+		u.User = nil
+		return strings.ToLower(u.String())
+	}
+	return strings.ToLower(origin)
+}
+
+func normalizeFetchSite(fetchSite string) string {
+	fetchSite = strings.TrimSpace(fetchSite)
+	switch strings.ToLower(fetchSite) {
+	case "", "none":
+		return ""
+	case "same-origin", "same-site", "cross-site":
+		return fetchSite
+	default:
+		return ""
+	}
 }
