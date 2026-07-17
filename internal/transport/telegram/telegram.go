@@ -747,9 +747,9 @@ func registerCommandMenus(ctx context.Context, api TelegramAPI) error {
 // When mounted on an external server, the caller is responsible for
 // graceful shutdown and context cancellation.
 func (r *Runtime) Run(ctx context.Context) error {
-	if err := registerCommandMenus(ctx, r.api); err != nil {
-		return err
-	}
+	// Command-menu synchronization is presentation-only. A transient Telegram
+	// API rejection must never disable webhook registration or polling.
+	_ = registerCommandMenus(ctx, r.api)
 	if r.config.IsDevelopment() {
 		if err := r.api.DeleteWebhook(ctx); err != nil {
 			return fmt.Errorf("telegram: delete development webhook: %w", err)

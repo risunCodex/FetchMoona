@@ -119,7 +119,7 @@ Nuxt HMAC V2 binds canonical method, path, query, timestamp, nonce, raw-body has
 
 - Runs inside the unified binary.
 - Production uses secret-verified webhook; development uses long polling.
-- `telegram_identities.language` is the canonical locale preference. Language callbacks persist it, subsequent updates resolve it before replying, and the selected chat command menu is synchronized through `setMyCommands`.
+- `telegram_identities.language` is the canonical locale preference. Language callbacks persist it, subsequent updates resolve it before replying, and the selected chat command menu is synchronized through `setMyCommands`. Command-menu synchronization is best-effort presentation and must never make the bot unready.
 - Normal URL flow automatically ranks highest quality by height, width, declared size, then label.
 - If the artifact exceeds 50 MB, clean it and retry once using the best SD candidate.
 - `sendVideo` for video MIME; `sendDocument` otherwise.
