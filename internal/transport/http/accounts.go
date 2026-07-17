@@ -24,6 +24,8 @@ type webAuthStore interface {
 	GetUserByEmail(ctx context.Context, email string) (accounts.User, error)
 	GetUserByUsername(ctx context.Context, username string) (accounts.User, error)
 	CreateUser(ctx context.Context, email, username, passwordHash string) (accounts.User, error)
+	RegistrationAllowed() bool
+	AuthenticateOAuth(ctx context.Context, input accounts.OAuthIdentityInput) (accounts.User, error)
 	SetUserStatus(ctx context.Context, userID string, status accounts.UserStatus, audit accounts.AuditEvent) error
 	CountUsers(ctx context.Context) (int, error)
 	UpdateProfile(ctx context.Context, userID, email, username string, audit accounts.AuditEvent) error
@@ -54,6 +56,14 @@ type loginRequest struct {
 	Password   string `json:"password"`
 }
 
+type oauthRequest struct {
+	Provider     string `json:"provider"`
+	Subject      string `json:"subject"`
+	Email        string `json:"email"`
+	UsernameHint string `json:"usernameHint"`
+	LinkExisting bool   `json:"linkExisting"`
+}
+
 type profileRequest struct {
 	Username string `json:"username,omitempty"`
 }
@@ -70,6 +80,10 @@ type registerResponse struct {
 	ID   string `json:"id"`
 	Role string `json:"role"`
 	Plan string `json:"plan"`
+}
+
+type authConfigResponse struct {
+	RegistrationAllowed bool `json:"registrationAllowed"`
 }
 
 // loginResponse matches Nuxt's AuthLoginResponse.
@@ -118,6 +132,19 @@ type userResponse struct {
 	UpdatedAt string `json:"updatedAt"`
 }
 
+func respondRegistrationEmailError(r *http.Request, w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, accounts.ErrDisposableEmail):
+		respondErr(r, w, http.StatusBadRequest, "disposable_email_not_allowed", "temporary email is not allowed")
+	case errors.Is(err, accounts.ErrPlusEmailAlias):
+		respondErr(r, w, http.StatusBadRequest, "plus_email_not_allowed", "plus email aliases are not allowed")
+	case errors.Is(err, accounts.ErrTooManyEmailDots):
+		respondErr(r, w, http.StatusBadRequest, "email_dots_not_allowed", "email local part may contain at most one dot")
+	default:
+		respondErr(r, w, http.StatusBadRequest, "email_not_allowed", "email address is not allowed")
+	}
+}
+
 func userToResponse(u accounts.User) userResponse {
 	return userResponse{
 		ID:        u.ID,
@@ -131,12 +158,21 @@ func userToResponse(u accounts.User) userResponse {
 	}
 }
 
+// config exposes public account-creation availability through trusted Nuxt ingress.
+func (h *webAuthHandler) config(w http.ResponseWriter, r *http.Request) {
+	respondOK(r, w, authConfigResponse{RegistrationAllowed: h.store.RegistrationAllowed()})
+}
+
 // --- POST /v1/web/auth/register ---
 
 // Register creates a new user account. It is accessible via Nuxt HMAC
 // without X-DA-Account-ID (guest). The first registered user gets admin role.
 // POST /v1/web/auth/register
 func (h *webAuthHandler) register(w http.ResponseWriter, r *http.Request) {
+	if !h.store.RegistrationAllowed() {
+		respondErr(r, w, http.StatusForbidden, "registration_disabled", "registration is disabled")
+		return
+	}
 	// Must come via the web channel (HMAC verified); must NOT be authenticated.
 	if InternalAccountIDFromContext(r.Context()) != "" {
 		respondErr(r, w, http.StatusBadRequest, "already_authenticated", "already authenticated")
@@ -151,8 +187,8 @@ func (h *webAuthHandler) register(w http.ResponseWriter, r *http.Request) {
 	req.Email = strings.TrimSpace(strings.ToLower(req.Email))
 	req.Username = strings.TrimSpace(req.Username)
 
-	if !accounts.ValidateEmail(req.Email) {
-		respondErr(r, w, http.StatusBadRequest, "invalid_email", "invalid email address")
+	if err := accounts.ValidateRegistrationEmail(req.Email); err != nil {
+		respondRegistrationEmailError(r, w, err)
 		return
 	}
 	if err := accounts.ValidateUsername(req.Username); err != nil {
@@ -179,6 +215,14 @@ func (h *webAuthHandler) register(w http.ResponseWriter, r *http.Request) {
 
 	user, err := h.store.CreateUser(r.Context(), req.Email, req.Username, string(passwordHashBytes))
 	if err != nil {
+		if errors.Is(err, accounts.ErrRegistrationDisabled) {
+			respondErr(r, w, http.StatusForbidden, "registration_disabled", "registration is disabled")
+			return
+		}
+		if errors.Is(err, accounts.ErrEmailNotAllowed) || errors.Is(err, accounts.ErrDisposableEmail) || errors.Is(err, accounts.ErrPlusEmailAlias) || errors.Is(err, accounts.ErrTooManyEmailDots) {
+			respondRegistrationEmailError(r, w, err)
+			return
+		}
 		if strings.Contains(err.Error(), "unique") || strings.Contains(err.Error(), "already") {
 			respondErr(r, w, http.StatusConflict, "email_taken", "email or username already registered")
 			return
@@ -247,6 +291,43 @@ func (h *webAuthHandler) login(w http.ResponseWriter, r *http.Request) {
 		Role:   string(user.Role),
 		Plan:   string(user.Plan),
 	})
+}
+
+// oauth accepts only provider identities already verified by the trusted Nuxt ingress.
+func (h *webAuthHandler) oauth(w http.ResponseWriter, r *http.Request) {
+	if InternalAccountIDFromContext(r.Context()) != "" {
+		respondErr(r, w, http.StatusBadRequest, "already_authenticated", "already authenticated")
+		return
+	}
+	var req oauthRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		respondErr(r, w, http.StatusBadRequest, "invalid_request", "invalid request body")
+		return
+	}
+	user, err := h.store.AuthenticateOAuth(r.Context(), accounts.OAuthIdentityInput{
+		Provider: req.Provider, Subject: req.Subject, Email: req.Email, UsernameHint: req.UsernameHint, LinkExisting: req.LinkExisting,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, accounts.ErrOAuthLinkConsentRequired):
+			respondErr(r, w, http.StatusConflict, "oauth_link_consent_required", "this email already uses password login; account sync consent is required")
+		case errors.Is(err, accounts.ErrRegistrationDisabled):
+			respondErr(r, w, http.StatusForbidden, "registration_disabled", "registration is disabled")
+		case errors.Is(err, accounts.ErrEmailNotAllowed), errors.Is(err, accounts.ErrDisposableEmail), errors.Is(err, accounts.ErrPlusEmailAlias), errors.Is(err, accounts.ErrTooManyEmailDots):
+			respondRegistrationEmailError(r, w, err)
+		case errors.Is(err, accounts.ErrInvalidOAuthIdentity):
+			respondErr(r, w, http.StatusBadRequest, "invalid_oauth_identity", "invalid OAuth identity")
+		case errors.Is(err, accounts.ErrUserSuspended):
+			respondErr(r, w, http.StatusForbidden, "account_suspended", "account is suspended")
+		case errors.Is(err, accounts.ErrUserBanned):
+			respondErr(r, w, http.StatusForbidden, "account_banned", "account is banned")
+		default:
+			h.log.Error("OAuth authentication error", slog.String("error", err.Error()))
+			respondErr(r, w, http.StatusInternalServerError, "service_error", "failed to authenticate OAuth identity")
+		}
+		return
+	}
+	respondOK(r, w, loginResponse{UserID: user.ID, Role: string(user.Role), Plan: string(user.Plan)})
 }
 
 // --- GET /v1/web/auth/me ---
@@ -471,6 +552,7 @@ type webAccountStore interface {
 	CreateUser(ctx context.Context, email, username, passwordHash string) (accounts.User, error)
 	SetUserStatus(ctx context.Context, userID string, status accounts.UserStatus, audit accounts.AuditEvent) error
 	GetDailyUsage(ctx context.Context, userID string) (accounts.DailyUsage, error)
+	GetGuestDailyUsage(ctx context.Context, channel accounts.Channel, identityHash string) (accounts.GuestConsumeResult, error)
 	UpsertTelegramIdentity(ctx context.Context, input accounts.TelegramIdentityInput) (accounts.TelegramIdentity, error)
 	ResolveTelegramIdentity(ctx context.Context, telegramID int64) (accounts.TelegramIdentity, error)
 	IssueTelegramLinkCode(ctx context.Context, input accounts.IssueTelegramLinkCodeInput) (accounts.IssuedTelegramLinkCode, error)
@@ -520,7 +602,7 @@ func (h *webAccountHandler) getDailyUsageRange(w http.ResponseWriter, r *http.Re
 }
 
 type accountUsageResponse struct {
-	Plan    accounts.Plan        `json:"plan"`
+	Plan    string               `json:"plan"`
 	Daily   accountDailyResponse `json:"daily"`
 	ResetAt time.Time            `json:"resetAt"`
 }
@@ -528,15 +610,35 @@ type accountUsageResponse struct {
 type accountDailyResponse struct {
 	Used         int `json:"used"`
 	Limit        int `json:"limit"`
-	WebUsed      int `json:"webUsed"`
-	APIUsed      int `json:"apiUsed"`
-	TelegramUsed int `json:"telegramUsed"`
+	Remaining    int `json:"remaining"`
+	WebUsed      int `json:"webUsed,omitempty"`
+	APIUsed      int `json:"apiUsed,omitempty"`
+	TelegramUsed int `json:"telegramUsed,omitempty"`
 }
 
 func (h *webAccountHandler) usage(w http.ResponseWriter, r *http.Request) {
 	userID := InternalAccountIDFromContext(r.Context())
 	if userID == "" {
-		respondErr(r, w, http.StatusUnauthorized, "unauthorized", "unauthorized")
+		// Guest web: read-only remaining quota for the hashed client identity.
+		ip := clientIP(r)
+		result, err := h.store.GetGuestDailyUsage(
+			r.Context(),
+			accounts.ChannelWeb,
+			accounts.HashCredential("web:"+ip),
+		)
+		if err != nil {
+			h.respondAccountError(r, w, err)
+			return
+		}
+		respondOK(r, w, accountUsageResponse{
+			Plan: result.Plan,
+			Daily: accountDailyResponse{
+				Used:      result.Used,
+				Limit:     result.Limit,
+				Remaining: result.Remaining,
+			},
+			ResetAt: result.ResetAt,
+		})
 		return
 	}
 	usage, err := h.store.GetDailyUsage(r.Context(), userID)
@@ -545,10 +647,11 @@ func (h *webAccountHandler) usage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	respondOK(r, w, accountUsageResponse{
-		Plan: usage.User.Plan,
+		Plan: string(usage.User.Plan),
 		Daily: accountDailyResponse{
 			Used:         usage.TotalUsed,
 			Limit:        usage.User.DailyQuotaLimit,
+			Remaining:    usage.Remaining,
 			WebUsed:      usage.WebUsed,
 			APIUsed:      usage.APIUsed,
 			TelegramUsed: usage.TelegramUsed,

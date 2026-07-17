@@ -146,7 +146,7 @@ func (h *mediaHandler) file(w http.ResponseWriter, r *http.Request) {
 
 func respondServiceError(r *http.Request, w http.ResponseWriter, err error) {
 	if errors.Is(err, accounts.ErrQuotaExceeded) {
-		respondErr(r, w, http.StatusTooManyRequests, "quota_exhausted", "daily quota exhausted")
+		respondErr(r, w, http.StatusPaymentRequired, "quota_exhausted", "Your daily allowance has been exhausted. Sign in or upgrade for more quota allowance.")
 		return
 	}
 	var diskErr *engine.DiskSpaceError

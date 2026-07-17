@@ -200,6 +200,54 @@ func max(a, b int) int {
 	return b
 }
 
+// GetGuestDailyUsage returns a guest identity's current UTC-day usage without charging.
+// Missing rows mean the guest has not consumed anything today.
+func (s *Store) GetGuestDailyUsage(ctx context.Context, channel Channel, identityHash string) (GuestConsumeResult, error) {
+	channel = Channel(strings.ToLower(strings.TrimSpace(string(channel))))
+	if channel != ChannelWeb && channel != ChannelAPI && channel != ChannelTelegram {
+		return GuestConsumeResult{}, fmt.Errorf("accounts: invalid guest channel")
+	}
+	identityHash = strings.ToLower(strings.TrimSpace(identityHash))
+	if len(identityHash) != 64 {
+		return GuestConsumeResult{}, fmt.Errorf("accounts: guest identity hash is required")
+	}
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return GuestConsumeResult{}, fmt.Errorf("accounts: begin guest usage summary: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SET LOCAL TIME ZONE 'UTC'`); err != nil {
+		return GuestConsumeResult{}, fmt.Errorf("accounts: set UTC guest usage timezone: %w", err)
+	}
+	resetAt, usageDate, err := utcQuotaDay(ctx, tx)
+	if err != nil {
+		return GuestConsumeResult{}, err
+	}
+	limit := GuestQuotaLimit
+	var used int
+	err = tx.QueryRow(ctx, `
+		SELECT COALESCE(usage.used, 0)
+		FROM (SELECT $3::date AS usage_date) AS today
+		LEFT JOIN guest_daily_usage usage
+		  ON usage.channel = $1
+		 AND usage.identity_hash = $2
+		 AND usage.usage_date = today.usage_date`, channel, identityHash, usageDate).Scan(&used)
+	if err != nil {
+		return GuestConsumeResult{}, fmt.Errorf("accounts: load guest daily usage: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return GuestConsumeResult{}, fmt.Errorf("accounts: commit guest usage summary: %w", err)
+	}
+	return GuestConsumeResult{
+		Allowed:   used < limit,
+		Plan:      "guest",
+		Used:      used,
+		Limit:     limit,
+		Remaining: max(0, limit-used),
+		ResetAt:   resetAt,
+	}, nil
+}
+
 // GetDailyUsage returns a user's current UTC-day global usage. It never
 // exposes credentials, telemetry, or another user's data.
 func (s *Store) GetDailyUsage(ctx context.Context, userID string) (DailyUsage, error) {

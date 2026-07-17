@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+
+	disposable "github.com/billionverify/disposable"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -85,6 +87,15 @@ type User struct {
 	UpdatedAt       time.Time
 }
 
+// OAuthIdentityInput is a provider-verified external identity.
+type OAuthIdentityInput struct {
+	Provider     string
+	Subject      string
+	Email        string
+	UsernameHint string
+	LinkExisting bool
+}
+
 // ConsumeInput is the validated request to charge a user's daily quota.
 type ConsumeInput struct {
 	UserID    string
@@ -123,7 +134,7 @@ type GuestConsumeResult struct {
 }
 
 // GuestQuotaLimit is the compile-time constant for daily guest extract/download quota.
-const GuestQuotaLimit = 20
+const GuestQuotaLimit = 10
 
 // APIKey is a user-scoped API credential. Raw keys are never stored.
 type APIKey struct {
@@ -325,8 +336,9 @@ type UsageEventPage struct {
 
 // Options configures the Store behaviour.
 type Options struct {
-	LinkCodeTTL     time.Duration
-	TelemetryPepper string
+	LinkCodeTTL         time.Duration
+	TelemetryPepper     string
+	RegistrationAllowed bool
 }
 
 // QuotaService is the shared user-global entitlement boundary for web and Telegram adapters. Callers may not implement per-channel quota pools.
@@ -346,11 +358,14 @@ type Repository interface {
 	GetUserByEmail(context.Context, string) (User, error)
 	GetUserByUsername(context.Context, string) (User, error)
 	CreateUser(context.Context, string, string, string) (User, error)
+	RegistrationAllowed() bool
+	AuthenticateOAuth(context.Context, OAuthIdentityInput) (User, error)
 	CountUsers(context.Context) (int, error)
 	GetUserByEmailOrUsername(context.Context, string) (User, error)
 	UpdateProfile(context.Context, string, string, string, AuditEvent) error
 	UpdatePassword(context.Context, string, string, AuditEvent) error
 	GetDailyUsage(context.Context, string) (DailyUsage, error)
+	GetGuestDailyUsage(context.Context, Channel, string) (GuestConsumeResult, error)
 	ResolveAPIKey(context.Context, string) (ResolvedAPIKey, error)
 	CreateAPIKey(context.Context, CreateAPIKeyInput) (CreatedAPIKey, error)
 	RotateAPIKey(context.Context, RotateAPIKeyInput) (CreatedAPIKey, error)
@@ -385,6 +400,13 @@ var (
 	ErrUserStatusUnchanged      = errors.New("accounts: user status is unchanged")
 	ErrDuplicateEmail           = errors.New("accounts: email already in use")
 	ErrDuplicateUsername        = errors.New("accounts: username already in use")
+	ErrInvalidOAuthIdentity     = errors.New("accounts: invalid OAuth identity")
+	ErrOAuthLinkConsentRequired = errors.New("accounts: OAuth link consent is required")
+	ErrRegistrationDisabled     = errors.New("accounts: registration is disabled")
+	ErrEmailNotAllowed          = errors.New("accounts: email address is not allowed")
+	ErrDisposableEmail          = errors.New("accounts: temporary email is not allowed")
+	ErrPlusEmailAlias           = errors.New("accounts: plus email aliases are not allowed")
+	ErrTooManyEmailDots         = errors.New("accounts: email local part has too many dots")
 	ErrQuotaExceeded            = errors.New("accounts: daily quota exceeded")
 	ErrInvalidChannel           = errors.New("accounts: invalid channel")
 	ErrInvalidOperation         = errors.New("accounts: invalid operation")
@@ -515,8 +537,12 @@ func (s *Store) GetUserByEmailOrUsername(ctx context.Context, identifier string)
 
 // CreateUser inserts a new user and atomically assigns admin to the first user.
 func (s *Store) CreateUser(ctx context.Context, email, username, passwordHash string) (User, error) {
-	if !emailRegex.MatchString(email) {
-		return User{}, fmt.Errorf("%w: invalid email", ErrInvalidUserID)
+	if !s.options.RegistrationAllowed {
+		return User{}, ErrRegistrationDisabled
+	}
+	email = strings.ToLower(strings.TrimSpace(email))
+	if err := ValidateRegistrationEmail(email); err != nil {
+		return User{}, err
 	}
 	if err := ValidateUsername(username); err != nil {
 		return User{}, err
@@ -559,6 +585,29 @@ func (s *Store) CreateUser(ctx context.Context, email, username, passwordHash st
 }
 
 var emailRegex = regexp.MustCompile(`^[^\s@]+@[^\s@]+\.[^\s@]+$`)
+
+// ValidateRegistrationEmail enforces the account-creation email policy.
+func ValidateRegistrationEmail(email string) error {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if !ValidateEmail(email) {
+		return ErrEmailNotAllowed
+	}
+	parts := strings.SplitN(email, "@", 2)
+	local, domain := parts[0], parts[1]
+	if strings.Contains(local, "+") {
+		return ErrPlusEmailAlias
+	}
+	if strings.Count(local, ".") > 1 {
+		return ErrTooManyEmailDots
+	}
+	if disposable.IsDomain(domain) {
+		return ErrDisposableEmail
+	}
+	return nil
+}
+
+// RegistrationAllowed reports whether this store may create new accounts.
+func (s *Store) RegistrationAllowed() bool { return s.options.RegistrationAllowed }
 
 type queryRower interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
@@ -765,6 +814,17 @@ CREATE TABLE IF NOT EXISTS users (
 );
 
 -- ── 2: User API keys ─────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS user_oauth_identities (
+    provider      TEXT NOT NULL CHECK (char_length(provider) BETWEEN 1 AND 32),
+    subject       TEXT NOT NULL CHECK (char_length(subject) BETWEEN 1 AND 255),
+    user_id       UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    email_snapshot TEXT NOT NULL,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (provider, subject),
+    UNIQUE (provider, user_id)
+);
+
 CREATE TABLE IF NOT EXISTS user_api_keys (
     id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id             UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,

@@ -1,0 +1,95 @@
+{
+  "formats": {
+    "audio": [
+      "mp3",
+      "m4a",
+      "aac",
+      "opus",
+      "ogg",
+      "flac",
+      "wav"
+    ],
+    "video": [
+      "mp4",
+      "webm",
+      "mkv",
+      "mov"
+    ],
+    "merge": [
+      "mp4",
+      "webm",
+      "mkv",
+      "mov"
+    ],
+    "image": [
+      "jpg",
+      "jpeg",
+      "png",
+      "webp",
+      "gif",
+      "avif"
+    ]
+  },
+  "statuses": [
+    "queued",
+    "downloading",
+    "assembling",
+    "completed",
+    "failed",
+    "cancelled"
+  ],
+  "error_codes": [
+    "auth_failed",
+    "backend_unavailable",
+    "bad_request",
+    "convert_failed",
+    "csrf_failed",
+    "download_failed",
+    "ffmpeg_unavailable",
+    "file_error",
+    "file_missing",
+    "forbidden",
+    "insufficient_disk",
+    "internal_error",
+    "invalid_audio_url",
+    "invalid_url",
+    "merge_failed",
+    "no_file",
+    "no_media",
+    "not_found",
+    "not_ready",
+    "payload_too_large",
+    "quota_exhausted",
+    "rate_limited",
+    "task_forbidden",
+    "timeout",
+    "unauthorized",
+    "unsupported_platform",
+    "upstream_error"
+  ],
+  "ssrf": {
+    "blocked_cidrs": [
+      "10.0.0.0/8",
+      "172.16.0.0/12",
+      "192.168.0.0/16",
+      "127.0.0.0/8",
+      "169.254.0.0/16",
+      "100.64.0.0/10",
+      "0.0.0.0/8",
+      "::1/128",
+      "fe80::/10",
+      "fc00::/7"
+    ],
+    "blocked_suffixes": [
+      ".local",
+      ".internal",
+      ".lan",
+      ".localhost"
+    ],
+    "blocked_hosts": [
+      "localhost",
+      "metadata.google.internal",
+      "metadata.goog"
+    ]
+  }
+}

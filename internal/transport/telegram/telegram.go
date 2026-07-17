@@ -176,8 +176,13 @@ func (c *Client) DeleteMessage(ctx context.Context, chatID, messageID int64) err
 // never fetches source URLs and verifies the dispatcher-provided size before
 // streaming a bounded multipart body to Telegram.
 func (c *Client) SendDocument(ctx context.Context, chatID int64, upload DocumentUpload) error {
+	return c.SendMedia(ctx, chatID, MediaUpload{DocumentUpload: upload})
+}
+
+// SendMedia uploads a video when Telegram can render it inline, otherwise a document.
+func (c *Client) SendMedia(ctx context.Context, chatID int64, upload MediaUpload) error {
 	if upload.SizeBytes < 0 || upload.SizeBytes > telegramDocumentLimit || strings.TrimSpace(upload.Path) == "" {
-		return fmt.Errorf("telegram: invalid document upload")
+		return fmt.Errorf("telegram: invalid media upload")
 	}
 	file, err := os.Open(upload.Path)
 	if err != nil {
@@ -203,7 +208,28 @@ func (c *Client) SendDocument(ctx context.Context, chatID int64, upload Document
 			_ = writerPipe.CloseWithError(err)
 			return
 		}
-		part, err := writer.CreateFormFile("document", filename)
+		if upload.Caption != "" {
+			_ = writer.WriteField("caption", upload.Caption)
+			_ = writer.WriteField("parse_mode", "HTML")
+		}
+		if len(upload.Buttons) > 0 {
+			rows := make([][]map[string]string, 0, len(upload.Buttons))
+			for _, button := range upload.Buttons {
+				rows = append(rows, []map[string]string{{"text": button.Text, "url": button.URL}})
+			}
+			markup, marshalErr := json.Marshal(map[string]any{"inline_keyboard": rows})
+			if marshalErr != nil {
+				writeErr <- marshalErr
+				_ = writerPipe.CloseWithError(marshalErr)
+				return
+			}
+			_ = writer.WriteField("reply_markup", string(markup))
+		}
+		field := "document"
+		if upload.Video {
+			field = "video"
+		}
+		part, err := writer.CreateFormFile(field, filename)
 		if err == nil {
 			_, err = io.Copy(part, io.LimitReader(file, telegramDocumentLimit+1))
 		}
@@ -217,7 +243,11 @@ func (c *Client) SendDocument(ctx context.Context, chatID int64, upload Document
 		}
 		_ = writerPipe.Close()
 	}()
-	requestErr := c.callMultipart(ctx, "sendDocument", reader, writer.FormDataContentType())
+	method := "sendDocument"
+	if upload.Video {
+		method = "sendVideo"
+	}
+	requestErr := c.callMultipart(ctx, method, reader, writer.FormDataContentType())
 	_ = reader.Close()
 	if err := <-writeErr; err != nil {
 		return fmt.Errorf("telegram: encode document payload: %w", err)

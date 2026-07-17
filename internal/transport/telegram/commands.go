@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 
 	"fetchmoona/internal/downloader"
@@ -136,9 +138,7 @@ func (d *CommandDispatcher) dispatchCallback(ctx context.Context, callback Callb
 	}
 	for _, item := range result.Media {
 		if item.Quality == action.Quality.Quality {
-			if err := d.downloadItem(ctx, actor, principal, result, item, statusID); err != nil {
-				return err
-			}
+			_, _ = d.downloadItem(ctx, actor, principal, result, item, statusID)
 			return nil
 		}
 	}
@@ -206,56 +206,32 @@ func (d *CommandDispatcher) download(ctx context.Context, actor Actor, rawURL st
 	if result == nil || len(result.Media) == 0 {
 		return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyNoFormats))
 	}
+	if strings.TrimSpace(result.SourceURL) == "" {
+		result.SourceURL = rawURL
+	}
 
 	_ = d.messenger.EditMessage(ctx, actor.ChatID, statusID, progressText(localized(actor.Locale, copyResolvingMedia), 5, 8))
 
-	// Multi-quality selection with origin URL button, matching legacy callbacks.
-	if len(result.Media) > 1 {
-		buttons := make([]CallbackButton, 0, len(result.Media))
-		seen := make(map[string]struct{}, len(result.Media))
-		for _, item := range result.Media {
-			quality := strings.TrimSpace(item.Quality)
-			if quality == "" {
-				buttons = nil
-				break
-			}
-			if _, exists := seen[quality]; exists {
-				continue
-			}
-			seen[quality] = struct{}{}
-			token, issueErr := d.callbacks.Issue(ctx, actor.TelegramUserID, CallbackAction{Quality: &QualityAction{URL: rawURL, Quality: quality}})
-			if issueErr != nil {
-				return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyDownloadFailed))
-			}
-			buttons = append(buttons, CallbackButton{
-				Text:         qualityButtonLabel(quality, item.FileSize),
-				CallbackData: qualityCallbackPrefix + token,
-			})
+	candidates := automaticQualityCandidates(result.Media)
+	for index, item := range candidates {
+		if item.FileSize > telegramDocumentLimit {
+			continue
 		}
-		if len(buttons) > 1 && len(buttons) <= telegramAlbumItemLimit {
-			preview := extractPreview(actor.Locale, &ResultLike{Title: result.Title, Author: result.Author, Platform: result.Platform})
-			text := localized(actor.Locale, copyChooseQuality)
-			if preview != "" {
-				text = preview + "\n\n" + text
-			}
-			extras := []URLButton{}
-			if strings.HasPrefix(rawURL, "http://") || strings.HasPrefix(rawURL, "https://") {
-				extras = append(extras, URLButton{Text: localized(actor.Locale, copyOriginURL), URL: rawURL})
-			}
-			if err := d.messenger.SendQualityButtons(ctx, actor.ChatID, text, buttons, extras...); err != nil {
-				return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyDownloadFailed))
-			}
-			_ = d.messenger.DeleteMessage(ctx, actor.ChatID, statusID)
+		tooLarge, delivered := d.downloadItem(ctx, actor, principal, result, item, statusID)
+		if delivered {
 			return nil
 		}
+		if !tooLarge {
+			return nil
+		}
+		if index == len(candidates)-1 {
+			break
+		}
 	}
-
-	// Single item / direct download path.
-	item := result.Media[0]
-	return d.downloadItem(ctx, actor, principal, result, item, statusID)
+	return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyFileTooLarge))
 }
 
-func (d *CommandDispatcher) downloadItem(ctx context.Context, actor Actor, principal downloader.Principal, result *downloader.Result, item downloader.MediaItem, statusID int64) error {
+func (d *CommandDispatcher) downloadItem(ctx context.Context, actor Actor, principal downloader.Principal, result *downloader.Result, item downloader.MediaItem, statusID int64) (tooLarge, delivered bool) {
 	quality := strings.TrimSpace(item.Quality)
 	if quality == "" {
 		quality = item.Ext
@@ -287,16 +263,18 @@ func (d *CommandDispatcher) downloadItem(ctx context.Context, actor Actor, princ
 		Ext:       item.Ext,
 	})
 	if err != nil {
-		return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyDownloadFailed))
+		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyDownloadFailed))
+		return false, false
 	}
 	info, err := os.Lstat(artifact.Path)
 	if err != nil || !info.Mode().IsRegular() {
 		cleanupArtifact(artifact.Path)
-		return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyDownloadFailed))
+		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyDownloadFailed))
+		return false, false
 	}
 	if info.Size() > telegramDocumentLimit {
 		cleanupArtifact(artifact.Path)
-		return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyFileTooLarge))
+		return true, false
 	}
 	upload := DocumentUpload{
 		Filename:    downloader.SafeFilename(filepath.Base(artifact.Path)),
@@ -304,13 +282,64 @@ func (d *CommandDispatcher) downloadItem(ctx context.Context, actor Actor, princ
 		SizeBytes:   info.Size(),
 		Path:        artifact.Path,
 	}
-	err = d.messenger.SendDocument(ctx, actor.ChatID, upload)
+	label := "𝗛𝗗"
+	if isSDQuality(item) {
+		label = "𝗦𝗗"
+	}
+	buttons := make([]URLButton, 0, 2)
+	if strings.HasPrefix(result.SourceURL, "http://") || strings.HasPrefix(result.SourceURL, "https://") {
+		buttons = append(buttons, URLButton{Text: label, URL: result.SourceURL}, URLButton{Text: localized(actor.Locale, copyOriginURL), URL: result.SourceURL})
+	}
+	author := html.EscapeString(truncateRunes(result.Author, 180))
+	title := html.EscapeString(truncateRunes(result.Title, 780))
+	caption := fmt.Sprintf("<b>%s</b>\n<blockquote>%s</blockquote>", author, title)
+	err = d.messenger.SendMedia(ctx, actor.ChatID, MediaUpload{DocumentUpload: upload, Caption: caption, Video: strings.HasPrefix(upload.ContentType, "video/"), Buttons: buttons})
 	cleanupArtifact(artifact.Path)
 	if err != nil {
-		return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copySendFileFailed))
+		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copySendFileFailed))
+		return false, false
 	}
 	_ = d.messenger.DeleteMessage(ctx, actor.ChatID, statusID)
-	return nil
+	return false, true
+}
+
+func automaticQualityCandidates(media []downloader.MediaItem) []downloader.MediaItem {
+	items := append([]downloader.MediaItem(nil), media...)
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].Height != items[j].Height {
+			return items[i].Height > items[j].Height
+		}
+		if items[i].Width != items[j].Width {
+			return items[i].Width > items[j].Width
+		}
+		if items[i].FileSize != items[j].FileSize {
+			return items[i].FileSize > items[j].FileSize
+		}
+		return items[i].Quality > items[j].Quality
+	})
+	if len(items) < 2 {
+		return items
+	}
+	best := items[0]
+	for _, item := range items[1:] {
+		if isSDQuality(item) {
+			return []downloader.MediaItem{best, item}
+		}
+	}
+	return []downloader.MediaItem{best}
+}
+
+func isSDQuality(item downloader.MediaItem) bool {
+	quality := strings.ToLower(item.Quality)
+	return (item.Height > 0 && item.Height <= 576) || strings.Contains(quality, "sd") || strings.Contains(quality, "480") || strings.Contains(quality, "360")
+}
+
+func truncateRunes(value string, limit int) string {
+	runes := []rune(strings.TrimSpace(value))
+	if len(runes) <= limit {
+		return string(runes)
+	}
+	return string(runes[:limit-1]) + "…"
 }
 
 func (d *CommandDispatcher) editOrSend(ctx context.Context, actor Actor, statusID int64, text string) error {

@@ -1,193 +1,144 @@
-# AGENTS.md — FetchMoona-go v3
+# AGENTS.md — FetchMoona-go v4
 
-## Multi Brain — Read First
+## Multi Brain — read first
 
-Before starting work, read `../.multibrain/session.md` (parent workspace index).
-Open only the relevant index under `../.multibrain/indexes/` for your task.
-After meaningful work, append a concise entry to the relevant index and update
-`session.md` if you created a new index. Full context goes in
-`../.multibrain/context/` — keep sub-index entries short with `->` pointers.
+Before meaningful work, read `../.multibrain/session.md`, then only the relevant files under `../.multibrain/indexes/`. Follow deep context pointers selectively. After meaningful work, add a concise newest-first index entry and a context file only when details improve handoff quality.
 
-## Project
+## Scope
 
-Media extraction and download backend for DownAria. REST API with 7 native
-platform extractors + yt-dlp universal fallback, full Chrome HTTP/2 fingerprinting
-via bogdanfinn/tls-client, hardened against SSRF/injection/DoS.
+FetchMoona-go is the active canonical backend for `../DownAria-nx/`: accounts, quota, API keys, extraction/download, operator telemetry, and in-process Telegram. `../DownAria/` is legacy read-only reference and must not be modified or treated as a consumer.
+
+One binary and one shared `internal/downloader.Service` are mandatory. Browser, programmatic API, and Telegram are transports over the same capabilities; never create parallel media engines or account stores.
 
 ## Stack
 
-- Go 1.24+, `net/http` (Go 1.22+ routing, no framework)
-- `log/slog` structured logging (`tint` pretty / JSON)
-- `bogdanfinn/tls-client` — full Chrome/Firefox fingerprint (TLS + HTTP/2 SETTINGS + ALPN/ALPS)
-- PostgreSQL (accounts, quota, telemetry) via `jackc/pgx/v5`
-- Redis (production Telegram bot, HMAC nonces) via `redis/go-redis/v9`
+- Go 1.24+, standard `net/http` routing
+- PostgreSQL via `pgx/v5` for canonical accounts, plans, keys, usage, integrations, audits
+- Redis for production Telegram callbacks/guest quota and HMAC nonce sharing where configured
+- `bogdanfinn/tls-client` browser fingerprinting
+- Native providers plus yt-dlp fallback
+- ffmpeg for merge/convert
+- `log/slog` with tint/JSON output
 
 ## Commands
 
 ```sh
-# Run
-go run ./cmd/fetchmoona
-
-# Build
-go build ./cmd/fetchmoona
-
-# Tests
-go test ./...
-
-# Static analysis
+go run ./cmd/fetchmoona       # default port 8080
+go build ./...
 go vet ./...
 gofmt -l .
 ```
 
-## Architecture
+Repository convention prohibits adding internal Go `*_test.go`. Verify with build/vet and external contract tests unless maintainers explicitly change that rule. Do not stop user-owned 3010/8080 processes and do not push unless requested.
 
-```
-cmd/fetchmoona/main.go         wiring: config → accounts → cache → registry → engine → server + telegram runtime
+## Capability architecture
+
+```text
+cmd/fetchmoona/main.go        thin delegation to internal/app composition root
 internal/
-  api/                         router, middleware, handlers, auth system:
-                                 extract, download, merge, convert, cookies, health
-                                 account_web.go (console account endpoints)
-                                 operator_runtime.go (runtime monitoring)
-                                 mounts Telegram webhook handler on /webhook/telegram
-  accounts/                    PostgreSQL user identity, quota, keys, Telegram, telemetry
-  cache/                       in-memory LRU cache with TTL
-  config/                      env-driven Config with defaults
-  download/                    chunked downloader: task, retry, progress, chunk, engine
-  extract/                     Result/MediaItem types, Extractor interface, Registry
-  platform/                    one package per platform extractor (twitter, facebook, etc.)
-  telegram/                    Telegram bot runtime (client, webhook, callbacks, commands)
-                                 Handler() returns webhook handler for mounting on external server
-                                 Run() manages webhook registration/polling without its own HTTP server
-  httpx/                       tls-client fluent HTTP + cookie pool
-  media/                       shared utilities: format, quality, filename, probe
-  security/                    SSRF validation, safe paths, safe filenames
-  workspace/                  temp dir lifecycle, cleanup
+├── server/                   configuration, lifecycle, HTTP runtime
+├── accounts/                 auth, users, plans, quota, keys, integrations, audits
+├── browser/                  outbound browser client and cookie pool
+├── downloader/               shared Service façade and media policy
+│   └── engine/               transfers, artifacts, ffmpeg operations
+├── providers/                native providers and yt-dlp fallback
+└── transport/
+    ├── http/                 public API, HMAC web/operator ingress, cookies
+    └── telegram/             webhook/polling and media delivery
 ```
 
-## API Endpoints
+Keep Go file count low and ownership strong. Multi-word Go filenames use snake_case. Do not introduce global `utils`, `helpers`, `common`, or resurrect `internal/api` as a dumping ground.
 
-### Public programmatic (`/v1/*`)
+## Consumer boundaries
 
-| Method | Path                              | Purpose                        |
-|--------|-----------------------------------|--------------------------------|
-| GET    | /health                           | status, version, memory, uptime |
-| GET    | /v1/openapi.json                  | OpenAPI 3.0 specification      |
-
-### Nuxt upstream (server-to-server HMAC V2)
-
-| Method | Path | Purpose |
-|--------|------|---------|
-| * | /v1/web/* | HMAC V2-authenticated browser-web proxy operations |
-| * | /v1/internal/operator/* | HMAC V2-authenticated canonical runtime monitoring |
-
-### Internal (server management, loopback or INTERNAL_API_KEY)
-
-| Method | Path                              | Purpose                        |
-|--------|-----------------------------------|--------------------------------|
-| POST   | /v1/cookies                       | `{domain, cookies}`            |
-| GET    | /v1/cookies                       | list accounts + health         |
-| DELETE | /v1/cookies/{id}                  | remove account                 |
-
-### Telegram Webhook (independent trust boundary)
-| Method | Path |
-|---|---|
-| POST | /webhook/telegram |
-
-## Authentication
-
-### Server-to-server HMAC (`internal/api/auth.go`)
-
-Nuxt signs its private `/v1/web/*` and `/v1/internal/operator/*` upstream calls with `HMAC_SECRET`. HMAC V2 binds the canonical method, path, query, timestamp, nonce, raw-body hash, trusted web channel, account ID, and operator role. The backend verifies the signature before atomically consuming the one-time nonce.
-
-| Header | Protection |
-|---|---|
-| `X-Timestamp` | Rejects requests outside `HMAC_MAX_AGE` |
-| `X-Nonce` | 16 random bytes encoded as 32 lowercase hex; rejects replays |
-| `X-Signature` | Binds method, path, query, and exact request body to `HMAC_SECRET` |
-
-### Account platform
-
-Canonical PostgreSQL accounts owned by Go (`internal/accounts/`). Single `users` table (merged `console_users` + `accounts`). Nuxt is a pure HTTP consumer — no direct Postgres access for identity.
-
-## Environment Variables
-
-### Required for account mode
-
-| Variable | Description |
-|----------|-------------|
-| `DATABASE_URL` | PostgreSQL connection string |
-| `ACCOUNT_TELEMETRY_PEPPER` | Private pepper for irreversible User-Agent clustering hash |
-| `HMAC_SECRET` | Server-only HMAC-SHA256 signing secret (must match Nuxt `FETCHMOONA_HMAC_SECRET`) |
-
-### Required for Telegram production
-
-| Variable | Description |
-|----------|-------------|
-| `TELEGRAM_BOT_TOKEN` | Rotated BotFather token |
-| `TELEGRAM_WEBHOOK_URL` | HTTPS webhook endpoint |
-| `TELEGRAM_WEBHOOK_SECRET` | 32–256 character URL-safe webhook secret |
-| `TELEGRAM_REDIS_URL` | Shared Redis URL for callbacks and guest quota |
-
-### Optional
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `HOST` | `127.0.0.1` | Bind address |
-| `PORT` | `8080` | Listen port |
-| `ALLOWED_ORIGIN` | (empty) | Strict CORS origin (empty = wildcard `*`) |
-| `INTERNAL_API_KEY` | (none) | Bearer credential for `/v1/cookies` endpoints |
-
-## Database Schema
-
-Go owns all PostgreSQL schema via `internal/accounts/migrations.go`. Single additive DDL creates 10 tables:
-
-- `users` (canonical identity)
-- `user_api_keys`, `user_daily_usage`
-- `guest_daily_usage`
-- `telegram_identities`, `telegram_link_codes`
-- `usage_events`, `audit_events`
-- `runtime_tasks`, `runtime_events`
-
-Migration is idempotent with transaction-scoped advisory lock.
-
-## Docker
-
-Multi-stage `Dockerfile` builds the unified `fetchmoona` binary (API + Telegram webhook):
-
-```sh
-docker compose up -d --build    # build + start unified service (port 8080)
-docker compose logs -f          # tail logs
-docker compose down             # stop + remove
+```text
+Browser -> Nuxt /api/web/* -> HMAC V2 -> /v1/web/*
+API client -> /v1/* + X-User-API-Key
+Telegram -> transport/telegram -> downloader.Service in process
 ```
 
-## Telegram Bot
+Telegram never calls Nuxt or localhost HTTP. Nuxt never accesses PostgreSQL directly.
 
-Integrated into the main API server. When `TELEGRAM_BOT_TOKEN` is set:
-- Production uses webhook at `/webhook/telegram` (secret-verified, body-limited) on the primary API listener (port 8080)
-- Development uses long polling (webhooks forbidden in dev)
-- Bot calls the shared Go extractor/download core directly (no public HTTP API)
-- Requires Redis (`TELEGRAM_REDIS_URL`) for one-time callbacks + guest quota in production
-- Webhook handler mounted with independent trust boundary (no HMAC/CORS/general browser rate limiting)
+## Routes
+
+Programmatic media:
+
+- `POST /v1/extract`
+- `POST /v1/download`
+- `GET|DELETE /v1/download/{id}`
+- `GET /v1/download/{id}/file`
+- `POST /v1/merge`
+- `POST /v1/convert`
+
+Browser media equivalents live under `/v1/web/*`. Account/auth endpoints are `/v1/web/auth/*` and `/v1/web/account/*`. Operator endpoints are `/v1/internal/operator/*`. Cookie administration is `/v1/cookies*`. Telegram webhook is `/webhook/telegram`.
+
+## Accounts and auth
+
+Go is canonical account authority.
+
+- Domain roles: `user|moderator|admin`; user entitlement is plan `free|premium|max`.
+- Nuxt maps `user + plan` into its session role; do not change Go domain roles to frontend plan names.
+- Password login accepts username or email identifier.
+- OAuth provider subject is primary identity.
+- Verified-email equality never silently links an existing account. Return `oauth_link_consent_required` until explicit consent is supplied.
+- Registration defaults enabled; both services must be set false to close sign-ups.
+- Disposable domains use only `github.com/billionverify/disposable`; no manual lists, env denylists, DNS/MX heuristics, or runtime external API.
+- Plus aliases and local-part dots are separate account policy, not disposable-domain data.
+
+## Plans, API keys, and quota
+
+- Plans: `free|premium|max`
+- Usage channels: `web|api|telegram`
+- API keys: free none, premium max 2, max max 5
+- Raw API key is returned only on create/rotate
+- Daily reset: 00:00 UTC
+- Guest 10, free 25, premium 500, max 2,000
+
+Only extract consumes one daily unit. `accounts.operationCosts` must contain only `extract`. Public download/status/file/merge/convert use `PublicIdentity()` so channel, account, API-key attribution, ownership, and resource/rate limits remain without quota charge. Quota exhaustion is HTTP 402; HTTP 429 is rate limiting.
+
+## HMAC and transport security
+
+Nuxt HMAC V2 binds canonical method, path, query, timestamp, nonce, raw-body hash, trusted web channel, account ID, and operator role. `HMAC_SECRET` must match Nuxt `FETCHMOONA_HMAC_SECRET`.
+
+- Operator routes require verified HMAC operator context; public API keys and browser role headers are never sufficient.
+- Cookie administration stays loopback-only unless `INTERNAL_API_KEY` is configured.
+- Validate every user-supplied URL and every redirect hop against SSRF policy, including `audio_url`.
+- Keep ffmpeg inputs protocol-safe and paths workspace-owned.
+- Never expose internal errors or secrets to clients; log details and return stable public codes.
+
+## Downloader and artifacts
+
+- `downloader.Service` is the only transport-facing media façade.
+- Preserve source URL/Referer requirements for CDN downloads.
+- Split formats carry `needs_merge` and `audio_url`; download must merge through ffmpeg when selected.
+- Convert remains quota-free but resource/rate limited.
+- Clean temporary and oversized artifacts on every terminal path.
+- Readiness should represent real dependencies; current yt-dlp executable readiness remains an open operational improvement.
+
+## Telegram
+
+- Runs inside the unified binary.
+- Production uses secret-verified webhook; development uses long polling.
+- Normal URL flow automatically ranks highest quality by height, width, declared size, then label.
+- If the artifact exceeds 50 MB, clean it and retry once using the best SD candidate.
+- `sendVideo` for video MIME; `sendDocument` otherwise.
+- Captions are HTML escaped/bounded, author first and quoted title second, with Origin URL button.
+- Legacy quality callbacks remain only for previously issued callback tokens; normal flow must not issue new quality callbacks.
+
+## Runtime dependencies
+
+- ffmpeg is required for merge/convert and high-quality YouTube split streams.
+- yt-dlp enables YouTube/universal extraction; Deno is the recommended JS runtime.
+- Docker installs nightly yt-dlp, Deno, and compatible curl_cffi.
+- Local development must install those explicitly and restart the Go process.
+- `YTDLP_PATH` may override executable discovery.
 
 ## Conventions
 
-- Files stay under ~300 lines; split by concern
-- Error messages: `"package: what happened, actionable context"`
-- No nil errors — always return descriptive error or valid result
-- **Never expose internal errors to clients** — log detailed error, return generic message
-- SSRF validation on ALL user-supplied URLs
-- All platform extractors MUST use shared helpers from `media/`, `extract/`, `security/`
-- Logging: only lifecycle events at INFO; outgoing HTTP only logged on error (WRN)
-
-## Testing
-
-```sh
-go test ./...                              # all 22 packages
-go test ./internal/api/ -v                 # API tests
-go test ./internal/accounts/ -v            # account tests
-go vet ./...                               # static analysis
-```
-
-## Known Limitations
-
-See README.md for platform-specific limitations (Pixiv CDN HEAD requests, Facebook CDN URL expiration, Instagram rate limiting, Twitter guest token rotation, yt-dlp subprocess independence, curl_cffi version constraint).
+- Fix behavior at capability ownership, not in transport special cases.
+- Clean cutover: migrate all callers; no deprecated aliases or compatibility shims.
+- Use snake_case for multi-word Go filenames.
+- Errors: `"package: what happened, actionable context"` internally; stable generic errors externally.
+- Lifecycle events only at INFO; outgoing HTTP only on error/warn.
+- No nil errors, no fake fallbacks, no placeholder implementations.
+- Never print or commit `.env`, database credentials, Telegram secrets, OAuth credentials, account passwords, raw API keys, or HMAC/JWT material.

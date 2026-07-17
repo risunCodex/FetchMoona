@@ -4,6 +4,10 @@
 
 ### Features
 
+- Added enabled-by-default `ALLOW_REGISTRATION`, canonical password/OAuth account-creation gating, and distinct stable errors for temporary domains, plus aliases, and local parts with more than one dot; temporary-domain detection now uses the community-updated `github.com/billionverify/disposable` dataset as its sole authority.
+- Added HMAC-only verified OAuth identity ingress and transactional Google subject linking in the canonical account store; matching a legacy password email now requires explicit one-time user consent before identities are synchronized.
+- Daily quota is now charged only for extract; download, merge, and convert remain subject to resource/rate limits but do not consume account allowance.
+- Telegram URL downloads now choose the highest quality automatically, fall back to the best SD candidate at the 50 MB boundary, and send inline video when supported with author/title caption plus Unicode-bold quality and Origin URL controls; the normal flow no longer issues expiring quality callbacks.
 - Restored programmatic media routes (`POST /v1/extract`, download/status/file/cancel, merge, convert) with optional `X-User-API-Key` attribution on the shared daily quota.
 - Restored Console-issued account API keys under `/v1/web/account/keys*` with plan gates: free cannot create keys; premium ≤2, max ≤5 active keys.
 - Restored `user_api_keys`, `api_used`, `api_key_id`, and `api` channel attribution while keeping the v4 capability package layout.
@@ -28,7 +32,7 @@
 
 - **Public programmatic API** — new `X-User-API-Key` header for external users on media endpoints (extract, download, merge, convert). Optional; without it, requests count against the IP-based guest tier.
 - **Console-issued programmatic keys** — DownAria console creates and manages the `X-User-API-Key` credentials used by external API consumers; raw keys are returned once only.
-- **Canonical account allowance** — authenticated web, API-key, and linked Telegram work share one PostgreSQL UTC daily entitlement. The database-backed guest policy is seeded at 20 usage units/day; extract costs 1, download costs 1, merge costs 0, and validated cached extracts cost 0.
+- **Canonical account allowance** — authenticated web, API-key, and linked Telegram work share one PostgreSQL UTC daily entitlement. The database-backed guest policy is 10 usage units/day, while signed-in Free accounts receive 25 units/day; only extract costs 1; download, merge, and convert do not consume allowance.
 - **OpenAPI spec endpoint** — `GET /v1/openapi.json` returns the full OpenAPI 3.0 schema for SDK generation / client tooling.
 - **HMAC Nuxt ingress** — `/api/v1/web/*` and `/api/v1/internal/operator/*` accept only timestamped, single-use, canonical HMAC V2-signed Nuxt requests.
 

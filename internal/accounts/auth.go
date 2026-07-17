@@ -8,15 +8,13 @@ import (
 	"fmt"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"regexp"
 	"strings"
 	"time"
 )
 
 var operationCosts = map[string]int{
-	"extract":  1,
-	"download": 1,
-	"merge":    0,
-	"convert":  12,
+	"extract": 1,
 }
 
 func CostForOperation(operation string) (int, error) {
@@ -173,6 +171,110 @@ func ValidateUsername(username string) error {
 		return fmt.Errorf("accounts: username must be between 3 and 32 characters")
 	}
 	return nil
+}
+
+var oauthUsernameChars = regexp.MustCompile(`[^a-z0-9_-]+`)
+
+func oauthUsername(hint, email, subject string) string {
+	base := strings.ToLower(strings.TrimSpace(hint))
+	if base == "" {
+		base = strings.SplitN(email, "@", 2)[0]
+	}
+	base = strings.Trim(oauthUsernameChars.ReplaceAllString(base, "-"), "-_")
+	if len(base) < 3 {
+		base = "user"
+	}
+	if len(base) > 23 {
+		base = base[:23]
+	}
+	suffix := HashCredential(subject)[:8]
+	return base + "-" + suffix
+}
+
+// AuthenticateOAuth atomically resolves, links, or creates a verified OAuth identity.
+func (s *Store) AuthenticateOAuth(ctx context.Context, input OAuthIdentityInput) (User, error) {
+	input.Provider = strings.ToLower(strings.TrimSpace(input.Provider))
+	input.Subject = strings.TrimSpace(input.Subject)
+	input.Email = strings.ToLower(strings.TrimSpace(input.Email))
+	if input.Provider != "google" || input.Subject == "" || len(input.Subject) > 255 || !ValidateEmail(input.Email) {
+		return User{}, ErrInvalidOAuthIdentity
+	}
+
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return User{}, fmt.Errorf("accounts: begin OAuth authentication: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, "oauth:"+input.Provider+":"+input.Subject); err != nil {
+		return User{}, fmt.Errorf("accounts: lock OAuth identity: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, "oauth-email:"+input.Email); err != nil {
+		return User{}, fmt.Errorf("accounts: lock OAuth email: %w", err)
+	}
+
+	linkedIdentity := true
+	user, err := scanUser(tx.QueryRow(ctx, `
+		SELECT u.id, u.email, u.username, u.password_hash, u.role, u.plan, u.daily_quota_limit,
+		       u.status, u.created_at, u.updated_at
+		FROM user_oauth_identities identity
+		JOIN users u ON u.id = identity.user_id
+		WHERE identity.provider = $1 AND identity.subject = $2`, input.Provider, input.Subject))
+	if err == pgx.ErrNoRows {
+		linkedIdentity = false
+		user, err = scanUser(tx.QueryRow(ctx, `
+			SELECT id, email, username, password_hash, role, plan, daily_quota_limit,
+			       status, created_at, updated_at
+			FROM users WHERE LOWER(email) = LOWER($1)`, input.Email))
+		if err == nil && !input.LinkExisting {
+			return User{}, ErrOAuthLinkConsentRequired
+		}
+	}
+	if err == pgx.ErrNoRows {
+		if !s.options.RegistrationAllowed {
+			return User{}, ErrRegistrationDisabled
+		}
+		if err := ValidateRegistrationEmail(input.Email); err != nil {
+			return User{}, err
+		}
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, "accounts:first-user"); err != nil {
+			return User{}, fmt.Errorf("accounts: lock OAuth provisioning: %w", err)
+		}
+		var count int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM users`).Scan(&count); err != nil {
+			return User{}, fmt.Errorf("accounts: count OAuth users: %w", err)
+		}
+		role := UserRoleUser
+		if count == 0 {
+			role = UserRoleAdmin
+		}
+		plan := PlanFree
+		username := oauthUsername(input.UsernameHint, input.Email, input.Subject)
+		passwordHash := "oauth:" + input.Provider + ":" + HashCredential(input.Subject)
+		user, err = scanUser(tx.QueryRow(ctx, `
+			INSERT INTO users (email, username, password_hash, role, plan, daily_quota_limit)
+			VALUES ($1, $2, $3, $4, $5, $6)
+			RETURNING id, email, username, password_hash, role, plan, daily_quota_limit,
+			          status, created_at, updated_at`, input.Email, username, passwordHash, role, plan, DefaultQuota(plan)))
+	}
+	if err != nil {
+		return User{}, fmt.Errorf("accounts: resolve OAuth user: %w", err)
+	}
+	if user.Status != UserActive {
+		return User{}, userStatusError(user.Status)
+	}
+	if !linkedIdentity || input.LinkExisting {
+		if _, err := tx.Exec(ctx, `
+		INSERT INTO user_oauth_identities (provider, subject, user_id, email_snapshot)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT (provider, subject) DO UPDATE
+		SET email_snapshot = EXCLUDED.email_snapshot, updated_at = now()`, input.Provider, input.Subject, user.ID, input.Email); err != nil {
+			return User{}, fmt.Errorf("accounts: link OAuth identity: %w", err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return User{}, fmt.Errorf("accounts: commit OAuth authentication: %w", err)
+	}
+	return user, nil
 }
 
 // ListUsersInput defines the bounded operator user query.

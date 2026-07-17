@@ -783,7 +783,7 @@ func GenerateOpenAPISpec() map[string]any {
 		"/health", "/health/live", "/health/ready", "/v1/openapi.json",
 		"/v1/extract", "/v1/download", "/v1/download/{id}", "/v1/download/{id}/file", "/v1/merge", "/v1/convert",
 		"/v1/web/extract", "/v1/web/download", "/v1/web/download/{id}", "/v1/web/download/{id}/file", "/v1/web/merge", "/v1/web/convert",
-		"/v1/web/auth/register", "/v1/web/auth/login", "/v1/web/auth/me", "/v1/web/auth/profile", "/v1/web/auth/password", "/v1/web/auth/verify-password",
+		"/v1/web/auth/config", "/v1/web/auth/register", "/v1/web/auth/login", "/v1/web/auth/oauth", "/v1/web/auth/me", "/v1/web/auth/profile", "/v1/web/auth/password", "/v1/web/auth/verify-password",
 		"/v1/web/account/usage", "/v1/web/account/activity", "/v1/web/account/telegram", "/v1/web/account/telegram/link-code", "/v1/web/account/telegram/link",
 		"/v1/web/account/keys", "/v1/web/account/keys/{id}", "/v1/web/account/keys/{id}/rotate",
 		"/v1/internal/operator/users", "/v1/internal/operator/users/{id}", "/v1/internal/operator/users/{id}/activity", "/v1/internal/operator/users/{id}/plan", "/v1/internal/operator/users/{id}/status",
@@ -794,8 +794,8 @@ func GenerateOpenAPISpec() map[string]any {
 	return map[string]any{
 		"openapi": "3.0.3",
 		"info": map[string]any{
-			"title": "FetchMoona API",
-			"version": "4.1.0",
+			"title":       "FetchMoona API",
+			"version":     "4.1.0",
 			"description": "Programmatic media endpoints use X-User-API-Key. Browser routes use Nuxt HMAC. Free plans cannot create API keys.",
 		},
 		"paths": paths,

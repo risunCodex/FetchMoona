@@ -63,6 +63,14 @@ type DocumentUpload struct {
 	Path        string
 }
 
+// MediaUpload carries one bounded artifact plus its user-visible attribution.
+type MediaUpload struct {
+	DocumentUpload
+	Caption string
+	Video   bool
+	Buttons []URLButton
+}
+
 // CallbackButton is an opaque inline callback. CallbackData is a short token,
 // never a source URL, CDN URL, credential, or account identifier.
 type CallbackButton struct {
@@ -84,6 +92,7 @@ type Messenger interface {
 	EditMessage(ctx context.Context, chatID, messageID int64, text string) error
 	DeleteMessage(ctx context.Context, chatID, messageID int64) error
 	SendDocument(ctx context.Context, chatID int64, upload DocumentUpload) error
+	SendMedia(ctx context.Context, chatID int64, upload MediaUpload) error
 	SendFallbackButton(ctx context.Context, chatID int64, text, callbackData string) error
 	SendMenuButtons(ctx context.Context, chatID int64, text string, buttons []CallbackButton) error
 	SendQualityButtons(ctx context.Context, chatID int64, text string, buttons []CallbackButton, extras ...URLButton) error

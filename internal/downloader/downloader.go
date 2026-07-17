@@ -111,8 +111,8 @@ func (s *Service) Extract(ctx context.Context, principal Principal, request Extr
 
 // DownloadRequest describes an asynchronous media transfer.
 type DownloadRequest struct {
-	URL         string
-	AudioURL    string
+	URL      string
+	AudioURL string
 	// SourceURL is the page URL that produced this media (from extract).
 	// Used as outbound CDN Referer. Sanitized server-side; never a free client header bag.
 	SourceURL   string
@@ -164,9 +164,6 @@ func (s *Service) Download(ctx context.Context, principal Principal, request Dow
 	}
 	sourceURL, err := normalizeSourceURL(request.SourceURL)
 	if err != nil {
-		return Task{}, err
-	}
-	if err := s.authorize(ctx, principal, "download"); err != nil {
 		return Task{}, err
 	}
 	filename := request.Filename

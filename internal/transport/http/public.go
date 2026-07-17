@@ -55,7 +55,13 @@ func (b *accountBilling) PublicIdentity() Middleware {
 			if !ok {
 				return
 			}
-			next.ServeHTTP(w, r.WithContext(withAccountAttribution(r.Context(), attribution)))
+			ctx := withAccountAttribution(r.Context(), attribution)
+			ctx = context.WithValue(ctx, internalChannelKey, string(accounts.ChannelAPI))
+			if attribution.userID != "" {
+				ctx = context.WithValue(ctx, userIDKey, attribution.userID)
+				ctx = context.WithValue(ctx, internalAccountIDKey, attribution.userID)
+			}
+			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
 }
@@ -90,7 +96,7 @@ func (b *accountBilling) bill(operation string, channel accounts.Channel, valid 
 			}
 			if attribution.userID == "" {
 				result, err := b.store.ConsumeGuest(r.Context(), accounts.GuestConsumeInput{
-					Channel: channel, IdentityHash: accounts.HashCredential(string(channel)+":"+clientIP(r)), Operation: operation,
+					Channel: channel, IdentityHash: accounts.HashCredential(string(channel) + ":" + clientIP(r)), Operation: operation,
 				})
 				if err != nil {
 					b.respondGuestConsumeError(w, result, err)
@@ -158,7 +164,7 @@ type quotaErrorData struct {
 
 func (b *accountBilling) respondGuestConsumeError(w http.ResponseWriter, result accounts.GuestConsumeResult, err error) {
 	if errors.Is(err, accounts.ErrQuotaExceeded) {
-		WriteErrorData(w, http.StatusTooManyRequests, "quota_exhausted", "guest daily quota exhausted", quotaErrorData{Plan: result.Plan, Used: result.Used, Limit: result.Limit, ResetAt: result.ResetAt}, 0)
+		WriteErrorData(w, http.StatusPaymentRequired, "quota_exhausted", "Your daily allowance has been exhausted. Sign in for more free quota allowance.", quotaErrorData{Plan: result.Plan, Used: result.Used, Limit: result.Limit, ResetAt: result.ResetAt}, 0)
 		return
 	}
 	b.log.Error("guest quota consumption failed", slog.Any("error", err))
@@ -168,7 +174,7 @@ func (b *accountBilling) respondGuestConsumeError(w http.ResponseWriter, result 
 func (b *accountBilling) respondConsumeError(w http.ResponseWriter, result accounts.ConsumeResult, err error) {
 	switch {
 	case errors.Is(err, accounts.ErrQuotaExceeded):
-		WriteErrorData(w, http.StatusTooManyRequests, "quota_exhausted", "daily account quota exhausted", quotaErrorData{Plan: result.Plan, Used: result.Used, Limit: result.Limit, ResetAt: result.ResetAt}, 0)
+		WriteErrorData(w, http.StatusPaymentRequired, "quota_exhausted", "Your daily account allowance has been exhausted. Wait for the UTC reset or upgrade your plan.", quotaErrorData{Plan: result.Plan, Used: result.Used, Limit: result.Limit, ResetAt: result.ResetAt}, 0)
 	case errors.Is(err, accounts.ErrUserNotFound), errors.Is(err, accounts.ErrUserSuspended), errors.Is(err, accounts.ErrUserBanned):
 		WriteError(w, http.StatusUnauthorized, "unauthorized", "account is unavailable", 0)
 	default:
@@ -237,30 +243,6 @@ func validateBillableExtract(r *http.Request) bool {
 		URL string `json:"url"`
 	}
 	return decodeBillableRequest(r, &request) == nil && strings.TrimSpace(request.URL) != ""
-}
-
-func validateBillableDownload(r *http.Request) bool {
-	var request struct {
-		URL      string `json:"url"`
-		AudioURL string `json:"audio_url"`
-	}
-	return decodeBillableRequest(r, &request) == nil && strings.TrimSpace(request.URL) != ""
-}
-
-func validateBillableMerge(r *http.Request) bool {
-	var request struct {
-		VideoURL string `json:"video_url"`
-		AudioURL string `json:"audio_url"`
-	}
-	return decodeBillableRequest(r, &request) == nil && strings.TrimSpace(request.VideoURL) != "" && strings.TrimSpace(request.AudioURL) != ""
-}
-
-func validateBillableConvert(r *http.Request) bool {
-	var request struct {
-		URL    string `json:"url"`
-		Format string `json:"format"`
-	}
-	return decodeBillableRequest(r, &request) == nil && strings.TrimSpace(request.URL) != "" && strings.TrimSpace(request.Format) != ""
 }
 
 func decodeBillableRequest(r *http.Request, target any) error {

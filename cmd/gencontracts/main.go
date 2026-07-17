@@ -103,6 +103,12 @@ func sortedCodes() []string {
 		"file_missing",
 		"file_error",
 		"payload_too_large",
+		"quota_exhausted",
+		"insufficient_disk",
+		"unsupported_platform",
+		"no_media",
+		"upstream_error",
+		"timeout",
 		// Nuxt proxy-only codes (not emitted by Go, but part of the contract)
 		"backend_unavailable",
 		"auth_failed",
