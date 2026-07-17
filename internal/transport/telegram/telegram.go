@@ -649,6 +649,7 @@ type Dependencies struct {
 	Downloader *downloader.Service
 	Callbacks  CallbackStore
 	API        TelegramAPI
+	Ready      *atomic.Bool
 }
 
 // Runtime owns the Telegram trust boundary. It can run its own HTTP server
@@ -657,7 +658,7 @@ type Runtime struct {
 	config     Config
 	api        TelegramAPI
 	dispatcher *CommandDispatcher
-	ready      atomic.Bool
+	ready      *atomic.Bool
 }
 
 func NewRuntime(config Config, deps Dependencies) (*Runtime, error) {
@@ -691,7 +692,11 @@ func NewRuntime(config Config, deps Dependencies) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Runtime{config: config, api: api, dispatcher: dispatcher}, nil
+	ready := deps.Ready
+	if ready == nil {
+		ready = &atomic.Bool{}
+	}
+	return &Runtime{config: config, api: api, dispatcher: dispatcher, ready: ready}, nil
 }
 
 // Handler exposes only the (in production) guarded webhook endpoint for

@@ -118,7 +118,7 @@ Nuxt HMAC V2 binds canonical method, path, query, timestamp, nonce, raw-body has
 ## Telegram
 
 - Runs inside the unified binary.
-- Production uses secret-verified webhook; development uses long polling.
+- Production uses secret-verified webhook; development uses long polling. The runtime writes its registration/polling state directly to the shared `ReadinessDeps.BotTelegramReachable` atomic used by `/health/ready`.
 - `telegram_identities.language` is the canonical locale preference. Language callbacks persist it, subsequent updates resolve it before replying, and the selected chat command menu is synchronized through `setMyCommands`. Command-menu synchronization is best-effort presentation and must never make the bot unready.
 - Normal URL flow automatically ranks highest quality by height, width, declared size, then label.
 - If the artifact exceeds 50 MB, clean it and retry once using the best SD candidate.

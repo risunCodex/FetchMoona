@@ -284,7 +284,7 @@ func (s *Server) newTelegram(ctx context.Context) (*telegramtransport.Runtime, [
 	if err != nil {
 		return nil, nil, err
 	}
-	runtime, err := telegramtransport.NewRuntime(telegramtransport.Config{Environment: s.cfg.Environment, BotToken: s.cfg.TelegramBotToken, WebhookURL: s.cfg.TelegramWebhookURL, WebhookSecret: s.cfg.TelegramWebhookSecret, RedisURL: s.cfg.TelegramRedisURL, MaxBodyBytes: s.cfg.TelegramMaxBodyBytes, ShutdownTimeout: s.cfg.ShutdownTimeout}, telegramtransport.Dependencies{Accounts: quota, Downloader: s.service, Callbacks: callbacks})
+	runtime, err := telegramtransport.NewRuntime(telegramtransport.Config{Environment: s.cfg.Environment, BotToken: s.cfg.TelegramBotToken, WebhookURL: s.cfg.TelegramWebhookURL, WebhookSecret: s.cfg.TelegramWebhookSecret, RedisURL: s.cfg.TelegramRedisURL, MaxBodyBytes: s.cfg.TelegramMaxBodyBytes, ShutdownTimeout: s.cfg.ShutdownTimeout}, telegramtransport.Dependencies{Accounts: quota, Downloader: s.service, Callbacks: callbacks, Ready: &s.readiness.BotTelegramReachable})
 	if err != nil {
 		for _, closeFn := range closers {
 			closeFn()
