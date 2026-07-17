@@ -317,7 +317,9 @@ func (h *healthService) legacyHealthHandler(w http.ResponseWriter, r *http.Reque
 		Goroutines: runtime.NumGoroutine(),
 		GoMaxProcs: runtime.GOMAXPROCS(0),
 		NumCPU:     runtime.NumCPU(),
-		Downloads:  h.engine.Stats(),
+	}
+	if h.engine != nil {
+		data.Downloads = h.engine.Stats()
 	}
 	WriteSuccess(w, data, 0)
 }

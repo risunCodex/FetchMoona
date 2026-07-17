@@ -70,13 +70,23 @@ type CallbackButton struct {
 	CallbackData string
 }
 
+// URLButton is a Telegram inline URL button (never used for secrets).
+type URLButton struct {
+	Text string
+	URL  string
+}
+
 // Messenger is the small Telegram output boundary used by commands. A direct
 // Telegram HTTP implementation can satisfy it without a bot framework.
 type Messenger interface {
 	SendMessage(ctx context.Context, chatID int64, text string) error
+	SendMessageID(ctx context.Context, chatID int64, text string) (int64, error)
+	EditMessage(ctx context.Context, chatID, messageID int64, text string) error
+	DeleteMessage(ctx context.Context, chatID, messageID int64) error
 	SendDocument(ctx context.Context, chatID int64, upload DocumentUpload) error
 	SendFallbackButton(ctx context.Context, chatID int64, text, callbackData string) error
-	SendQualityButtons(ctx context.Context, chatID int64, text string, buttons []CallbackButton) error
+	SendMenuButtons(ctx context.Context, chatID int64, text string, buttons []CallbackButton) error
+	SendQualityButtons(ctx context.Context, chatID int64, text string, buttons []CallbackButton, extras ...URLButton) error
 	AnswerCallback(ctx context.Context, callbackID, text string) error
 }
 

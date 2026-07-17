@@ -854,7 +854,6 @@ CREATE TABLE IF NOT EXISTS usage_events (
     metadata          JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(metadata) = 'object')
 );
 CREATE INDEX IF NOT EXISTS usage_events_user_time_idx ON usage_events(user_id, occurred_at DESC);
-CREATE INDEX IF NOT EXISTS usage_events_key_time_idx ON usage_events(api_key_id, occurred_at DESC);
 CREATE INDEX IF NOT EXISTS usage_events_telegram_time_idx ON usage_events(telegram_id, occurred_at DESC);
 CREATE INDEX IF NOT EXISTS usage_events_ip_time_idx ON usage_events(ip_prefix, occurred_at DESC);
 
@@ -894,7 +893,9 @@ CREATE INDEX IF NOT EXISTS runtime_tasks_user_recent_idx
 CREATE INDEX IF NOT EXISTS runtime_tasks_status_idx
     ON runtime_tasks (status, created_at DESC);
 
--- Ensure additive columns exist on upgraded databases.
+-- Ensure additive columns/indexes exist on upgraded databases that predate API keys.
+-- CREATE TABLE IF NOT EXISTS is a no-op on old usage_events, so indexes that need
+-- api_key_id MUST run only after the additive ALTER TABLE below.
 ALTER TABLE user_daily_usage ADD COLUMN IF NOT EXISTS api_used INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE usage_events ADD COLUMN IF NOT EXISTS api_key_id UUID REFERENCES user_api_keys(id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS usage_events_key_time_idx ON usage_events(api_key_id, occurred_at DESC);

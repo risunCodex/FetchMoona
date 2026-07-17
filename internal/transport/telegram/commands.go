@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"fetchmoona/internal/downloader"
@@ -14,7 +15,11 @@ import (
 const (
 	fallbackCallbackPrefix = "fallback:"
 	qualityCallbackPrefix  = "quality:"
+	menuHelpCallback       = "menu_help"
+	menuStatusCallback     = "menu_status"
 )
+
+var urlRegex = regexp.MustCompile(`https?://[^\s<>"']+`)
 
 // CommandDispatcher routes Telegram messages without exposing shared-core
 // internals to transport code.
@@ -68,12 +73,28 @@ func (d *CommandDispatcher) dispatchMessage(ctx context.Context, message Message
 	case "/dl":
 		return d.download(ctx, actor, argument)
 	default:
-		return d.messenger.SendMessage(ctx, actor.ChatID, localized(actor.Locale, copyUnknown))
+		if url := firstURL(message.Text); url != "" {
+			return d.download(ctx, actor, url)
+		}
+		return d.sendDefaultMenu(ctx, actor)
 	}
 }
 
 func (d *CommandDispatcher) dispatchCallback(ctx context.Context, callback CallbackQuery) error {
+	if callback.Message == nil {
+		return d.messenger.AnswerCallback(ctx, callback.ID, localized(localeFor(callback.From.LanguageCode), copyCallbackInvalid))
+	}
 	actor := actorFrom(callback.Message.Chat.ID, callback.From)
+
+	switch callback.Data {
+	case menuHelpCallback:
+		_ = d.messenger.AnswerCallback(ctx, callback.ID, "")
+		return d.messenger.SendMessage(ctx, actor.ChatID, localized(actor.Locale, copyHelp))
+	case menuStatusCallback:
+		_ = d.messenger.AnswerCallback(ctx, callback.ID, "")
+		return d.status(ctx, actor)
+	}
+
 	prefix := ""
 	switch {
 	case strings.HasPrefix(callback.Data, fallbackCallbackPrefix):
@@ -83,9 +104,10 @@ func (d *CommandDispatcher) dispatchCallback(ctx context.Context, callback Callb
 	default:
 		return d.messenger.AnswerCallback(ctx, callback.ID, localized(actor.Locale, copyCallbackInvalid))
 	}
+
 	action, err := d.callbacks.Consume(ctx, actor.TelegramUserID, strings.TrimPrefix(callback.Data, prefix))
 	if err != nil {
-		return d.messenger.AnswerCallback(ctx, callback.ID, localized(actor.Locale, copyCallbackInvalid))
+		return d.messenger.AnswerCallback(ctx, callback.ID, localized(actor.Locale, copyCallbackExpired))
 	}
 	if action.Fallback != nil {
 		return d.messenger.AnswerCallback(ctx, callback.ID, localized(actor.Locale, copyFallbackReady))
@@ -93,24 +115,35 @@ func (d *CommandDispatcher) dispatchCallback(ctx context.Context, callback Callb
 	if action.Quality == nil {
 		return d.messenger.AnswerCallback(ctx, callback.ID, localized(actor.Locale, copyCallbackInvalid))
 	}
+
+	_ = d.messenger.AnswerCallback(ctx, callback.ID, localized(actor.Locale, copyProcessing))
+	statusID, _ := d.messenger.SendMessageID(ctx, actor.ChatID, localized(actor.Locale, copyDownloading))
+	// Fill quality into downloading text if possible.
+	if statusID > 0 {
+		_ = d.messenger.EditMessage(ctx, actor.ChatID, statusID, fmt.Sprintf(localized(actor.Locale, copyDownloading), action.Quality.Quality))
+	}
+
 	account, _, err := d.accounts.Status(ctx, actor)
 	if err != nil {
-		return d.messenger.AnswerCallback(ctx, callback.ID, localized(actor.Locale, copyLinkFailed))
+		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyDownloadFailed))
+		return nil
 	}
 	principal := downloaderPrincipal(account, actor)
 	result, err := d.downloader.Extract(ctx, principal, downloader.ExtractRequest{URL: action.Quality.URL})
-	if err != nil {
-		return d.messenger.AnswerCallback(ctx, callback.ID, localized(actor.Locale, copyLinkFailed))
+	if err != nil || result == nil {
+		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyExtractFailed))
+		return nil
 	}
 	for _, item := range result.Media {
 		if item.Quality == action.Quality.Quality {
-			if err := d.downloadItem(ctx, actor, principal, result, item); err != nil {
+			if err := d.downloadItem(ctx, actor, principal, result, item, statusID); err != nil {
 				return err
 			}
-			return d.messenger.AnswerCallback(ctx, callback.ID, "")
+			return nil
 		}
 	}
-	return d.messenger.AnswerCallback(ctx, callback.ID, localized(actor.Locale, copyCallbackInvalid))
+	_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyNoFormats))
+	return nil
 }
 
 func (d *CommandDispatcher) status(ctx context.Context, actor Actor) error {
@@ -128,12 +161,9 @@ func (d *CommandDispatcher) linkAccount(ctx context.Context, actor Actor, code s
 	if code == "" {
 		return d.messenger.SendMessage(ctx, actor.ChatID, localized(actor.Locale, copyLinkUsage))
 	}
-	account, err := d.accounts.LinkIdentity(ctx, actor, code)
-	if err != nil {
-		msg := linkErrorMessage(actor.Locale, err)
-		return d.messenger.SendMessage(ctx, actor.ChatID, msg)
+	if _, err := d.accounts.LinkIdentity(ctx, actor, code); err != nil {
+		return d.messenger.SendMessage(ctx, actor.ChatID, linkErrorMessage(actor.Locale, err))
 	}
-	_ = account
 	return d.messenger.SendMessage(ctx, actor.ChatID, localized(actor.Locale, copyLinkSuccess))
 }
 
@@ -144,23 +174,43 @@ func (d *CommandDispatcher) unlinkAccount(ctx context.Context, actor Actor) erro
 	return d.messenger.SendMessage(ctx, actor.ChatID, localized(actor.Locale, copyUnlinkSuccess))
 }
 
+func (d *CommandDispatcher) sendDefaultMenu(ctx context.Context, actor Actor) error {
+	return d.messenger.SendMenuButtons(ctx, actor.ChatID, localized(actor.Locale, copyDefaultInvalid), []CallbackButton{
+		{Text: localized(actor.Locale, copyMenuHelp), CallbackData: menuHelpCallback},
+		{Text: localized(actor.Locale, copyMenuStatus), CallbackData: menuStatusCallback},
+	})
+}
+
 func (d *CommandDispatcher) download(ctx context.Context, actor Actor, rawURL string) error {
+	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
 		return d.messenger.SendMessage(ctx, actor.ChatID, localized(actor.Locale, copyLinkUsage))
 	}
+
+	statusID, _ := d.messenger.SendMessageID(ctx, actor.ChatID, localized(actor.Locale, copyExtracting))
+	_ = d.messenger.EditMessage(ctx, actor.ChatID, statusID, progressText(localized(actor.Locale, copyExtractingSource), 2, 8))
+
 	account, _, err := d.accounts.ReserveLink(ctx, actor)
 	if errors.Is(err, ErrQuotaExceeded) {
-		return d.messenger.SendMessage(ctx, actor.ChatID, localized(actor.Locale, copyQuotaExceeded))
+		return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyQuotaExceeded))
 	}
 	if err != nil {
-		return d.messenger.SendMessage(ctx, actor.ChatID, localized(actor.Locale, copyLinkFailed))
+		return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyServerBusy))
 	}
+
 	principal := downloaderPrincipal(account, actor)
 	result, err := d.downloader.Extract(ctx, principal, downloader.ExtractRequest{URL: rawURL})
-	if err != nil || result == nil || len(result.Media) == 0 {
-		return d.messenger.SendMessage(ctx, actor.ChatID, localized(actor.Locale, copyLinkFailed))
+	if err != nil {
+		return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyExtractFailed))
 	}
-	if result.ExtractProfile == downloader.ProfileExternal && len(result.Media) > 1 {
+	if result == nil || len(result.Media) == 0 {
+		return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyNoFormats))
+	}
+
+	_ = d.messenger.EditMessage(ctx, actor.ChatID, statusID, progressText(localized(actor.Locale, copyResolvingMedia), 5, 8))
+
+	// Multi-quality selection with origin URL button, matching legacy callbacks.
+	if len(result.Media) > 1 {
 		buttons := make([]CallbackButton, 0, len(result.Media))
 		seen := make(map[string]struct{}, len(result.Media))
 		for _, item := range result.Media {
@@ -170,50 +220,115 @@ func (d *CommandDispatcher) download(ctx context.Context, actor Actor, rawURL st
 				break
 			}
 			if _, exists := seen[quality]; exists {
-				buttons = nil
-				break
+				continue
 			}
 			seen[quality] = struct{}{}
 			token, issueErr := d.callbacks.Issue(ctx, actor.TelegramUserID, CallbackAction{Quality: &QualityAction{URL: rawURL, Quality: quality}})
 			if issueErr != nil {
-				return d.messenger.SendMessage(ctx, actor.ChatID, localized(actor.Locale, copyLinkFailed))
+				return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyDownloadFailed))
 			}
-			buttons = append(buttons, CallbackButton{Text: quality, CallbackData: qualityCallbackPrefix + token})
+			buttons = append(buttons, CallbackButton{
+				Text:         qualityButtonLabel(quality, item.FileSize),
+				CallbackData: qualityCallbackPrefix + token,
+			})
 		}
 		if len(buttons) > 1 && len(buttons) <= telegramAlbumItemLimit {
-			return d.messenger.SendQualityButtons(ctx, actor.ChatID, "Choose quality:", buttons)
+			preview := extractPreview(actor.Locale, &ResultLike{Title: result.Title, Author: result.Author, Platform: result.Platform})
+			text := localized(actor.Locale, copyChooseQuality)
+			if preview != "" {
+				text = preview + "\n\n" + text
+			}
+			extras := []URLButton{}
+			if strings.HasPrefix(rawURL, "http://") || strings.HasPrefix(rawURL, "https://") {
+				extras = append(extras, URLButton{Text: localized(actor.Locale, copyOriginURL), URL: rawURL})
+			}
+			if err := d.messenger.SendQualityButtons(ctx, actor.ChatID, text, buttons, extras...); err != nil {
+				return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyDownloadFailed))
+			}
+			_ = d.messenger.DeleteMessage(ctx, actor.ChatID, statusID)
+			return nil
 		}
 	}
-	for _, item := range result.Media {
-		if err := d.downloadItem(ctx, actor, principal, result, item); err != nil {
-			return err
-		}
+
+	// Single item / direct download path.
+	item := result.Media[0]
+	return d.downloadItem(ctx, actor, principal, result, item, statusID)
+}
+
+func (d *CommandDispatcher) downloadItem(ctx context.Context, actor Actor, principal downloader.Principal, result *downloader.Result, item downloader.MediaItem, statusID int64) error {
+	quality := strings.TrimSpace(item.Quality)
+	if quality == "" {
+		quality = item.Ext
 	}
+	if quality == "" {
+		quality = "media"
+	}
+	_ = d.messenger.EditMessage(ctx, actor.ChatID, statusID, fmt.Sprintf(localized(actor.Locale, copyDownloading), quality))
+
+	filename := item.Filename
+	if filename == "" {
+		filename = downloader.BuildFilename(downloader.FilenameConfig{
+			Author:   result.Author,
+			Title:    result.Title,
+			PostID:   result.PostID,
+			Platform: result.Platform,
+			Ext:      item.Ext,
+		})
+	}
+	artifact, err := d.downloader.DownloadAndWait(ctx, principal, downloader.DownloadRequest{
+		URL:      item.URL,
+		AudioURL: item.AudioURL,
+		Filename: filename,
+		Author:   result.Author,
+		Title:    result.Title,
+		Platform: result.Platform,
+		PostID:   result.PostID,
+		Ext:      item.Ext,
+	})
+	if err != nil {
+		return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyDownloadFailed))
+	}
+	info, err := os.Lstat(artifact.Path)
+	if err != nil || !info.Mode().IsRegular() {
+		cleanupArtifact(artifact.Path)
+		return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyDownloadFailed))
+	}
+	if info.Size() > telegramDocumentLimit {
+		cleanupArtifact(artifact.Path)
+		return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyFileTooLarge))
+	}
+	upload := DocumentUpload{
+		Filename:    downloader.SafeFilename(filepath.Base(artifact.Path)),
+		ContentType: downloader.MIMEFromExt(filepath.Ext(artifact.Path), "application/octet-stream"),
+		SizeBytes:   info.Size(),
+		Path:        artifact.Path,
+	}
+	err = d.messenger.SendDocument(ctx, actor.ChatID, upload)
+	cleanupArtifact(artifact.Path)
+	if err != nil {
+		return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copySendFileFailed))
+	}
+	_ = d.messenger.DeleteMessage(ctx, actor.ChatID, statusID)
 	return nil
 }
 
-func (d *CommandDispatcher) downloadItem(ctx context.Context, actor Actor, principal downloader.Principal, result *downloader.Result, item downloader.MediaItem) error {
-	filename := item.Filename
-	if filename == "" {
-		filename = downloader.BuildFilename(downloader.FilenameConfig{Author: result.Author, Title: result.Title, PostID: result.PostID, Platform: result.Platform, Ext: item.Ext})
+func (d *CommandDispatcher) editOrSend(ctx context.Context, actor Actor, statusID int64, text string) error {
+	if statusID > 0 {
+		if err := d.messenger.EditMessage(ctx, actor.ChatID, statusID, text); err == nil {
+			return nil
+		}
 	}
-	artifact, err := d.downloader.DownloadAndWait(ctx, principal, downloader.DownloadRequest{URL: item.URL, AudioURL: item.AudioURL, Filename: filename, Author: result.Author, Title: result.Title, Platform: result.Platform, PostID: result.PostID, Ext: item.Ext})
-	if err != nil {
-		return d.messenger.SendMessage(ctx, actor.ChatID, localized(actor.Locale, copyLinkFailed))
-	}
-	info, err := os.Lstat(artifact.Path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > telegramDocumentLimit {
-		cleanupArtifact(artifact.Path)
-		return d.messenger.SendMessage(ctx, actor.ChatID, localized(actor.Locale, copyLinkFailed))
-	}
-	upload := DocumentUpload{Filename: downloader.SafeFilename(filepath.Base(artifact.Path)), ContentType: downloader.MIMEFromExt(filepath.Ext(artifact.Path), "application/octet-stream"), SizeBytes: info.Size(), Path: artifact.Path}
-	err = d.messenger.SendDocument(ctx, actor.ChatID, upload)
-	cleanupArtifact(artifact.Path)
-	return err
+	return d.messenger.SendMessage(ctx, actor.ChatID, text)
 }
 
 func downloaderPrincipal(account Account, actor Actor) downloader.Principal {
-	return downloader.Principal{AccountID: account.ID, Channel: "telegram", ClientIP: fmt.Sprintf("telegram:%d", actor.TelegramUserID), Plan: account.Plan, Guest: account.Plan == "guest"}
+	return downloader.Principal{
+		AccountID: account.ID,
+		Channel:   "telegram",
+		ClientIP:  fmt.Sprintf("telegram:%d", actor.TelegramUserID),
+		Plan:      account.Plan,
+		Guest:     account.Plan == "guest",
+	}
 }
 
 func cleanupArtifact(path string) {
@@ -236,24 +351,17 @@ func parseCommand(text string) (command, argument string) {
 	if at := strings.IndexByte(command, '@'); at >= 0 {
 		command = command[:at]
 	}
+	if !strings.HasPrefix(command, "/") {
+		return "", ""
+	}
 	if len(fields) > 1 {
 		argument = strings.TrimSpace(strings.Join(fields[1:], " "))
 	}
 	return command, argument
 }
 
-func statusLinkedMessage(locale Locale, plan string, quota Quota) string {
-	if locale == LocaleIndonesian {
-		return fmt.Sprintf("Akun tertaut (\u2060%s). Sisa kuota: %d. Reset: %s.", plan, quota.Remaining, quota.ResetAt.Format("15:04 UTC"))
-	}
-	return fmt.Sprintf("Linked account (\u2060%s). Quota remaining: %d. Reset: %s.", plan, quota.Remaining, quota.ResetAt.Format("15:04 UTC"))
-}
-
-func statusUnlinkedMessage(locale Locale, quota Quota) string {
-	if locale == LocaleIndonesian {
-		return fmt.Sprintf("Akun tamu. Sisa kuota: %d. Reset: %s. Tautkan dengan /link <kode>.", quota.Remaining, quota.ResetAt.Format("15:04 UTC"))
-	}
-	return fmt.Sprintf("Guest account. Quota remaining: %d. Reset: %s. Link with /link <code>.", quota.Remaining, quota.ResetAt.Format("15:04 UTC"))
+func firstURL(text string) string {
+	return strings.TrimRight(urlRegex.FindString(text), ".,);]")
 }
 
 func linkErrorMessage(locale Locale, err error) string {

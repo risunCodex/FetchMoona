@@ -136,9 +136,39 @@ func NewClient(token string, httpClient *http.Client) (*Client, error) {
 }
 
 func (c *Client) SendMessage(ctx context.Context, chatID int64, text string) error {
-	return c.call(ctx, "sendMessage", map[string]any{
+	_, err := c.SendMessageID(ctx, chatID, text)
+	return err
+}
+
+func (c *Client) SendMessageID(ctx context.Context, chatID int64, text string) (int64, error) {
+	var msg Message
+	if err := c.callInto(ctx, "sendMessage", map[string]any{
 		"chat_id": chatID,
 		"text":    text,
+	}, &msg); err != nil {
+		return 0, err
+	}
+	return msg.MessageID, nil
+}
+
+func (c *Client) EditMessage(ctx context.Context, chatID, messageID int64, text string) error {
+	if messageID <= 0 {
+		return nil
+	}
+	return c.call(ctx, "editMessageText", map[string]any{
+		"chat_id":    chatID,
+		"message_id": messageID,
+		"text":       text,
+	})
+}
+
+func (c *Client) DeleteMessage(ctx context.Context, chatID, messageID int64) error {
+	if messageID <= 0 {
+		return nil
+	}
+	return c.call(ctx, "deleteMessage", map[string]any{
+		"chat_id":    chatID,
+		"message_id": messageID,
 	})
 }
 
@@ -211,16 +241,42 @@ func (c *Client) SendFallbackButton(ctx context.Context, chatID int64, text, cal
 	})
 }
 
-func (c *Client) SendQualityButtons(ctx context.Context, chatID int64, text string, buttons []CallbackButton) error {
+func (c *Client) SendMenuButtons(ctx context.Context, chatID int64, text string, buttons []CallbackButton) error {
+	if len(buttons) == 0 {
+		return c.SendMessage(ctx, chatID, text)
+	}
+	row := make([]map[string]string, 0, len(buttons))
+	for _, button := range buttons {
+		if strings.TrimSpace(button.Text) == "" || len(button.CallbackData) == 0 || len(button.CallbackData) > 64 {
+			return fmt.Errorf("telegram: invalid menu callback button")
+		}
+		row = append(row, map[string]string{"text": button.Text, "callback_data": button.CallbackData})
+	}
+	return c.call(ctx, "sendMessage", map[string]any{
+		"chat_id": chatID,
+		"text":    text,
+		"reply_markup": map[string]any{
+			"inline_keyboard": [][]map[string]string{row},
+		},
+	})
+}
+
+func (c *Client) SendQualityButtons(ctx context.Context, chatID int64, text string, buttons []CallbackButton, extras ...URLButton) error {
 	if len(buttons) == 0 || len(buttons) > telegramAlbumItemLimit {
 		return fmt.Errorf("telegram: quality button count must be 1 to %d", telegramAlbumItemLimit)
 	}
-	keyboard := make([][]map[string]string, 0, len(buttons))
+	keyboard := make([][]map[string]string, 0, len(buttons)+len(extras))
 	for _, button := range buttons {
 		if strings.TrimSpace(button.Text) == "" || len(button.CallbackData) == 0 || len(button.CallbackData) > 64 {
 			return fmt.Errorf("telegram: invalid quality callback button")
 		}
 		keyboard = append(keyboard, []map[string]string{{"text": button.Text, "callback_data": button.CallbackData}})
+	}
+	for _, extra := range extras {
+		if strings.TrimSpace(extra.Text) == "" || strings.TrimSpace(extra.URL) == "" {
+			continue
+		}
+		keyboard = append(keyboard, []map[string]string{{"text": extra.Text, "url": extra.URL}})
 	}
 	return c.call(ctx, "sendMessage", map[string]any{"chat_id": chatID, "text": text, "reply_markup": map[string]any{"inline_keyboard": keyboard}})
 }

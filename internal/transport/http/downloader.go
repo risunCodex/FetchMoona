@@ -2,10 +2,12 @@ package http
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
 
+	"fetchmoona/internal/accounts"
 	"fetchmoona/internal/downloader"
 )
 
@@ -13,7 +15,13 @@ type mediaHandler struct{ service *downloader.Service }
 
 func principalFromRequest(r *http.Request) downloader.Principal {
 	accountID := InternalAccountIDFromContext(r.Context())
-	return downloader.Principal{AccountID: accountID, Channel: InternalChannelFromContext(r.Context()), ClientIP: clientIP(r), Guest: accountID == ""}
+	channel := InternalChannelFromContext(r.Context())
+	if channel == "" {
+		// Public media routes set channel via billing middleware; web HMAC routes
+		// always bind channel "web". Default conservatively for guest web callers.
+		channel = "web"
+	}
+	return downloader.Principal{AccountID: accountID, Channel: channel, ClientIP: clientIP(r), Guest: accountID == ""}
 }
 
 func (h *mediaHandler) extract(w http.ResponseWriter, r *http.Request) {
@@ -133,6 +141,10 @@ func (h *mediaHandler) file(w http.ResponseWriter, r *http.Request) {
 }
 
 func respondServiceError(r *http.Request, w http.ResponseWriter, err error) {
+	if errors.Is(err, accounts.ErrQuotaExceeded) {
+		respondErr(r, w, http.StatusTooManyRequests, "quota_exhausted", "daily quota exhausted")
+		return
+	}
 	status, code := http.StatusInternalServerError, "internal_error"
 	if e, ok := err.(*downloader.ExtractError); ok {
 		code = string(e.Kind)
