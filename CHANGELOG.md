@@ -8,6 +8,8 @@
 - Added HMAC-only verified OAuth identity ingress and transactional Google subject linking in the canonical account store; matching a legacy password email now requires explicit one-time user consent before identities are synchronized.
 - Daily quota is now charged only for extract; download, merge, and convert remain subject to resource/rate limits but do not consume account allowance.
 - Telegram URL downloads now choose the highest quality automatically, fall back to the best SD candidate at the 50 MB boundary, and send inline video when supported with author/title caption plus Unicode-bold quality and Origin URL controls; the normal flow no longer issues expiring quality callbacks.
+- Telegram language choices now persist through the canonical identity store, apply to subsequent replies, and synchronize the command menu for the selected chat; localized default command menus are also registered at startup.
+- Facebook share links retain their redirect-resolved canonical page as download Referer context so extracted CDN media can be prepared reliably.
 - Restored programmatic media routes (`POST /v1/extract`, download/status/file/cancel, merge, convert) with optional `X-User-API-Key` attribution on the shared daily quota.
 - Restored Console-issued account API keys under `/v1/web/account/keys*` with plan gates: free cannot create keys; premium ≤2, max ≤5 active keys.
 - Restored `user_api_keys`, `api_used`, `api_key_id`, and `api` channel attribution while keeping the v4 capability package layout.

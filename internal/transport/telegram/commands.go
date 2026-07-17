@@ -19,6 +19,8 @@ const (
 	qualityCallbackPrefix  = "quality:"
 	menuHelpCallback       = "menu_help"
 	menuStatusCallback     = "menu_status"
+	menuLanguageIDCallback = "menu_language_id"
+	menuLanguageENCallback = "menu_language_en"
 )
 
 var urlRegex = regexp.MustCompile(`https?://[^\s<>"']+`)
@@ -60,6 +62,7 @@ func (d *CommandDispatcher) DispatchTelegramUpdate(ctx context.Context, update U
 
 func (d *CommandDispatcher) dispatchMessage(ctx context.Context, message Message) error {
 	actor := actorFrom(message.Chat.ID, *message.From)
+	actor = d.resolveActorLocale(ctx, actor)
 	command, argument := parseCommand(message.Text)
 	switch command {
 	case "/start":
@@ -87,8 +90,13 @@ func (d *CommandDispatcher) dispatchCallback(ctx context.Context, callback Callb
 		return d.messenger.AnswerCallback(ctx, callback.ID, localized(localeFor(callback.From.LanguageCode), copyCallbackInvalid))
 	}
 	actor := actorFrom(callback.Message.Chat.ID, callback.From)
+	actor = d.resolveActorLocale(ctx, actor)
 
 	switch callback.Data {
+	case menuLanguageIDCallback:
+		return d.setLocale(ctx, callback.ID, actor, LocaleIndonesian)
+	case menuLanguageENCallback:
+		return d.setLocale(ctx, callback.ID, actor, LocaleEnglish)
 	case menuHelpCallback:
 		_ = d.messenger.AnswerCallback(ctx, callback.ID, "")
 		return d.messenger.SendMessage(ctx, actor.ChatID, localized(actor.Locale, copyHelp))
@@ -146,6 +154,31 @@ func (d *CommandDispatcher) dispatchCallback(ctx context.Context, callback Callb
 	return nil
 }
 
+func (d *CommandDispatcher) resolveActorLocale(ctx context.Context, actor Actor) Actor {
+	locale, err := d.accounts.ResolveLocale(ctx, actor)
+	if err == nil {
+		actor.Locale = locale
+	}
+	return actor
+}
+
+func (d *CommandDispatcher) setLocale(ctx context.Context, callbackID string, actor Actor, locale Locale) error {
+	if err := d.accounts.SetLocale(ctx, actor, locale); err != nil {
+		return d.messenger.AnswerCallback(ctx, callbackID, localized(actor.Locale, copyStatusUnavailable))
+	}
+	actor.Locale = locale
+	if commandSetter, ok := d.messenger.(interface {
+		SetChatCommands(context.Context, int64, []BotCommand) error
+	}); ok {
+		_ = commandSetter.SetChatCommands(ctx, actor.ChatID, commandsForLocale(locale))
+	}
+	_ = d.messenger.AnswerCallback(ctx, callbackID, "")
+	if locale == LocaleIndonesian {
+		return d.messenger.SendMessage(ctx, actor.ChatID, "✅ Bahasa diubah ke Bahasa Indonesia.")
+	}
+	return d.messenger.SendMessage(ctx, actor.ChatID, "✅ Language changed to English.")
+}
+
 func (d *CommandDispatcher) status(ctx context.Context, actor Actor) error {
 	account, quota, err := d.accounts.Status(ctx, actor)
 	if err != nil {
@@ -178,6 +211,8 @@ func (d *CommandDispatcher) sendDefaultMenu(ctx context.Context, actor Actor) er
 	return d.messenger.SendMenuButtons(ctx, actor.ChatID, localized(actor.Locale, copyDefaultInvalid), []CallbackButton{
 		{Text: localized(actor.Locale, copyMenuHelp), CallbackData: menuHelpCallback},
 		{Text: localized(actor.Locale, copyMenuStatus), CallbackData: menuStatusCallback},
+		{Text: "Bahasa Indonesia", CallbackData: menuLanguageIDCallback},
+		{Text: "English", CallbackData: menuLanguageENCallback},
 	})
 }
 

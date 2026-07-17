@@ -33,7 +33,7 @@ func (e *Extractor) CanHandle(rawURL string) bool {
 // the public page is gated by login, age, or sensitive-content interstitials.
 func (e *Extractor) Extract(ctx context.Context, rawURL string) (*downloader.Result, error) {
 	// Attempt 1: public fetch (no cookie).
-	body, _, err := e.fetch(ctx, rawURL, "")
+	body, finalURL, err := e.fetch(ctx, rawURL, "")
 	if err != nil {
 		return nil, downloader.Upstream("facebook fetch failed", err)
 	}
@@ -41,6 +41,7 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string) (*downloader.Res
 	issue := detectAccessIssue(body)
 	if issue == accessOK {
 		if result, perr := parse(body, rawURL); perr == nil {
+			result.SourceURL = canonicalSourceURL(finalURL, rawURL)
 			return result, nil
 		}
 	}
@@ -52,9 +53,10 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string) (*downloader.Res
 	// Attempt 2: retry with a cookie from the pool.
 	if issue.isRetryableWithCookie() && e.pool != nil {
 		if acc, ok := e.pool.Get("facebook.com"); ok {
-			cbody, _, cerr := e.fetch(ctx, rawURL, acc.RawHeader)
+			cbody, cookieFinalURL, cerr := e.fetch(ctx, rawURL, acc.RawHeader)
 			if cerr == nil {
 				if result, perr := parse(cbody, rawURL); perr == nil {
+					result.SourceURL = canonicalSourceURL(cookieFinalURL, rawURL)
 					e.pool.RecordSuccess(acc.ID)
 					return result, nil
 				}
@@ -66,6 +68,7 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string) (*downloader.Res
 
 	// Last resort: parse whatever we have (public media may still be present).
 	if result, perr := parse(body, rawURL); perr == nil {
+		result.SourceURL = canonicalSourceURL(finalURL, rawURL)
 		return result, nil
 	}
 	if issue.isRetryableWithCookie() {
@@ -76,6 +79,13 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string) (*downloader.Res
 
 // fetch performs a single page fetch with browser-like headers, returning the
 // body and the final URL after redirects.
+func canonicalSourceURL(finalURL, originalURL string) string {
+	if strings.HasPrefix(finalURL, "https://") {
+		return finalURL
+	}
+	return originalURL
+}
+
 func (e *Extractor) fetch(ctx context.Context, rawURL, rawCookie string) (string, string, error) {
 	req := e.client.Get(rawURL).
 		Header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8").

@@ -110,6 +110,7 @@ type TelegramAPI interface {
 	Messenger
 	SetWebhook(ctx context.Context, webhookURL, secret string) error
 	DeleteWebhook(ctx context.Context) error
+	SetCommands(ctx context.Context, languageCode string, commands []BotCommand) error
 	GetUpdates(ctx context.Context, offset int64, timeoutSeconds int) ([]Update, error)
 }
 
@@ -332,6 +333,29 @@ func (c *Client) SetWebhook(ctx context.Context, webhookURL, secret string) erro
 
 func (c *Client) DeleteWebhook(ctx context.Context) error {
 	return c.call(ctx, "deleteWebhook", map[string]any{"drop_pending_updates": false})
+}
+
+// BotCommand is one command-menu entry registered with Telegram.
+type BotCommand struct {
+	Command     string `json:"command"`
+	Description string `json:"description"`
+}
+
+func (c *Client) SetCommands(ctx context.Context, languageCode string, commands []BotCommand) error {
+	return c.call(ctx, "setMyCommands", map[string]any{
+		"commands":      commands,
+		"language_code": languageCode,
+	})
+}
+
+func (c *Client) SetChatCommands(ctx context.Context, chatID int64, commands []BotCommand) error {
+	return c.call(ctx, "setMyCommands", map[string]any{
+		"commands": commands,
+		"scope": map[string]any{
+			"type":    "chat",
+			"chat_id": chatID,
+		},
+	})
 }
 
 func (c *Client) GetUpdates(ctx context.Context, offset int64, timeoutSeconds int) ([]Update, error) {
@@ -687,11 +711,45 @@ func (r *Runtime) Handler() (http.Handler, error) {
 	return webhook, nil
 }
 
+func commandsForLocale(locale Locale) []BotCommand {
+	menus := map[Locale][]BotCommand{
+		LocaleIndonesian: {
+			{Command: "start", Description: "Mulai bot"},
+			{Command: "help", Description: "Tampilkan bantuan"},
+			{Command: "status", Description: "Cek akun dan kuota"},
+			{Command: "link", Description: "Hubungkan akun DownAria"},
+			{Command: "unlink", Description: "Lepas akun DownAria"},
+			{Command: "dl", Description: "Unduh media dari URL"},
+		},
+		LocaleEnglish: {
+			{Command: "start", Description: "Start the bot"},
+			{Command: "help", Description: "Show help"},
+			{Command: "status", Description: "Check account and quota"},
+			{Command: "link", Description: "Link a DownAria account"},
+			{Command: "unlink", Description: "Unlink the DownAria account"},
+			{Command: "dl", Description: "Download media from a URL"},
+		},
+	}
+	return menus[locale]
+}
+
+func registerCommandMenus(ctx context.Context, api TelegramAPI) error {
+	for _, locale := range []Locale{LocaleIndonesian, LocaleEnglish} {
+		if err := api.SetCommands(ctx, string(locale), commandsForLocale(locale)); err != nil {
+			return fmt.Errorf("telegram: register %s command menu: %w", locale, err)
+		}
+	}
+	return nil
+}
+
 // Run starts the Telegram runtime: registers the production webhook or
 // removes it for development polling, and starts the poller in development.
 // When mounted on an external server, the caller is responsible for
 // graceful shutdown and context cancellation.
 func (r *Runtime) Run(ctx context.Context) error {
+	if err := registerCommandMenus(ctx, r.api); err != nil {
+		return err
+	}
 	if r.config.IsDevelopment() {
 		if err := r.api.DeleteWebhook(ctx); err != nil {
 			return fmt.Errorf("telegram: delete development webhook: %w", err)

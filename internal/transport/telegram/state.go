@@ -44,6 +44,8 @@ type Quota struct {
 // link operation before shared media processing begins. Implementations own
 // persistence, idempotency, and distributed concurrency.
 type AccountQuota interface {
+	ResolveLocale(ctx context.Context, actor Actor) (Locale, error)
+	SetLocale(ctx context.Context, actor Actor, locale Locale) error
 	ReserveLink(ctx context.Context, actor Actor) (Account, Quota, error)
 	Status(ctx context.Context, actor Actor) (Account, Quota, error)
 	// LinkIdentity atomically consumes a one-time link code and binds the
@@ -141,6 +143,52 @@ func NewAccountQuotaAdapter(store accountStore, guests GuestQuotaStore) (*Accoun
 
 func newAccountQuotaAdapter(store accountStore, guestLimit int, now func() time.Time) *AccountQuotaAdapter {
 	return &AccountQuotaAdapter{store: store, guests: newGuestQuota(guestLimit, now)}
+}
+
+func (a *AccountQuotaAdapter) ResolveLocale(ctx context.Context, actor Actor) (Locale, error) {
+	if err := validateActor(actor); err != nil {
+		return actor.Locale, err
+	}
+	if a.store == nil {
+		return actor.Locale, nil
+	}
+	identity, err := a.store.ResolveTelegramIdentity(ctx, actor.TelegramUserID)
+	if err == nil {
+		return localeFor(identity.Language), nil
+	}
+	if !errors.Is(err, accounts.ErrTelegramIdentityNotFound) {
+		return actor.Locale, fmt.Errorf("telegram: resolve locale: %w", err)
+	}
+	identity, err = a.store.UpsertTelegramIdentity(ctx, accounts.TelegramIdentityInput{
+		TelegramID: actor.TelegramUserID,
+		ChatID:     actor.ChatID,
+		Language:   accountLanguage(actor.Locale),
+	})
+	if err != nil {
+		return actor.Locale, fmt.Errorf("telegram: create locale preference: %w", err)
+	}
+	return localeFor(identity.Language), nil
+}
+
+func (a *AccountQuotaAdapter) SetLocale(ctx context.Context, actor Actor, locale Locale) error {
+	if err := validateActor(actor); err != nil {
+		return err
+	}
+	if locale != LocaleIndonesian && locale != LocaleEnglish {
+		return fmt.Errorf("telegram: unsupported locale")
+	}
+	if a.store == nil {
+		return nil
+	}
+	_, err := a.store.UpsertTelegramIdentity(ctx, accounts.TelegramIdentityInput{
+		TelegramID: actor.TelegramUserID,
+		ChatID:     actor.ChatID,
+		Language:   accountLanguage(locale),
+	})
+	if err != nil {
+		return fmt.Errorf("telegram: persist locale: %w", err)
+	}
+	return nil
 }
 
 func (a *AccountQuotaAdapter) ReserveLink(ctx context.Context, actor Actor) (Account, Quota, error) {
