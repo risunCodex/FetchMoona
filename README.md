@@ -195,18 +195,28 @@ Get cookies from browser DevTools → Application → Cookies:
 
 ## API Endpoints
 
-### Browser-only public surface
+### Programmatic media (API key)
 
-The public website is the only supported client. Media extraction, downloads,
-and merge/convert operations are served through the Nuxt
-browser application, which adds browser session/CSRF/origin protections and
-signs the private Nuxt-to-Go request with HMAC V2. Direct HTTP clients receive
-`404` for backend media routes.
+External clients call these routes with a Console-issued `X-User-API-Key`.
+Free plans cannot create keys; premium and max can. Without a key, requests may
+be accepted as guest under a tight IP quota.
 
 | Method | Path | Purpose | Auth |
 |--------|------|---------|------|
+| `POST` | `/v1/extract` | Extract media metadata | Optional `X-User-API-Key` |
+| `POST` | `/v1/download` | Start download task | Optional `X-User-API-Key` |
+| `GET` | `/v1/download/{id}` | Download status | Optional `X-User-API-Key` |
+| `DELETE` | `/v1/download/{id}` | Cancel download | Optional `X-User-API-Key` |
+| `GET` | `/v1/download/{id}/file` | Fetch completed file | Optional `X-User-API-Key` |
+| `POST` | `/v1/merge` | Merge video+audio | Optional `X-User-API-Key` |
+| `POST` | `/v1/convert` | Convert media format | Optional `X-User-API-Key` |
 | `GET` | `/health` | Status, version, memory, uptime | None |
-| `GET` | `/v1/openapi.json` | Browser-ingress contract metadata | None |
+| `GET` | `/v1/openapi.json` | Mounted route contract | None |
+
+### Browser HMAC media
+
+The website uses Nuxt same-origin `/api/web/*` routes. Nuxt validates the
+browser session, then signs private Go `/v1/web/*` media routes with HMAC V2.
 
 ### Server-managed endpoints
 
@@ -218,17 +228,19 @@ signs the private Nuxt-to-Go request with HMAC V2. Direct HTTP clients receive
 
 ## Authentication
 
-The runtime has two distinct server-side trust boundaries:
+The runtime has three distinct trust boundaries:
 
 ### Server-to-server HMAC signing
 
 Nuxt signs its private `/v1/web/*` and `/v1/internal/operator/*` upstream calls with `HMAC_SECRET`. HMAC V2 binds the canonical method, path, query, timestamp, nonce, raw-body hash, trusted web channel, account ID, and (for operator routes) operator role. A valid signature is required before the backend consumes the nonce. This secret never reaches browser or programmatic clients.
 
+### Programmatic API keys
+
+Console issues per-user keys managed under `/v1/web/account/keys*`. Clients send `X-User-API-Key` on public media routes. Raw keys are returned only on create/rotate and stored only as hashes.
+
 ### Account and quota boundary
 
-Accounts, quotas, Telegram linking, and media operations are used by the
-browser application through the authenticated Nuxt ingress. Account API keys
-and direct programmatic media access do not exist.
+Accounts, quotas, Telegram linking, and media operations share one UTC daily allowance. Usage channels are `web`, `api`, and `telegram` for attribution only.
 
 ## Account platform and Telegram deployment
 

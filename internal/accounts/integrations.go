@@ -440,7 +440,7 @@ type RuntimeTask struct {
 // validateChannel returns true when c is a known channel.
 func validChannel(c Channel) bool {
 	switch c {
-	case ChannelWeb, ChannelTelegram:
+	case ChannelWeb, ChannelAPI, ChannelTelegram:
 		return true
 	default:
 		return false

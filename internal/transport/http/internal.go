@@ -682,7 +682,7 @@ func (h *operatorUsersHandler) detail(w http.ResponseWriter, r *http.Request) {
 	}
 	respondOK(r, w, map[string]any{
 		"user":  toOperatorUser(user, usage.TotalUsed),
-		"usage": map[string]int{"used": usage.TotalUsed, "limit": user.DailyQuotaLimit, "webUsed": usage.WebUsed, "telegramUsed": usage.TelegramUsed},
+		"usage": map[string]int{"used": usage.TotalUsed, "limit": user.DailyQuotaLimit, "webUsed": usage.WebUsed, "apiUsed": usage.APIUsed, "telegramUsed": usage.TelegramUsed},
 		"audit": audit,
 	})
 }
@@ -774,14 +774,32 @@ func registerPprof(mux *http.ServeMux, log *slog.Logger) {
 	log.Info("pprof profiling endpoints enabled at /debug/pprof/")
 }
 
-// GenerateOpenAPISpec returns the mounted browser-only and internal contract.
+// GenerateOpenAPISpec returns the mounted public, browser, and internal contract.
 func GenerateOpenAPISpec() map[string]any {
 	paths := map[string]any{}
-	for _, route := range []string{"/health", "/health/live", "/health/ready", "/v1/openapi.json", "/v1/web/extract", "/v1/web/download", "/v1/web/download/{id}", "/v1/web/download/{id}/file", "/v1/web/merge", "/v1/web/convert", "/v1/web/auth/register", "/v1/web/auth/login", "/v1/web/auth/me", "/v1/web/auth/profile", "/v1/web/auth/password", "/v1/web/auth/verify-password", "/v1/web/account/usage", "/v1/web/account/activity", "/v1/web/account/telegram", "/v1/web/account/telegram/link-code", "/v1/web/account/telegram/link", "/v1/internal/operator/users", "/v1/internal/operator/users/{id}", "/v1/internal/operator/users/{id}/activity", "/v1/internal/operator/users/{id}/plan", "/v1/internal/operator/users/{id}/status", "/v1/internal/operator/runtime/tasks", "/v1/internal/operator/runtime/events", "/v1/internal/operator/runtime/metrics", "/v1/internal/operator/runtime/health", "/v1/cookies", "/v1/cookies/{id}", "/webhook/telegram"} {
+	for _, route := range []string{
+		"/health", "/health/live", "/health/ready", "/v1/openapi.json",
+		"/v1/extract", "/v1/download", "/v1/download/{id}", "/v1/download/{id}/file", "/v1/merge", "/v1/convert",
+		"/v1/web/extract", "/v1/web/download", "/v1/web/download/{id}", "/v1/web/download/{id}/file", "/v1/web/merge", "/v1/web/convert",
+		"/v1/web/auth/register", "/v1/web/auth/login", "/v1/web/auth/me", "/v1/web/auth/profile", "/v1/web/auth/password", "/v1/web/auth/verify-password",
+		"/v1/web/account/usage", "/v1/web/account/activity", "/v1/web/account/telegram", "/v1/web/account/telegram/link-code", "/v1/web/account/telegram/link",
+		"/v1/web/account/keys", "/v1/web/account/keys/{id}", "/v1/web/account/keys/{id}/rotate",
+		"/v1/internal/operator/users", "/v1/internal/operator/users/{id}", "/v1/internal/operator/users/{id}/activity", "/v1/internal/operator/users/{id}/plan", "/v1/internal/operator/users/{id}/status",
+		"/v1/internal/operator/runtime/tasks", "/v1/internal/operator/runtime/events", "/v1/internal/operator/runtime/metrics", "/v1/internal/operator/runtime/health",
+	} {
 		paths[route] = map[string]any{"description": "Mounted route"}
 	}
-	return map[string]any{"openapi": "3.0.3", "info": map[string]any{"title": "FetchMoona browser ingress", "version": "4.0.0", "description": "Browser-only HMAC and internal operations; no direct media or API-key surface."}, "paths": paths}
+	return map[string]any{
+		"openapi": "3.0.3",
+		"info": map[string]any{
+			"title": "FetchMoona API",
+			"version": "4.1.0",
+			"description": "Programmatic media endpoints use X-User-API-Key. Browser routes use Nuxt HMAC. Free plans cannot create API keys.",
+		},
+		"paths": paths,
+	}
 }
+
 func openAPIHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "public, max-age=3600")

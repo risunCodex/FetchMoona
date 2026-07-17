@@ -519,6 +519,20 @@ func (h *webAccountHandler) getDailyUsageRange(w http.ResponseWriter, r *http.Re
 	respondOK(r, w, usage)
 }
 
+type accountUsageResponse struct {
+	Plan    accounts.Plan        `json:"plan"`
+	Daily   accountDailyResponse `json:"daily"`
+	ResetAt time.Time            `json:"resetAt"`
+}
+
+type accountDailyResponse struct {
+	Used         int `json:"used"`
+	Limit        int `json:"limit"`
+	WebUsed      int `json:"webUsed"`
+	APIUsed      int `json:"apiUsed"`
+	TelegramUsed int `json:"telegramUsed"`
+}
+
 func (h *webAccountHandler) usage(w http.ResponseWriter, r *http.Request) {
 	userID := InternalAccountIDFromContext(r.Context())
 	if userID == "" {
@@ -530,7 +544,17 @@ func (h *webAccountHandler) usage(w http.ResponseWriter, r *http.Request) {
 		h.respondAccountError(r, w, err)
 		return
 	}
-	respondOK(r, w, usage)
+	respondOK(r, w, accountUsageResponse{
+		Plan: usage.User.Plan,
+		Daily: accountDailyResponse{
+			Used:         usage.TotalUsed,
+			Limit:        usage.User.DailyQuotaLimit,
+			WebUsed:      usage.WebUsed,
+			APIUsed:      usage.APIUsed,
+			TelegramUsed: usage.TelegramUsed,
+		},
+		ResetAt: usage.ResetAt,
+	})
 }
 
 func (h *webAccountHandler) activity(w http.ResponseWriter, r *http.Request) {

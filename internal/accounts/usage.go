@@ -166,6 +166,7 @@ func (s *Store) consumeTx(ctx context.Context, tx pgx.Tx, input ConsumeInput) (C
 		SET total_used = total_used + $3,
 			web_used = web_used + CASE WHEN $4 = 'web' THEN $3 ELSE 0 END,
 			telegram_used = telegram_used + CASE WHEN $4 = 'telegram' THEN $3 ELSE 0 END,
+			api_used = api_used + CASE WHEN $4 = 'api' THEN $3 ELSE 0 END,
 			updated_at = now()
 		WHERE user_id = $1 AND usage_date = $2 AND total_used + $3 <= $5
 		RETURNING total_used`, input.UserID, usageDate, input.Cost, input.Channel, limit).Scan(&used)
@@ -230,13 +231,13 @@ func (s *Store) GetDailyUsage(ctx context.Context, userID string) (DailyUsage, e
 	if err != nil {
 		return DailyUsage{}, err
 	}
-	var totalUsed, webUsed, telegramUsed int
+	var totalUsed, webUsed, apiUsed, telegramUsed int
 	if err := tx.QueryRow(ctx, `
-		SELECT COALESCE(total_used, 0), COALESCE(web_used, 0), COALESCE(telegram_used, 0)
+		SELECT COALESCE(total_used, 0), COALESCE(web_used, 0), COALESCE(api_used, 0), COALESCE(telegram_used, 0)
 		FROM (SELECT $2::date AS usage_date) AS today
 		LEFT JOIN user_daily_usage usage
 		  ON usage.user_id = $1 AND usage.usage_date = today.usage_date`, userID, usageDate).
-		Scan(&totalUsed, &webUsed, &telegramUsed); err != nil {
+		Scan(&totalUsed, &webUsed, &apiUsed, &telegramUsed); err != nil {
 		return DailyUsage{}, fmt.Errorf("accounts: load daily usage: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -247,6 +248,7 @@ func (s *Store) GetDailyUsage(ctx context.Context, userID string) (DailyUsage, e
 		UsageDate:    usageDate,
 		TotalUsed:    totalUsed,
 		WebUsed:      webUsed,
+		APIUsed:      apiUsed,
 		TelegramUsed: telegramUsed,
 		Remaining:    max(0, user.DailyQuotaLimit-totalUsed),
 		ResetAt:      resetAt,
@@ -475,16 +477,16 @@ func writeUsageEventExec(ctx context.Context, db eventExecutor, event UsageEvent
 	}
 	_, err = db.Exec(ctx, `
 		INSERT INTO usage_events (
-			user_id, telegram_id, channel, operation, cost, outcome,
+			user_id, api_key_id, telegram_id, channel, operation, cost, outcome,
 			response_status, request_id, route, ip_prefix, user_agent_hash,
 			user_agent_family, origin, fetch_site, risk_flags, metadata
 		) VALUES (
-			NULLIF($1, '')::uuid, $2, $3, $4, $5, $6,
-			NULLIF($7, 0)::smallint, NULLIF($8, ''), NULLIF($9, ''),
-			NULLIF($10, '')::inet, NULLIF($11, ''), NULLIF($12, ''),
-			NULLIF($13, ''), NULLIF($14, ''), $15::jsonb, $16::jsonb
+			NULLIF($1, '')::uuid, NULLIF($2, '')::uuid, $3, $4, $5, $6, $7,
+			NULLIF($8, 0)::smallint, NULLIF($9, ''), NULLIF($10, ''),
+			NULLIF($11, '')::inet, NULLIF($12, ''), NULLIF($13, ''),
+			NULLIF($14, ''), NULLIF($15, ''), $16::jsonb, $17::jsonb
 		)`,
-		event.UserID, event.TelegramID, event.Channel, event.Operation, event.Cost,
+		event.UserID, event.APIKeyID, event.TelegramID, event.Channel, event.Operation, event.Cost,
 		event.Outcome, event.ResponseStatus, event.RequestID, event.Route, event.IPPrefix,
 		event.UserAgentHash, event.UserAgentFamily, event.Origin, event.FetchSite, riskFlags, metadata)
 	if err != nil {
@@ -555,8 +557,11 @@ func validAuditAction(action string) bool {
 }
 
 func validateUsageEvent(event UsageEvent) error {
-	if event.Channel != ChannelWeb && event.Channel != ChannelTelegram {
+	if event.Channel != ChannelWeb && event.Channel != ChannelAPI && event.Channel != ChannelTelegram {
 		return ErrInvalidChannel
+	}
+	if event.APIKeyID != "" && !validUUID(event.APIKeyID) {
+		return ErrAPIKeyNotFound
 	}
 	cost, err := CostForOperation(event.Operation)
 	if err != nil {

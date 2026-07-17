@@ -28,7 +28,7 @@ func CostForOperation(operation string) (int, error) {
 }
 
 func ValidateGuestConsumeInput(input GuestConsumeInput) (GuestConsumeInput, error) {
-	if input.Channel != ChannelWeb && input.Channel != ChannelTelegram {
+	if input.Channel != ChannelWeb && input.Channel != ChannelAPI && input.Channel != ChannelTelegram {
 		return input, ErrInvalidChannel
 	}
 	if input.IdentityHash == "" {
@@ -46,7 +46,7 @@ func ValidateConsumeInput(input ConsumeInput) (ConsumeInput, error) {
 	if !validUUID(input.UserID) {
 		return input, ErrInvalidUserID
 	}
-	if input.Channel != ChannelWeb && input.Channel != ChannelTelegram {
+	if input.Channel != ChannelWeb && input.Channel != ChannelAPI && input.Channel != ChannelTelegram {
 		return input, ErrInvalidChannel
 	}
 	input.Operation = strings.ToLower(strings.TrimSpace(input.Operation))
@@ -59,6 +59,39 @@ func ValidateConsumeInput(input ConsumeInput) (ConsumeInput, error) {
 	}
 	input.Cost = cost
 	return input, nil
+}
+
+// APIKeyLimit returns how many active API keys a plan may hold.
+// Free users cannot create keys; only premium and max can.
+func APIKeyLimit(plan Plan) int {
+	switch plan {
+	case PlanPremium:
+		return 2
+	case PlanMax:
+		return 5
+	default:
+		return 0
+	}
+}
+
+func ValidateAPIKeyName(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || len(name) > 120 {
+		return "", ErrInvalidKeyName
+	}
+	return name, nil
+}
+
+func GenerateAPIKey() (string, error) {
+	return randomHex(32)
+}
+
+func validRawAPIKey(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(value)
+	return err == nil
 }
 
 func HashCredential(raw string) string {

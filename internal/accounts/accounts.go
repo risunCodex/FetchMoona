@@ -3,6 +3,7 @@ package accounts
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/jackc/pgx/v5"
@@ -56,6 +57,7 @@ type Channel string
 
 const (
 	ChannelWeb      Channel = "web"
+	ChannelAPI      Channel = "api"
 	ChannelTelegram Channel = "telegram"
 )
 
@@ -123,6 +125,60 @@ type GuestConsumeResult struct {
 // GuestQuotaLimit is the compile-time constant for daily guest extract/download quota.
 const GuestQuotaLimit = 20
 
+// APIKey is a user-scoped API credential. Raw keys are never stored.
+type APIKey struct {
+	ID                string
+	UserID            string
+	Name              string
+	Scopes            []string
+	RateLimitOverride json.RawMessage
+	CreatedAt         time.Time
+	LastUsedAt        *time.Time
+	RevokedAt         *time.Time
+}
+
+// CreatedAPIKey wraps an APIKey with the one-time raw key string.
+type CreatedAPIKey struct {
+	APIKey
+	// RawKey is returned only by CreateAPIKey and RotateAPIKey. Never persist or log it.
+	RawKey string
+}
+
+// ResolvedAPIKey pairs an APIKey with its owning User.
+type ResolvedAPIKey struct {
+	APIKey
+	User User
+}
+
+// CreateAPIKeyInput is the validated request to create a new API key.
+type CreateAPIKeyInput struct {
+	UserID            string
+	Name              string
+	Scopes            []string
+	RateLimitOverride json.RawMessage
+	ActorUserID       string
+	AuditReason       string
+}
+
+// RotateAPIKeyInput is the validated request to rotate an existing API key.
+type RotateAPIKeyInput struct {
+	KeyID             string
+	UserID            string
+	Name              string
+	Scopes            []string
+	RateLimitOverride json.RawMessage
+	ActorUserID       string
+	AuditReason       string
+}
+
+// RevokeAPIKeyInput is the validated request to revoke an API key.
+type RevokeAPIKeyInput struct {
+	KeyID       string
+	UserID      string
+	ActorUserID string
+	AuditReason string
+}
+
 // DailyUsage is the current UTC-day global quota snapshot for one user.
 // Channel counters are attribution only and always sum to TotalUsed.
 type DailyUsage struct {
@@ -130,6 +186,7 @@ type DailyUsage struct {
 	UsageDate    time.Time
 	TotalUsed    int
 	WebUsed      int
+	APIUsed      int
 	TelegramUsed int
 	Remaining    int
 	ResetAt      time.Time
@@ -205,6 +262,7 @@ type AuditEvent struct {
 // UsageEvent is a billable operation event for telemetry.
 type UsageEvent struct {
 	UserID          string
+	APIKeyID        string
 	TelegramID      *int64
 	Channel         Channel
 	Operation       string
@@ -293,6 +351,11 @@ type Repository interface {
 	UpdateProfile(context.Context, string, string, string, AuditEvent) error
 	UpdatePassword(context.Context, string, string, AuditEvent) error
 	GetDailyUsage(context.Context, string) (DailyUsage, error)
+	ResolveAPIKey(context.Context, string) (ResolvedAPIKey, error)
+	CreateAPIKey(context.Context, CreateAPIKeyInput) (CreatedAPIKey, error)
+	RotateAPIKey(context.Context, RotateAPIKeyInput) (CreatedAPIKey, error)
+	RevokeAPIKey(context.Context, RevokeAPIKeyInput) error
+	ListAPIKeys(context.Context, string) ([]APIKey, error)
 	UpsertTelegramIdentity(context.Context, TelegramIdentityInput) (TelegramIdentity, error)
 	ResolveTelegramIdentity(context.Context, int64) (TelegramIdentity, error)
 	ConsumeTelegram(context.Context, TelegramConsumeInput) (ConsumeResult, error)
@@ -326,6 +389,12 @@ var (
 	ErrInvalidChannel           = errors.New("accounts: invalid channel")
 	ErrInvalidOperation         = errors.New("accounts: invalid operation")
 	ErrInvalidCost              = errors.New("accounts: invalid operation cost")
+	ErrInvalidAPIKey            = errors.New("accounts: invalid API key")
+	ErrAPIKeyNotFound           = errors.New("accounts: API key not found")
+	ErrAPIKeyRevoked            = errors.New("accounts: API key is revoked")
+	ErrInvalidKeyName           = errors.New("accounts: invalid API key name")
+	ErrAPIKeyNotAllowed         = errors.New("accounts: plan does not allow API keys")
+	ErrAPIKeyLimitReached       = errors.New("accounts: API key limit reached")
 	ErrUUIDGeneratorMissing     = errors.New("accounts: gen_random_uuid() is required for account migrations")
 	ErrInvalidTelegramID        = errors.New("accounts: invalid Telegram identity")
 	ErrTelegramIdentityNotFound = errors.New("accounts: Telegram identity not found")
@@ -695,6 +764,21 @@ CREATE TABLE IF NOT EXISTS users (
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- ── 2: User API keys ─────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS user_api_keys (
+    id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id             UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    key_hash            CHAR(64) NOT NULL UNIQUE,
+    name                TEXT NOT NULL CHECK (char_length(name) BETWEEN 1 AND 120),
+    scopes              JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(scopes) = 'array'),
+    rate_limit_override JSONB,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_used_at        TIMESTAMPTZ,
+    revoked_at          TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS user_api_keys_active_user_idx
+    ON user_api_keys(user_id) WHERE revoked_at IS NULL;
+
 -- ── User daily usage ─────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS user_daily_usage (
     user_id       UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -702,14 +786,15 @@ CREATE TABLE IF NOT EXISTS user_daily_usage (
     total_used    INTEGER NOT NULL DEFAULT 0 CHECK (total_used >= 0),
     web_used      INTEGER NOT NULL DEFAULT 0 CHECK (web_used >= 0),
     telegram_used INTEGER NOT NULL DEFAULT 0 CHECK (telegram_used >= 0),
+    api_used      INTEGER NOT NULL DEFAULT 0 CHECK (api_used >= 0),
     updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (user_id, usage_date),
-    CHECK (total_used = web_used + telegram_used)
+    CHECK (total_used = web_used + telegram_used + api_used)
 );
 
 -- ── 4: Guest daily usage (no FK to users — guest pool) ────────────────
 CREATE TABLE IF NOT EXISTS guest_daily_usage (
-    channel       TEXT NOT NULL CHECK (channel IN ('web', 'telegram')),
+    channel       TEXT NOT NULL CHECK (channel IN ('web', 'telegram', 'api')),
     identity_hash CHAR(64) NOT NULL CHECK (identity_hash ~ '^[0-9a-f]{64}$'),
     usage_date    DATE NOT NULL,
     used          INTEGER NOT NULL DEFAULT 0 CHECK (used >= 0),
@@ -751,8 +836,9 @@ CREATE TABLE IF NOT EXISTS usage_events (
     id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     occurred_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     user_id           UUID REFERENCES users(id) ON DELETE SET NULL,
+    api_key_id        UUID REFERENCES user_api_keys(id) ON DELETE SET NULL,
     telegram_id       BIGINT,
-    channel           TEXT NOT NULL CHECK (channel IN ('web', 'telegram')),
+    channel           TEXT NOT NULL CHECK (channel IN ('web', 'telegram', 'api')),
     operation         TEXT NOT NULL,
     cost              INTEGER NOT NULL DEFAULT 0 CHECK (cost >= 0),
     outcome           TEXT NOT NULL CHECK (outcome IN ('allowed', 'denied', 'failed')),
@@ -768,6 +854,7 @@ CREATE TABLE IF NOT EXISTS usage_events (
     metadata          JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(metadata) = 'object')
 );
 CREATE INDEX IF NOT EXISTS usage_events_user_time_idx ON usage_events(user_id, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS usage_events_key_time_idx ON usage_events(api_key_id, occurred_at DESC);
 CREATE INDEX IF NOT EXISTS usage_events_telegram_time_idx ON usage_events(telegram_id, occurred_at DESC);
 CREATE INDEX IF NOT EXISTS usage_events_ip_time_idx ON usage_events(ip_prefix, occurred_at DESC);
 
@@ -788,7 +875,7 @@ CREATE INDEX IF NOT EXISTS audit_events_target_time_idx ON audit_events(target_u
 CREATE TABLE IF NOT EXISTS runtime_tasks (
     id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id      UUID REFERENCES users(id) ON DELETE SET NULL,
-    channel      TEXT NOT NULL CHECK (channel IN ('web', 'telegram')),
+    channel      TEXT NOT NULL CHECK (channel IN ('web', 'telegram', 'api')),
     operation    TEXT NOT NULL,
     status       TEXT NOT NULL,
     safe_label   TEXT,
@@ -806,6 +893,11 @@ CREATE INDEX IF NOT EXISTS runtime_tasks_user_recent_idx
     WHERE user_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS runtime_tasks_status_idx
     ON runtime_tasks (status, created_at DESC);
+
+-- Ensure additive columns exist on upgraded databases.
+ALTER TABLE user_daily_usage ADD COLUMN IF NOT EXISTS api_used INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE usage_events ADD COLUMN IF NOT EXISTS api_key_id UUID REFERENCES user_api_keys(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS usage_events_key_time_idx ON usage_events(api_key_id, occurred_at DESC);
 
 -- ── 10: Runtime events (user_id via task) ─────────────────────────────
 CREATE TABLE IF NOT EXISTS runtime_events (
@@ -831,33 +923,13 @@ END;
 $$;
 UPDATE users SET plan = 'max' WHERE plan = 'custom';
 ALTER TABLE users ADD CONSTRAINT users_plan_check CHECK (plan IN ('free', 'premium', 'max'));
-DROP INDEX IF EXISTS usage_events_key_time_idx;
-ALTER TABLE usage_events DROP COLUMN IF EXISTS api_key_id;
-DROP TABLE IF EXISTS user_api_keys;
-DO $$
-BEGIN
-    IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'user_daily_usage' AND column_name = 'api_used') THEN
-        UPDATE user_daily_usage SET web_used = web_used + api_used, api_used = 0;
-    END IF;
-END;
-$$;
-ALTER TABLE user_daily_usage DROP COLUMN IF EXISTS api_used;
-UPDATE usage_events SET channel = 'web' WHERE channel = 'api';
-UPDATE runtime_tasks SET channel = 'web' WHERE channel = 'api';
-INSERT INTO guest_daily_usage (channel, identity_hash, usage_date, used, updated_at)
-SELECT 'web', identity_hash, usage_date, used, updated_at
-FROM guest_daily_usage WHERE channel = 'api'
-ON CONFLICT (channel, identity_hash, usage_date) DO UPDATE
-SET used = guest_daily_usage.used + EXCLUDED.used,
-    updated_at = GREATEST(guest_daily_usage.updated_at, EXCLUDED.updated_at);
-DELETE FROM guest_daily_usage WHERE channel = 'api';
 DO $$
 DECLARE item RECORD;
 BEGIN
     FOR item IN SELECT conrelid::regclass AS table_name, conname FROM pg_constraint
         WHERE contype = 'c' AND conrelid IN ('user_daily_usage'::regclass, 'guest_daily_usage'::regclass,
         'usage_events'::regclass, 'runtime_tasks'::regclass)
-        AND (pg_get_constraintdef(oid) ILIKE '%api%' OR pg_get_constraintdef(oid) ILIKE '%total_used%')
+        AND (pg_get_constraintdef(oid) ILIKE '%channel%' OR pg_get_constraintdef(oid) ILIKE '%total_used%')
     LOOP EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I', item.table_name, item.conname); END LOOP;
 END;
 $$;
@@ -865,10 +937,10 @@ ALTER TABLE user_daily_usage DROP CONSTRAINT IF EXISTS user_daily_usage_total_ch
 ALTER TABLE guest_daily_usage DROP CONSTRAINT IF EXISTS guest_daily_usage_channel_check;
 ALTER TABLE usage_events DROP CONSTRAINT IF EXISTS usage_events_channel_check;
 ALTER TABLE runtime_tasks DROP CONSTRAINT IF EXISTS runtime_tasks_channel_check;
-ALTER TABLE user_daily_usage ADD CONSTRAINT user_daily_usage_total_check CHECK (total_used = web_used + telegram_used);
-ALTER TABLE guest_daily_usage ADD CONSTRAINT guest_daily_usage_channel_check CHECK (channel IN ('web', 'telegram'));
-ALTER TABLE usage_events ADD CONSTRAINT usage_events_channel_check CHECK (channel IN ('web', 'telegram'));
-ALTER TABLE runtime_tasks ADD CONSTRAINT runtime_tasks_channel_check CHECK (channel IN ('web', 'telegram'));
+ALTER TABLE user_daily_usage ADD CONSTRAINT user_daily_usage_total_check CHECK (total_used = web_used + telegram_used + api_used);
+ALTER TABLE guest_daily_usage ADD CONSTRAINT guest_daily_usage_channel_check CHECK (channel IN ('web', 'telegram', 'api'));
+ALTER TABLE usage_events ADD CONSTRAINT usage_events_channel_check CHECK (channel IN ('web', 'telegram', 'api'));
+ALTER TABLE runtime_tasks ADD CONSTRAINT runtime_tasks_channel_check CHECK (channel IN ('web', 'telegram', 'api'));
 
 CREATE OR REPLACE FUNCTION user_platform_set_updated_at() RETURNS trigger AS $$
 BEGIN

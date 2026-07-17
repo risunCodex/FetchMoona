@@ -78,7 +78,7 @@ func CORS(allowedOrigin string) Middleware {
 			}
 
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-ID")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-ID, X-User-API-Key")
 			if r.Method == http.MethodOptions {
 				w.WriteHeader(http.StatusNoContent)
 				return
@@ -788,6 +788,7 @@ type Config struct {
 	AllowedOrigin        string
 	HMACSecret           string
 	HMACMaxAge           time.Duration
+	TelemetryPepper      string
 	RateLimitRPM         int
 	BodySizeLimitMB      int
 	TelegramMaxBodyBytes int64
@@ -823,6 +824,8 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 	auth := newAuthSystem(ctx, s.cfg.HMACSecret, s.cfg.HMACMaxAge, s.log)
 	webAuth := newWebAuthHandler(s.store, s.log)
 	account := newWebAccountHandler(s.store, s.log)
+	keys := newAccountKeysHandler(s.store, s.log)
+	billing := newAccountBilling(s.store, s.log, s.cfg.TelemetryPepper)
 	users := newOperatorUsersHandler(s.store, s.log)
 	cookies := newCookieHandler(s.pool, s.log)
 	health := newHealthService(s.version, nil, s.readiness, s.log)
@@ -846,6 +849,10 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 	nuxt.Handle("GET /v1/web/account/telegram", TrustedWebAccount()(TimedHandler(account.telegramStatus)))
 	nuxt.Handle("POST /v1/web/account/telegram/link-code", TrustedWebAccount()(TimedHandler(account.issueTelegramLinkCode)))
 	nuxt.Handle("DELETE /v1/web/account/telegram/link", TrustedWebAccount()(TimedHandler(account.unlinkTelegram)))
+	nuxt.Handle("GET /v1/web/account/keys", TrustedWebAccount()(TimedHandler(keys.list)))
+	nuxt.Handle("POST /v1/web/account/keys", TrustedWebAccount()(TimedHandler(keys.create)))
+	nuxt.Handle("POST /v1/web/account/keys/{id}/rotate", TrustedWebAccount()(TimedHandler(keys.rotate)))
+	nuxt.Handle("DELETE /v1/web/account/keys/{id}", TrustedWebAccount()(TimedHandler(keys.revoke)))
 	nuxt.Handle("GET /v1/internal/operator/users", InternalOperatorAuth()(TimedHandler(users.list)))
 	nuxt.Handle("GET /v1/internal/operator/users/{id}", InternalOperatorAuth()(TimedHandler(users.detail)))
 	nuxt.Handle("GET /v1/internal/operator/users/{id}/activity", InternalOperatorAuth()(TimedHandler(users.activity)))
@@ -864,6 +871,13 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 	root.HandleFunc("GET /health/live", health.liveHandler)
 	root.HandleFunc("GET /health/ready", health.readyHandler)
 	root.HandleFunc("GET /v1/openapi.json", openAPIHandler)
+	root.Handle("POST /v1/extract", billing.PublicBill("extract", validateBillableExtract)(TimedHandler(media.extract)))
+	root.Handle("POST /v1/download", billing.PublicBill("download", validateBillableDownload)(TimedHandler(media.download)))
+	root.Handle("GET /v1/download/{id}", billing.PublicIdentity()(TimedHandler(media.status)))
+	root.Handle("DELETE /v1/download/{id}", billing.PublicIdentity()(TimedHandler(media.cancel)))
+	root.Handle("GET /v1/download/{id}/file", billing.PublicIdentity()(TimedHandler(media.file)))
+	root.Handle("POST /v1/merge", billing.PublicBill("merge", validateBillableMerge)(TimedHandler(media.merge)))
+	root.Handle("POST /v1/convert", billing.PublicBill("convert", validateBillableConvert)(TimedHandler(media.convert)))
 	root.HandleFunc("POST /v1/cookies", internalOnly(TimedHandler(cookies.add)))
 	root.HandleFunc("GET /v1/cookies", internalOnly(TimedHandler(cookies.list)))
 	root.HandleFunc("DELETE /v1/cookies/{id}", internalOnly(TimedHandler(cookies.remove)))

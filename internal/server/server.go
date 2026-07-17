@@ -205,7 +205,7 @@ func New(cfg Config) (*Server, error) {
 		s.readiness.BotPostgresReady.Store(true)
 		s.readiness.BotRedisReady.Store(true)
 	}
-	httpRuntime, err := httptransport.New(httptransport.Config{AllowedOrigin: cfg.AllowedOrigin, HMACSecret: cfg.HMACSecret, HMACMaxAge: cfg.HMACMaxAge, RateLimitRPM: cfg.RateLimitRPM, BodySizeLimitMB: cfg.BodySizeLimitMB, TelegramMaxBodyBytes: cfg.TelegramMaxBodyBytes}, log, service, store, cookiePool, version, webhook, s.readiness)
+	httpRuntime, err := httptransport.New(httptransport.Config{AllowedOrigin: cfg.AllowedOrigin, HMACSecret: cfg.HMACSecret, HMACMaxAge: cfg.HMACMaxAge, TelemetryPepper: cfg.AccountTelemetryPepper, RateLimitRPM: cfg.RateLimitRPM, BodySizeLimitMB: cfg.BodySizeLimitMB, TelegramMaxBodyBytes: cfg.TelegramMaxBodyBytes}, log, service, store, cookiePool, version, webhook, s.readiness)
 	if err != nil {
 		s.closeTelegram()
 		return fail(err)
