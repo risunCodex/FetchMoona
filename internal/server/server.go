@@ -65,7 +65,7 @@ func Load() (Config, error) {
 	}
 	cfg := Config{
 		Host: envOr("HOST", "127.0.0.1"), Port: envOr("PORT", "8080"), LogLevel: envOr("LOG_LEVEL", "info"), LogFormat: envOr("LOG_FORMAT", "pretty"),
-		ExtractTimeout: envDuration("EXTRACT_TIMEOUT", 60*time.Second), DownloadStaleTimeout: envDuration("DOWNLOAD_STALE_TIMEOUT", 100*time.Second), DownloadConcurrency: envIntClamped("DOWNLOAD_CONCURRENCY", 8, 1, 64), MaxConcurrentDownloads: envIntClamped("MAX_CONCURRENT_DOWNLOADS", 20, 1, 100), MaxConcurrentPerIP: envIntClamped("MAX_CONCURRENT_PER_IP", 3, 1, 20), DownloadQueueTimeout: envDuration("DOWNLOAD_QUEUE_TIMEOUT", 10*time.Second), MaxFileSizeMB: envIntClamped("MAX_FILE_SIZE_MB", 892, 0, 10240), RateLimitRPM: envIntClamped("RATE_LIMIT_RPM", 60, 0, 1000), BodySizeLimitMB: envIntClamped("BODY_SIZE_LIMIT_MB", 10, 1, 100), ShutdownTimeout: envDuration("SHUTDOWN_TIMEOUT", 15*time.Second), TaskTTL: envDuration("TASK_TTL", 30*time.Minute), MaxTrackedTasks: envIntClamped("MAX_TRACKED_TASKS", 100, 10, 10000), DownloadDir: envOr("DOWNLOAD_DIR", filepath.Join(os.TempDir(), "fetchmoona")), MinDiskSpaceGB: envIntClamped("MIN_DISK_SPACE_GB", 0, 0, 1000),
+		ExtractTimeout: envDuration("EXTRACT_TIMEOUT", 60*time.Second), DownloadStaleTimeout: envDuration("DOWNLOAD_STALE_TIMEOUT", 100*time.Second), DownloadConcurrency: envIntClamped("DOWNLOAD_CONCURRENCY", 8, 1, 64), MaxConcurrentDownloads: envIntClamped("MAX_CONCURRENT_DOWNLOADS", 20, 1, 100), MaxConcurrentPerIP: envIntClamped("MAX_CONCURRENT_PER_IP", 3, 1, 20), DownloadQueueTimeout: envDuration("DOWNLOAD_QUEUE_TIMEOUT", 10*time.Second), MaxFileSizeMB: envIntClamped("MAX_FILE_SIZE_MB", 892, 0, 10240), RateLimitRPM: envIntClamped("RATE_LIMIT_RPM", 60, 0, 1000), BodySizeLimitMB: envIntClamped("BODY_SIZE_LIMIT_MB", 10, 1, 100), ShutdownTimeout: envDuration("SHUTDOWN_TIMEOUT", 15*time.Second), TaskTTL: envDuration("TASK_TTL", 30*time.Minute), MaxTrackedTasks: envIntClamped("MAX_TRACKED_TASKS", 100, 10, 10000), DownloadDir: strings.TrimSpace(os.Getenv("DOWNLOAD_DIR")), MinDiskSpaceGB: envIntClamped("MIN_DISK_SPACE_GB", 0, 0, 1000),
 		DatabaseURL: envOr("DATABASE_URL", ""), DatabaseMaxConns: envIntClamped("DATABASE_MAX_CONNS", 10, 1, 100), DatabaseMinConns: envIntClamped("DATABASE_MIN_CONNS", 0, 0, 100), AccountsEnabled: envBool("ACCOUNTS_ENABLED", false), AccountLinkCodeTTL: envDuration("ACCOUNT_LINK_CODE_TTL", 10*time.Minute), AccountTelemetryPepper: envOr("ACCOUNT_TELEMETRY_PEPPER", ""),
 		Environment: envOr("APP_ENV", ""), TelegramBotToken: envOr("TELEGRAM_BOT_TOKEN", ""), TelegramWebhookURL: envOr("TELEGRAM_WEBHOOK_URL", ""), TelegramWebhookSecret: envOr("TELEGRAM_WEBHOOK_SECRET", ""), TelegramRedisURL: envOr("TELEGRAM_REDIS_URL", ""), TelegramMaxBodyBytes: int64(envIntClamped("TELEGRAM_MAX_BODY_BYTES", 1048576, 1, 4194304)),
 		RedisURL: envOr("REDIS_URL", ""), RedisMaxConns: envIntClamped("REDIS_MAX_CONNS", 10, 1, 100), RedisMinConns: envIntClamped("REDIS_MIN_CONNS", 0, 0, 100), HMACSecret: envOr("HMAC_SECRET", ""), AllowedOrigin: envOr("ALLOWED_ORIGIN", ""), HMACMaxAge: envDuration("HMAC_MAX_AGE", 5*time.Minute), ReadHeaderTimeout: envDuration("READ_HEADER_TIMEOUT", 10*time.Second), ReadTimeout: envDuration("READ_TIMEOUT", 30*time.Second), WriteTimeout: envDuration("WRITE_TIMEOUT", 60*time.Second), IdleTimeout: envDuration("IDLE_TIMEOUT", 60*time.Second),
@@ -162,9 +162,12 @@ func New(cfg Config) (*Server, error) {
 		return fail(fmt.Errorf("server: initialize browser client"))
 	}
 	cookiePool := browser.NewPool()
-	if err := os.MkdirAll(cfg.DownloadDir, 0o755); err != nil {
-		return fail(fmt.Errorf("server: create artifact root: %w", err))
+	downloadDir, err := resolveDownloadDir(cfg.DownloadDir)
+	if err != nil {
+		return fail(err)
 	}
+	cfg.DownloadDir = downloadDir
+	log.Info("server: download directory ready", slog.String("dir", downloadDir))
 	engineCfg := engine.DefaultConfig()
 	engineCfg.Concurrency = cfg.DownloadConcurrency
 	engineCfg.MaxConcurrentDownloads = cfg.MaxConcurrentDownloads
@@ -325,6 +328,55 @@ func envOr(k, d string) string {
 		return v
 	}
 	return d
+}
+
+// resolveDownloadDir picks an explicit DOWNLOAD_DIR when set, otherwise the first
+// writable candidate among /tmp/fetchmoona, OS temp, and ./.fetchmoona.
+func resolveDownloadDir(configured string) (string, error) {
+	if dir := strings.TrimSpace(configured); dir != "" {
+		dir = filepath.Clean(dir)
+		if err := ensureWritableDir(dir); err != nil {
+			return "", fmt.Errorf("server: DOWNLOAD_DIR %q is not writable: %w", dir, err)
+		}
+		return dir, nil
+	}
+	candidates := []string{
+		filepath.Join(os.TempDir(), "fetchmoona"),
+		filepath.Join(".", ".fetchmoona"),
+	}
+	// Prefer classic /tmp on Unix when it is distinct from os.TempDir().
+	if os.PathSeparator == '/' {
+		candidates = append([]string{"/tmp/fetchmoona"}, candidates...)
+	}
+	seen := make(map[string]struct{}, len(candidates))
+	var failed []string
+	for _, dir := range candidates {
+		dir = filepath.Clean(dir)
+		if _, ok := seen[dir]; ok {
+			continue
+		}
+		seen[dir] = struct{}{}
+		if err := ensureWritableDir(dir); err != nil {
+			failed = append(failed, fmt.Sprintf("%s (%v)", dir, err))
+			continue
+		}
+		return dir, nil
+	}
+	return "", fmt.Errorf("server: no writable download directory; tried: %s", strings.Join(failed, "; "))
+}
+
+func ensureWritableDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".write-check-*")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return nil
 }
 func envBool(k string, d bool) bool {
 	v := os.Getenv(k)

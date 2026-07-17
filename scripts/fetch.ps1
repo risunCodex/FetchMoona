@@ -79,7 +79,13 @@ if ($needsMerge -and $audioUrl) {
 Write-Host ""
 
 # --- Download with progress ---
+# source_url = page URL that was extracted; backend uses it as CDN Referer (no per-CDN map).
 $dlPayload = @{ url = $downloadUrl; filename = $filename }
+if ($data.source_url) {
+    $dlPayload.source_url = $data.source_url
+} elseif ($Url) {
+    $dlPayload.source_url = $Url
+}
 if ($needsMerge -and $audioUrl) {
     $dlPayload.audio_url = $audioUrl
 }

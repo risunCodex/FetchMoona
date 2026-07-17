@@ -831,11 +831,22 @@ func (e *Engine) GetActiveIPCount(ip string) int {
 	return 0
 }
 
-// checkDiskSpace verifies there's enough free disk space before starting a download.
-// Returns error if available space is below the configured minimum.
-func (e *Engine) checkDiskSpace() error {
-	if e.minDiskSpaceGB <= 0 {
-		return nil // Disk quota check disabled
+// DiskSpaceError is returned when free space is below the required floor.
+type DiskSpaceError struct {
+	AvailableBytes int64
+	RequiredGB     int
+}
+
+func (e *DiskSpaceError) Error() string {
+	return fmt.Sprintf("insufficient disk space: %.2fGB available, need %dGB",
+		float64(e.AvailableBytes)/(1024*1024*1024), e.RequiredGB)
+}
+
+// checkDiskSpace verifies free disk space before starting a download.
+// minGB <= 0 disables the check for this start.
+func (e *Engine) checkDiskSpace(minGB int) error {
+	if minGB <= 0 {
+		return nil
 	}
 
 	available, err := e.diskChecker.GetAvailableSpace(e.config.OutputDir)
@@ -843,10 +854,9 @@ func (e *Engine) checkDiskSpace() error {
 		return fmt.Errorf("failed to check disk space: %w", err)
 	}
 
-	minBytes := int64(e.minDiskSpaceGB) * 1024 * 1024 * 1024
+	minBytes := int64(minGB) * 1024 * 1024 * 1024
 	if available < minBytes {
-		return fmt.Errorf("insufficient disk space: %.2fGB available, need %dGB",
-			float64(available)/(1024*1024*1024), e.minDiskSpaceGB)
+		return &DiskSpaceError{AvailableBytes: available, RequiredGB: minGB}
 	}
 
 	return nil
@@ -864,12 +874,16 @@ func (e *Engine) Start(ctx context.Context, url string, override Config, clientI
 		}
 	}
 
-	// Check disk space before starting download
-	if err := e.checkDiskSpace(); err != nil {
+	// Role/global free-space floor: prefer override (via mergeConfig), else engine default.
+	minGB := cfg.MinDiskSpaceGB
+	if minGB <= 0 {
+		minGB = e.minDiskSpaceGB
+	}
+	if err := e.checkDiskSpace(minGB); err != nil {
 		if clientIP != "" {
 			e.releaseIPSlot(clientIP)
 		}
-		return "", fmt.Errorf("disk space check failed: %w", err)
+		return "", err
 	}
 
 	id := uuid.New().String()
@@ -979,6 +993,9 @@ func (e *Engine) mergeConfig(o Config) Config {
 	}
 	if o.Format != "" {
 		cfg.Format = o.Format
+	}
+	if o.MinDiskSpaceGB > 0 {
+		cfg.MinDiskSpaceGB = o.MinDiskSpaceGB
 	}
 	return cfg
 }

@@ -85,6 +85,9 @@ func (s *Service) Extract(ctx context.Context, principal Principal, request Extr
 		if data := s.cache.Get(key); data != nil {
 			var result Result
 			if json.Unmarshal(data, &result) == nil && s.cachedMediaUsable(ctx, &result) {
+				if strings.TrimSpace(result.SourceURL) == "" {
+					result.SourceURL = strings.TrimSpace(request.URL)
+				}
 				s.circuit.RecordSuccess(platform)
 				return &result, nil
 			}
@@ -110,6 +113,9 @@ func (s *Service) Extract(ctx context.Context, principal Principal, request Extr
 type DownloadRequest struct {
 	URL         string
 	AudioURL    string
+	// SourceURL is the page URL that produced this media (from extract).
+	// Used as outbound CDN Referer. Sanitized server-side; never a free client header bag.
+	SourceURL   string
 	Filename    string
 	Concurrency int
 	AudioOnly   bool
@@ -123,15 +129,17 @@ type DownloadRequest struct {
 
 // MergeRequest describes an asynchronous video/audio merge.
 type MergeRequest struct {
-	VideoURL string
-	AudioURL string
-	Format   string
-	Filename string
+	VideoURL  string
+	AudioURL  string
+	SourceURL string
+	Format    string
+	Filename  string
 }
 
 // ConvertRequest describes an asynchronous media conversion.
 type ConvertRequest struct {
 	URL       string
+	SourceURL string
 	Format    string
 	AudioOnly bool
 	Filename  string
@@ -154,6 +162,10 @@ func (s *Service) Download(ctx context.Context, principal Principal, request Dow
 			return Task{}, BadRequest("invalid audio URL")
 		}
 	}
+	sourceURL, err := normalizeSourceURL(request.SourceURL)
+	if err != nil {
+		return Task{}, err
+	}
 	if err := s.authorize(ctx, principal, "download"); err != nil {
 		return Task{}, err
 	}
@@ -165,7 +177,20 @@ func (s *Service) Download(ctx context.Context, principal Principal, request Dow
 		}
 		filename = BuildFilename(FilenameConfig{Author: request.Author, Title: request.Title, PostID: request.PostID, Platform: request.Platform, Ext: ext})
 	}
-	id, err := s.engine.Start(ctx, request.URL, engine.Config{Filename: filename, Concurrency: request.Concurrency, Headers: HeadersForCDN(request.URL), AudioURL: request.AudioURL, AudioOnly: request.AudioOnly, Format: request.Format}, principal.ClientIP)
+	// Free-space floors: guest 1GB, authenticated/api/telegram 5GB.
+	minDiskGB := 5
+	if principal.Guest {
+		minDiskGB = 1
+	}
+	id, err := s.engine.Start(ctx, request.URL, engine.Config{
+		Filename:       filename,
+		Concurrency:    request.Concurrency,
+		Headers:        HeadersForSource(sourceURL),
+		AudioURL:       request.AudioURL,
+		AudioOnly:      request.AudioOnly,
+		Format:         request.Format,
+		MinDiskSpaceGB: minDiskGB,
+	}, principal.ClientIP)
 	return Task{TaskID: id}, err
 }
 
@@ -173,14 +198,14 @@ func (s *Service) Merge(ctx context.Context, principal Principal, request MergeR
 	if request.VideoURL == "" || request.AudioURL == "" {
 		return Task{}, BadRequest("video URL and audio URL are required")
 	}
-	return s.Download(ctx, principal, DownloadRequest{URL: request.VideoURL, AudioURL: request.AudioURL, Filename: request.Filename, Format: request.Format})
+	return s.Download(ctx, principal, DownloadRequest{URL: request.VideoURL, AudioURL: request.AudioURL, SourceURL: request.SourceURL, Filename: request.Filename, Format: request.Format})
 }
 
 func (s *Service) Convert(ctx context.Context, principal Principal, request ConvertRequest) (Task, error) {
 	if strings.TrimSpace(request.Format) == "" {
 		return Task{}, BadRequest("format is required")
 	}
-	return s.Download(ctx, principal, DownloadRequest{URL: request.URL, Filename: request.Filename, Format: request.Format, AudioOnly: request.AudioOnly})
+	return s.Download(ctx, principal, DownloadRequest{URL: request.URL, SourceURL: request.SourceURL, Filename: request.Filename, Format: request.Format, AudioOnly: request.AudioOnly})
 }
 
 // Artifact is a completed engine task and its resolved local path.
@@ -246,16 +271,17 @@ func (s *Service) cachedMediaUsable(ctx context.Context, result *Result) bool {
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	probeOpts := ProbeOptsForSource(result.SourceURL)
 	for _, item := range result.Media {
 		if item.URL == "" {
 			return false
 		}
-		probe, err := Probe(probeCtx, s.browser, item.URL, ProbeOptsForURL(item.URL)...)
+		probe, err := Probe(probeCtx, s.browser, item.URL, probeOpts...)
 		if err != nil || (probe.StatusCode != 200 && probe.StatusCode != 206) {
 			return false
 		}
 		if item.AudioURL != "" {
-			probe, err = Probe(probeCtx, s.browser, item.AudioURL, ProbeOptsForURL(item.AudioURL)...)
+			probe, err = Probe(probeCtx, s.browser, item.AudioURL, probeOpts...)
 			if err != nil || (probe.StatusCode != 200 && probe.StatusCode != 206) {
 				return false
 			}
@@ -265,11 +291,12 @@ func (s *Service) cachedMediaUsable(ctx context.Context, result *Result) bool {
 }
 
 func (s *Service) enrichMedia(ctx context.Context, result *Result) {
+	probeOpts := ProbeOptsForSource(result.SourceURL)
 	for i := range result.Media {
 		item := &result.Media[i]
 		if s.browser != nil && item.FileSize <= 0 {
 			probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			probe, err := Probe(probeCtx, s.browser, item.URL, ProbeOptsForURL(item.URL)...)
+			probe, err := Probe(probeCtx, s.browser, item.URL, probeOpts...)
 			cancel()
 			if err == nil && probe.Size > 200 {
 				item.FileSize = probe.Size

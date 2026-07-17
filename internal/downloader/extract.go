@@ -10,6 +10,7 @@ import (
 	"hash/fnv"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -25,6 +26,9 @@ type Result struct {
 	Platform       string      `json:"platform"`
 	ContentType    string      `json:"type"`
 	ExtractProfile string      `json:"extract_profile"`
+	// SourceURL is the page URL the resolver extracted (e.g. facebook share link).
+	// Download/probe use it as outbound CDN Referer — no per-CDN host map.
+	SourceURL      string      `json:"source_url,omitempty"`
 	PostID         string      `json:"post_id,omitempty"`
 	AuthorID       string      `json:"author_id,omitempty"`
 	Title          string      `json:"title,omitempty"`
@@ -196,6 +200,10 @@ func (r *Registry) Extract(ctx context.Context, url string) (*Result, error) {
 		// Set extract profile if not already set by the extractor.
 		if result.ExtractProfile == "" {
 			result.ExtractProfile = ProfileNative
+		}
+		// Bind the page URL that was resolved so CDN fetches can passthrough it as Referer.
+		if strings.TrimSpace(result.SourceURL) == "" {
+			result.SourceURL = strings.TrimSpace(url)
 		}
 		return result, nil
 	case err := <-errCh:

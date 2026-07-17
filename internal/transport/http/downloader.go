@@ -9,6 +9,7 @@ import (
 
 	"fetchmoona/internal/accounts"
 	"fetchmoona/internal/downloader"
+	"fetchmoona/internal/downloader/engine"
 )
 
 type mediaHandler struct{ service *downloader.Service }
@@ -44,6 +45,7 @@ func (h *mediaHandler) download(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		URL         string `json:"url"`
 		AudioURL    string `json:"audio_url,omitempty"`
+		SourceURL   string `json:"source_url,omitempty"`
 		Filename    string `json:"filename,omitempty"`
 		Concurrency int    `json:"concurrency,omitempty"`
 		Author      string `json:"author,omitempty"`
@@ -56,7 +58,7 @@ func (h *mediaHandler) download(w http.ResponseWriter, r *http.Request) {
 		respondErr(r, w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return
 	}
-	task, err := h.service.Download(r.Context(), principalFromRequest(r), downloader.DownloadRequest{URL: body.URL, AudioURL: body.AudioURL, Filename: body.Filename, Concurrency: body.Concurrency, Author: body.Author, Title: body.Title, Platform: body.Platform, PostID: body.PostID, Ext: body.Ext})
+	task, err := h.service.Download(r.Context(), principalFromRequest(r), downloader.DownloadRequest{URL: body.URL, AudioURL: body.AudioURL, SourceURL: body.SourceURL, Filename: body.Filename, Concurrency: body.Concurrency, Author: body.Author, Title: body.Title, Platform: body.Platform, PostID: body.PostID, Ext: body.Ext})
 	if err != nil {
 		respondServiceError(r, w, err)
 		return
@@ -66,16 +68,17 @@ func (h *mediaHandler) download(w http.ResponseWriter, r *http.Request) {
 
 func (h *mediaHandler) merge(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		VideoURL string `json:"video_url"`
-		AudioURL string `json:"audio_url"`
-		Format   string `json:"format,omitempty"`
-		Filename string `json:"filename,omitempty"`
+		VideoURL  string `json:"video_url"`
+		AudioURL  string `json:"audio_url"`
+		SourceURL string `json:"source_url,omitempty"`
+		Format    string `json:"format,omitempty"`
+		Filename  string `json:"filename,omitempty"`
 	}
 	if json.NewDecoder(r.Body).Decode(&body) != nil {
 		respondErr(r, w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return
 	}
-	task, err := h.service.Merge(r.Context(), principalFromRequest(r), downloader.MergeRequest{VideoURL: body.VideoURL, AudioURL: body.AudioURL, Format: body.Format, Filename: body.Filename})
+	task, err := h.service.Merge(r.Context(), principalFromRequest(r), downloader.MergeRequest{VideoURL: body.VideoURL, AudioURL: body.AudioURL, SourceURL: body.SourceURL, Format: body.Format, Filename: body.Filename})
 	if err != nil {
 		respondServiceError(r, w, err)
 		return
@@ -86,6 +89,7 @@ func (h *mediaHandler) merge(w http.ResponseWriter, r *http.Request) {
 func (h *mediaHandler) convert(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		URL       string `json:"url"`
+		SourceURL string `json:"source_url,omitempty"`
 		Format    string `json:"format"`
 		AudioOnly bool   `json:"audio_only,omitempty"`
 		Filename  string `json:"filename,omitempty"`
@@ -94,7 +98,7 @@ func (h *mediaHandler) convert(w http.ResponseWriter, r *http.Request) {
 		respondErr(r, w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return
 	}
-	task, err := h.service.Convert(r.Context(), principalFromRequest(r), downloader.ConvertRequest{URL: body.URL, Format: body.Format, AudioOnly: body.AudioOnly, Filename: body.Filename})
+	task, err := h.service.Convert(r.Context(), principalFromRequest(r), downloader.ConvertRequest{URL: body.URL, SourceURL: body.SourceURL, Format: body.Format, AudioOnly: body.AudioOnly, Filename: body.Filename})
 	if err != nil {
 		respondServiceError(r, w, err)
 		return
@@ -143,6 +147,11 @@ func (h *mediaHandler) file(w http.ResponseWriter, r *http.Request) {
 func respondServiceError(r *http.Request, w http.ResponseWriter, err error) {
 	if errors.Is(err, accounts.ErrQuotaExceeded) {
 		respondErr(r, w, http.StatusTooManyRequests, "quota_exhausted", "daily quota exhausted")
+		return
+	}
+	var diskErr *engine.DiskSpaceError
+	if errors.As(err, &diskErr) {
+		respondErr(r, w, http.StatusInsufficientStorage, "insufficient_disk", diskErr.Error())
 		return
 	}
 	status, code := http.StatusInternalServerError, "internal_error"

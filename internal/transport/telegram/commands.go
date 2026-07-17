@@ -276,14 +276,15 @@ func (d *CommandDispatcher) downloadItem(ctx context.Context, actor Actor, princ
 		})
 	}
 	artifact, err := d.downloader.DownloadAndWait(ctx, principal, downloader.DownloadRequest{
-		URL:      item.URL,
-		AudioURL: item.AudioURL,
-		Filename: filename,
-		Author:   result.Author,
-		Title:    result.Title,
-		Platform: result.Platform,
-		PostID:   result.PostID,
-		Ext:      item.Ext,
+		URL:       item.URL,
+		AudioURL:  item.AudioURL,
+		SourceURL: result.SourceURL,
+		Filename:  filename,
+		Author:    result.Author,
+		Title:     result.Title,
+		Platform:  result.Platform,
+		PostID:    result.PostID,
+		Ext:       item.Ext,
 	})
 	if err != nil {
 		return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyDownloadFailed))

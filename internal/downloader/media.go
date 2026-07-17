@@ -934,39 +934,21 @@ func unhex(c byte) int {
 	}
 }
 
-// cdnReferer maps CDN host substrings to the Referer header required for access.
-// This is the single source of truth for platform-specific download/probe headers.
-var cdnReferer = []struct {
-	pattern string
-	referer string
-}{
-	{"pximg.net", "https://www.pixiv.net/"},
-	{"tiktokcdn", "https://www.tiktok.com/"},
-	{"tiktokv.", "https://www.tiktok.com/"},
-	{"fbcdn.net", "https://www.facebook.com/"},
-	{"fbvideo", "https://www.facebook.com/"},
-	{"cdninstagram.com", "https://www.instagram.com/"},
-	{"twimg.com", "https://x.com/"},
-	{"pinimg.com", "https://www.pinterest.com/"},
-}
-
-// HeadersForCDN returns platform-specific headers (primarily Referer) required
-// to download or probe a URL from a known CDN. Returns nil if no special headers
-// are needed. Used by both the download engine and the extract probe path.
-func HeadersForCDN(rawURL string) map[string]string {
-	lower := strings.ToLower(rawURL)
-	for _, entry := range cdnReferer {
-		if strings.Contains(lower, entry.pattern) {
-			return map[string]string{"Referer": entry.referer}
-		}
+// HeadersForSource builds outbound request headers from a resolver-owned page URL.
+// Example: extract https://web.facebook.com/share/r/... → media on fbcdn →
+// download uses Referer=<that page URL>. No per-CDN host map.
+// sourceURL must already be sanitized (see normalizeSourceURL); empty → no headers.
+func HeadersForSource(sourceURL string) map[string]string {
+	sourceURL = strings.TrimSpace(sourceURL)
+	if sourceURL == "" {
+		return nil
 	}
-	return nil
+	return map[string]string{"Referer": sourceURL}
 }
 
-// ProbeOptsForURL returns ProbeOptions with the appropriate Referer for a CDN URL.
-// Convenience wrapper so callers don't need to check HeadersForCDN + build opts manually.
-func ProbeOptsForURL(rawURL string) []ProbeOption {
-	headers := HeadersForCDN(rawURL)
+// ProbeOptsForSource returns ProbeOptions that set Referer from the extract page URL.
+func ProbeOptsForSource(sourceURL string) []ProbeOption {
+	headers := HeadersForSource(sourceURL)
 	if headers == nil {
 		return nil
 	}
@@ -975,4 +957,22 @@ func ProbeOptsForURL(rawURL string) []ProbeOption {
 		opts = append(opts, WithHeader(k, v))
 	}
 	return opts
+}
+
+// normalizeSourceURL filters client-supplied page context used as CDN Referer.
+// Empty is allowed (download proceeds without Referer). Non-empty must be a
+// valid remote https URL — never localhost/metadata, never free-form headers.
+func normalizeSourceURL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	if err := validateRemoteURL(raw); err != nil {
+		return "", BadRequest("invalid source_url")
+	}
+	// Reject obvious header-injection / multi-line payloads after URL validation.
+	if strings.ContainsAny(raw, "\r\n\x00") {
+		return "", BadRequest("invalid source_url")
+	}
+	return raw, nil
 }
