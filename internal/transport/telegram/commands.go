@@ -10,13 +10,16 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"fetchmoona/internal/downloader"
+	"fetchmoona/internal/downloader/engine"
 )
 
 const (
 	fallbackCallbackPrefix = "fallback:"
 	qualityCallbackPrefix  = "quality:"
+	mp3CallbackPrefix      = "mp3:"
 	menuHelpCallback       = "menu_help"
 	menuStatusCallback     = "menu_status"
 	menuLanguageIDCallback = "menu_language_id"
@@ -113,6 +116,8 @@ func (d *CommandDispatcher) dispatchCallback(ctx context.Context, callback Callb
 		prefix = fallbackCallbackPrefix
 	case strings.HasPrefix(callback.Data, qualityCallbackPrefix):
 		prefix = qualityCallbackPrefix
+	case strings.HasPrefix(callback.Data, mp3CallbackPrefix):
+		prefix = mp3CallbackPrefix
 	default:
 		return d.messenger.AnswerCallback(ctx, callback.ID, localized(actor.Locale, copyCallbackInvalid))
 	}
@@ -124,11 +129,18 @@ func (d *CommandDispatcher) dispatchCallback(ctx context.Context, callback Callb
 	if action.Fallback != nil {
 		return d.messenger.AnswerCallback(ctx, callback.ID, localized(actor.Locale, copyFallbackReady))
 	}
-	if action.Quality == nil {
+	if action.Quality == nil && action.Mp3 == nil {
 		return d.messenger.AnswerCallback(ctx, callback.ID, localized(actor.Locale, copyCallbackInvalid))
 	}
 
 	_ = d.messenger.AnswerCallback(ctx, callback.ID, localized(actor.Locale, copyProcessing))
+	if action.Mp3 != nil {
+		statusID, _ := d.messenger.SendMessageID(ctx, actor.ChatID, localized(actor.Locale, copyConverting))
+		if tooLarge, _ := d.convertAndSendMp3(ctx, actor, action.Mp3.URL, statusID); tooLarge {
+			_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyFileTooLarge))
+		}
+		return nil
+	}
 	statusID, _ := d.messenger.SendMessageID(ctx, actor.ChatID, localized(actor.Locale, copyDownloading))
 	// Fill quality into downloading text if possible.
 	if statusID > 0 {
@@ -329,44 +341,188 @@ func (d *CommandDispatcher) downloadItem(ctx context.Context, actor Actor, princ
 		SizeBytes:   info.Size(),
 		Path:        artifact.Path,
 	}
-	author := html.EscapeString(truncateRunes(result.Author, 180))
-	title := html.EscapeString(truncateRunes(result.Title, 780))
-	caption := fmt.Sprintf("<b>%s</b>\n%s", author, title)
+	caption := buildMediaCaption(result)
 
 	// Show sending status and presence before uploading to Telegram
 	_ = d.messenger.EditMessage(ctx, actor.ChatID, statusID, localized(actor.Locale, copyDownloading))
 	_ = d.messenger.SendChatAction(ctx, actor.ChatID, ChatActionUploadDocument)
 
-	// Build buttons: [alternative quality URL] [Origin URL] side by side
-	buttons := make([]URLButton, 0, 2)
-	if strings.HasPrefix(result.SourceURL, "http://") || strings.HasPrefix(result.SourceURL, "https://") {
-		// Find alternative quality for the first button
-		altLabel := ""
-		altURL := ""
-		if isSDQuality(item) {
-			altLabel = "𝗛𝗗"
-		} else {
-			altLabel = "𝗦𝗗"
-		}
-		for _, alt := range result.Media {
-			if alt.Quality != item.Quality && alt.URL != "" && alt.FileSize <= telegramDocumentLimit {
-				altURL = alt.URL
-				break
-			}
-		}
-		if altURL != "" {
-			buttons = append(buttons, URLButton{Text: altLabel, URL: altURL})
-		} else {
-			buttons = append(buttons, URLButton{Text: altLabel, URL: result.SourceURL})
-		}
-		buttons = append(buttons, URLButton{Text: localized(actor.Locale, copyOriginURL), URL: result.SourceURL})
-	}
-	err = d.messenger.SendMedia(ctx, actor.ChatID, MediaUpload{DocumentUpload: upload, Caption: caption, Video: strings.HasPrefix(upload.ContentType, "video/"), Buttons: buttons})
+	// Build inline keyboard:
+	//   Row 1: [🎧 Convert to MP3]            (callback)
+	//   Row 2: [SD/HD] [Origin URL]            (URL pair, side by side)
+	keyboard := d.mediaKeyboard(ctx, actor, result, item)
+	err = d.messenger.SendMedia(ctx, actor.ChatID, MediaUpload{
+		DocumentUpload: upload,
+		Caption:        caption,
+		Video:          strings.HasPrefix(upload.ContentType, "video/"),
+		KeyboardRows:   keyboard,
+	})
 	cleanupArtifact(artifact.Path)
 	if err != nil {
 		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copySendFileFailed))
 		return false, false
 	}
+	_ = d.messenger.DeleteMessage(ctx, actor.ChatID, statusID)
+	return false, true
+}
+
+// buildMediaCaption returns the caption shown under the delivered media.
+// Author/profile text is intentionally dropped — only the post title remains.
+// Instagram captions use <expandable_blockquote> so a long caption is collapsed
+// by default instead of pushing the inline keyboard out of view.
+func buildMediaCaption(result *downloader.Result) string {
+	title := html.EscapeString(strings.TrimSpace(result.Title))
+	if title == "" {
+		return ""
+	}
+	if strings.EqualFold(strings.TrimSpace(result.Platform), "instagram") {
+		return fmt.Sprintf("<expandable_blockquote>%s</expandable_blockquote>", title)
+	}
+	return title
+}
+
+// mediaKeyboard returns the rows for the inline keyboard attached to a
+// delivered media message. The first row always holds the MP3 callback
+// button; the second row pairs the alternative-quality URL with the
+// Origin URL.
+func (d *CommandDispatcher) mediaKeyboard(ctx context.Context, actor Actor, result *downloader.Result, item downloader.MediaItem) [][]InlineButton {
+	rows := make([][]InlineButton, 0, 2)
+
+	// Row 1: Convert to MP3 callback (only if the source likely carries audio)
+	if token, err := d.callbacks.Issue(ctx, actor.TelegramUserID, CallbackAction{Mp3: &Mp3Action{URL: result.SourceURL}}); err == nil && token != "" {
+		rows = append(rows, []InlineButton{
+			{Text: localized(actor.Locale, copyMenuConvert), CallbackData: mp3CallbackPrefix + token},
+		})
+	}
+
+	// Row 2: alternative-quality URL + Origin URL, side by side
+	if strings.HasPrefix(result.SourceURL, "http://") || strings.HasPrefix(result.SourceURL, "https://") {
+		altLabel, altURL := d.alternativeQualityButton(result, item)
+		row := []InlineButton{
+			{Text: altLabel, URL: altURL},
+			{Text: localized(actor.Locale, copyOriginURL), URL: result.SourceURL},
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+func (d *CommandDispatcher) alternativeQualityButton(result *downloader.Result, item downloader.MediaItem) (string, string) {
+	altLabel := "𝗦𝗗"
+	if isSDQuality(item) {
+		altLabel = "𝗛𝗗"
+	}
+	for _, alt := range result.Media {
+		if alt.Quality != item.Quality && alt.URL != "" && alt.FileSize <= telegramDocumentLimit {
+			return altLabel, alt.URL
+		}
+	}
+	return altLabel, result.SourceURL
+}
+
+// waitForTask polls the downloader service until the task finishes.
+func waitForTask(ctx context.Context, s *downloader.Service, taskID string) (downloader.Artifact, error) {
+	ticker := time.NewTicker(150 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		task, found := s.Status(taskID)
+		if !found {
+			return downloader.Artifact{}, fmt.Errorf("downloader: task disappeared")
+		}
+		switch task.Status {
+		case engine.StatusCompleted:
+			if task.OutputPath == "" {
+				return downloader.Artifact{}, fmt.Errorf("downloader: completed task has no output")
+			}
+			return downloader.Artifact{Task: task, Path: s.ResolvePath(task.OutputPath)}, nil
+		case engine.StatusFailed, engine.StatusCancelled:
+			return downloader.Artifact{}, fmt.Errorf("downloader: task %s: %s", task.Status, task.Error)
+		}
+		select {
+		case <-ctx.Done():
+			return downloader.Artifact{}, ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+// convertAndSendMp3 fetches the original post, picks the best media item,
+// and converts it to MP3 via the downloader Convert service.
+func (d *CommandDispatcher) convertAndSendMp3(ctx context.Context, actor Actor, sourceURL string, statusID int64) (tooLarge, delivered bool) {
+	if statusID > 0 {
+		_ = d.messenger.EditMessage(ctx, actor.ChatID, statusID, localized(actor.Locale, copyConverting))
+	}
+	account, _, err := d.accounts.Status(ctx, actor)
+	if err != nil {
+		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyDownloadFailed))
+		return false, false
+	}
+	principal := downloaderPrincipal(account, actor)
+	result, err := d.downloader.Extract(ctx, principal, downloader.ExtractRequest{URL: sourceURL})
+	if err != nil || result == nil || len(result.Media) == 0 {
+		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyExtractFailed))
+		return false, false
+	}
+	candidates := automaticQualityCandidates(result.Media)
+	if len(candidates) == 0 {
+		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyNoAudio))
+		return false, false
+	}
+	item := candidates[0]
+	filename := downloader.BuildFilename(downloader.FilenameConfig{
+		Author:   result.Author,
+		Title:    result.Title,
+		PostID:   result.PostID,
+		Platform: result.Platform,
+		Ext:      "mp3",
+	})
+	task, err := d.downloader.Convert(ctx, principal, downloader.ConvertRequest{
+		URL:       item.URL,
+		SourceURL: result.SourceURL,
+		Format:    "mp3",
+		AudioOnly: true,
+		Filename:  filename,
+	})
+	if err != nil {
+		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyConvertFailed))
+		return false, false
+	}
+	artifact, err := waitForTask(ctx, d.downloader, task.TaskID)
+	if err != nil {
+		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyConvertFailed))
+		return false, false
+	}
+	info, err := os.Lstat(artifact.Path)
+	if err != nil || !info.Mode().IsRegular() {
+		cleanupArtifact(artifact.Path)
+		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyConvertFailed))
+		return false, false
+	}
+	if info.Size() > telegramDocumentLimit {
+		cleanupArtifact(artifact.Path)
+		return true, false
+	}
+	_ = d.messenger.SendChatAction(ctx, actor.ChatID, ChatActionUploadVoice)
+	upload := DocumentUpload{
+		Filename:    downloader.SafeFilename(filepath.Base(artifact.Path)),
+		ContentType: "audio/mpeg",
+		SizeBytes:   info.Size(),
+		Path:        artifact.Path,
+	}
+	caption := buildMediaCaption(result)
+	if err := d.messenger.SendMedia(ctx, actor.ChatID, MediaUpload{
+		DocumentUpload: upload,
+		Caption:        caption,
+		Video:          false,
+		Buttons: []URLButton{
+			{Text: localized(actor.Locale, copyOriginURL), URL: result.SourceURL},
+		},
+	}); err != nil {
+		cleanupArtifact(artifact.Path)
+		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copySendFileFailed))
+		return false, false
+	}
+	cleanupArtifact(artifact.Path)
 	_ = d.messenger.DeleteMessage(ctx, actor.ChatID, statusID)
 	return false, true
 }

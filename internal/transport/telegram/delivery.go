@@ -60,6 +60,10 @@ const (
 	copyOpenDownaria
 	copyDownloading
 	copyDownloadComplete
+	copyConverting
+	copyConvertFailed
+	copyMenuConvert
+	copyNoAudio
 )
 
 func localized(locale Locale, key copyKey) string {
@@ -227,6 +231,26 @@ func localized(locale Locale, key copyKey) string {
 			return "✅ Download selesai"
 		}
 		return "✅ Download complete"
+	case copyConverting:
+		if id {
+			return "🎧 Mengkonversi ke MP3..."
+		}
+		return "🎧 Converting to MP3..."
+	case copyConvertFailed:
+		if id {
+			return "❌ Gagal mengkonversi ke MP3. Coba lagi nanti."
+		}
+		return "❌ Could not convert to MP3. Please try again."
+	case copyMenuConvert:
+		if id {
+			return "🎧 Konversi ke MP3"
+		}
+		return "🎧 Convert to MP3"
+	case copyNoAudio:
+		if id {
+			return "❌ Media ini tidak memiliki trek audio untuk dikonversi."
+		}
+		return "❌ This media has no audio track to convert."
 	default:
 		return ""
 	}

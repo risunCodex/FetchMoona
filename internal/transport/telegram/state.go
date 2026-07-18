@@ -76,6 +76,19 @@ type MediaUpload struct {
 	// CallbackButtons are rendered in the same inline keyboard as Buttons,
 	// grouped into rows of up to 2 buttons per row.
 	CallbackButtons []CallbackButton
+
+	// KeyboardRows, when non-empty, overrides the default 2-per-row grouping
+	// so callers can pin the first button on its own row (e.g. Convert to MP3)
+	// while the rest still flow side by side.
+	KeyboardRows [][]InlineButton
+}
+
+// InlineButton is either a URL button (URL != "") or a callback button
+// (CallbackData != ""). Exactly one must be set.
+type InlineButton struct {
+	Text         string
+	URL          string
+	CallbackData string
 }
 
 // CallbackButton is an opaque inline callback. CallbackData is a short token,
@@ -501,6 +514,7 @@ var (
 type CallbackAction struct {
 	Fallback *FallbackAction
 	Quality  *QualityAction
+	Mp3      *Mp3Action
 }
 
 // FallbackAction carries only a core-owned delivery reference, never a CDN URL.
@@ -515,6 +529,12 @@ type FallbackAction struct {
 type QualityAction struct {
 	URL     string
 	Quality string
+}
+
+// Mp3Action triggers a server-side conversion of the original post URL to
+// audio and delivers the resulting MP3 through Telegram.
+type Mp3Action struct {
+	URL string
 }
 
 // CallbackStore must atomically consume a token for its owner. Production

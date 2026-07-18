@@ -1,0 +1,81 @@
+package telegram
+
+import (
+	"strings"
+	"testing"
+
+	"fetchmoona/internal/downloader"
+)
+
+// TestBuildMediaCaptionDropsAuthor guards the redesign requirement: media
+// captions must NOT include the user/profile name. Only the post title stays,
+// and Instagram captions get wrapped in expandable_blockquote so long text
+// collapses by default.
+func TestBuildMediaCaptionDropsAuthor(t *testing.T) {
+	cases := []struct {
+		name     string
+		result   *downloader.Result
+		contains []string
+		excludes []string
+	}{
+		{
+			name: "instagram uses expandable blockquote",
+			result: &downloader.Result{
+				Platform: "instagram",
+				Author:   "@arianagrande",
+				Title:    "Here is the caption that you want it",
+			},
+			contains: []string{"<expandable_blockquote>", "Here is the caption that you want it"},
+			excludes: []string{"@arianagrande", "Ariana", "<b>"},
+		},
+		{
+			name: "youtube keeps plain title without author",
+			result: &downloader.Result{
+				Platform: "youtube",
+				Author:   "ChannelName",
+				Title:    "How to do X",
+			},
+			contains: []string{"How to do X"},
+			excludes: []string{"ChannelName", "<b>", "<expandable_blockquote>"},
+		},
+		{
+			name:     "empty title returns empty caption",
+			result:   &downloader.Result{Platform: "instagram", Author: "@x", Title: ""},
+			contains: []string{},
+			excludes: []string{"@x", "<b>", "<expandable_blockquote>"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := buildMediaCaption(tc.result)
+			for _, want := range tc.contains {
+				if !strings.Contains(out, want) {
+					t.Errorf("caption missing %q: %q", want, out)
+				}
+			}
+			for _, banned := range tc.excludes {
+				if strings.Contains(out, banned) {
+					t.Errorf("caption must not contain %q: %q", banned, out)
+				}
+			}
+		})
+	}
+}
+
+// TestLocalizedMp3Copy guards the new copy added for the MP3 callback flow.
+func TestLocalizedMp3Copy(t *testing.T) {
+	keys := []copyKey{copyConverting, copyConvertFailed, copyMenuConvert, copyNoAudio}
+	for _, key := range keys {
+		id := localized(LocaleIndonesian, key)
+		en := localized(LocaleEnglish, key)
+		if id == "" || en == "" || id == en {
+			t.Errorf("MP3 copy key %d missing or identical across locales: id=%q en=%q", key, id, en)
+		}
+	}
+	if !strings.Contains(localized(LocaleIndonesian, copyMenuConvert), "MP3") {
+		t.Errorf("Convert button label must mention MP3 in Indonesian")
+	}
+	if !strings.Contains(localized(LocaleEnglish, copyMenuConvert), "MP3") {
+		t.Errorf("Convert button label must mention MP3 in English")
+	}
+}

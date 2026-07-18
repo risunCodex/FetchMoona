@@ -223,24 +223,43 @@ func (c *Client) SendMedia(ctx context.Context, chatID int64, upload MediaUpload
 			_ = writer.WriteField("caption", upload.Caption)
 			_ = writer.WriteField("parse_mode", "HTML")
 		}
-		if len(upload.Buttons) > 0 || len(upload.CallbackButtons) > 0 {
-			allButtons := make([]map[string]string, 0, len(upload.Buttons)+len(upload.CallbackButtons))
-			for _, b := range upload.Buttons {
-				allButtons = append(allButtons, map[string]string{"text": b.Text, "url": b.URL})
-			}
-			for _, b := range upload.CallbackButtons {
-				allButtons = append(allButtons, map[string]string{"text": b.Text, "callback_data": b.CallbackData})
-			}
-			// Group into rows of up to 2 buttons per row.
-			rows := make([][]map[string]string, 0, (len(allButtons)+1)/2)
-			for i := 0; i < len(allButtons); i += 2 {
-				end := i + 2
-				if end > len(allButtons) {
-					end = len(allButtons)
+		if len(upload.Buttons) > 0 || len(upload.CallbackButtons) > 0 || len(upload.KeyboardRows) > 0 {
+			rows := upload.KeyboardRows
+			if len(rows) == 0 {
+				allButtons := make([]map[string]string, 0, len(upload.Buttons)+len(upload.CallbackButtons))
+				for _, b := range upload.Buttons {
+					allButtons = append(allButtons, map[string]string{"text": b.Text, "url": b.URL})
 				}
-				rows = append(rows, allButtons[i:end])
+				for _, b := range upload.CallbackButtons {
+					allButtons = append(allButtons, map[string]string{"text": b.Text, "callback_data": b.CallbackData})
+				}
+				// Group into rows of up to 2 buttons per row.
+				rows = make([][]InlineButton, 0, (len(allButtons)+1)/2)
+				for i := 0; i < len(allButtons); i += 2 {
+					end := i + 2
+					if end > len(allButtons) {
+						end = len(allButtons)
+					}
+					bucket := make([]InlineButton, 0, end-i)
+					for _, raw := range allButtons[i:end] {
+						bucket = append(bucket, InlineButton{Text: raw["text"], URL: raw["url"], CallbackData: raw["callback_data"]})
+					}
+					rows = append(rows, bucket)
+				}
 			}
-			markup, marshalErr := json.Marshal(map[string]any{"inline_keyboard": rows})
+			encoded := make([][]map[string]string, len(rows))
+			for i, row := range rows {
+				encoded[i] = make([]map[string]string, 0, len(row))
+				for _, b := range row {
+					switch {
+					case b.URL != "":
+						encoded[i] = append(encoded[i], map[string]string{"text": b.Text, "url": b.URL})
+					case b.CallbackData != "":
+						encoded[i] = append(encoded[i], map[string]string{"text": b.Text, "callback_data": b.CallbackData})
+					}
+				}
+			}
+			markup, marshalErr := json.Marshal(map[string]any{"inline_keyboard": encoded})
 			if marshalErr != nil {
 				writeErr <- marshalErr
 				_ = writerPipe.CloseWithError(marshalErr)
