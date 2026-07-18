@@ -76,9 +76,11 @@ func (d *CommandDispatcher) dispatchMessage(ctx context.Context, message Message
 	case "/unlink":
 		return d.unlinkAccount(ctx, actor)
 	case "/dl":
+		actor.MessageID = message.MessageID
 		return d.download(ctx, actor, argument)
 	default:
 		if url := firstURL(message.Text); url != "" {
+			actor.MessageID = message.MessageID
 			return d.download(ctx, actor, url)
 		}
 		return d.sendDefaultMenu(ctx, actor)
@@ -139,36 +141,21 @@ func (d *CommandDispatcher) dispatchCallback(ctx context.Context, callback Callb
 		return nil
 	}
 	principal := downloaderPrincipal(account, actor)
-	// Download directly — action.Quality.URL is the alternative quality media URL
-	filename := downloader.BuildFilename(downloader.FilenameConfig{
-		Ext: filepath.Ext(action.Quality.URL),
-	})
-	if filename == "" {
-		filename = "media" + downloader.ExtOrDefault(action.Quality.URL, "mp4")
-	}
-	artifact, err := d.downloader.DownloadAndWait(ctx, principal, downloader.DownloadRequest{
-		URL:      action.Quality.URL,
-		Filename: filename,
-	})
-	if err != nil {
-		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyDownloadFailed))
+	result, err := d.downloader.Extract(ctx, principal, downloader.ExtractRequest{URL: action.Quality.URL})
+	if err != nil || result == nil {
+		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyExtractFailed))
 		return nil
 	}
-	info, err := os.Lstat(artifact.Path)
-	if err != nil || !info.Mode().IsRegular() {
-		cleanupArtifact(artifact.Path)
-		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyDownloadFailed))
-		return nil
+	for _, item := range result.Media {
+		if item.Quality == action.Quality.Quality {
+			tooLarge, _ := d.downloadItem(ctx, actor, principal, result, item, statusID)
+			if tooLarge {
+				_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyFileTooLarge))
+			}
+			return nil
+		}
 	}
-	if err := d.messenger.SendDocument(ctx, actor.ChatID, DocumentUpload{
-		Filename:    downloader.SafeFilename(filepath.Base(artifact.Path)),
-		ContentType: downloader.MIMEFromExt(filepath.Ext(artifact.Path), "application/octet-stream"),
-		SizeBytes:   info.Size(),
-		Path:        artifact.Path,
-	}); err != nil {
-		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copySendFileFailed))
-	}
-	cleanupArtifact(artifact.Path)
+	_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyNoFormats))
 	return nil
 }
 
@@ -286,6 +273,8 @@ func (d *CommandDispatcher) download(ctx context.Context, actor Actor, rawURL st
 	if deliveredItem == nil {
 		return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyFileTooLarge))
 	}
+	// Delete the user's original URL message
+	_ = d.messenger.DeleteMessage(ctx, actor.ChatID, actor.MessageID)
 	return nil
 }
 
@@ -344,47 +333,31 @@ func (d *CommandDispatcher) downloadItem(ctx context.Context, actor Actor, princ
 	title := html.EscapeString(truncateRunes(result.Title, 780))
 	caption := fmt.Sprintf("<b>%s</b>\n%s", author, title)
 
-	// Find alternative quality for callback button
-	altLabel := ""
-	if isSDQuality(item) {
-		altLabel = "𝗛𝗗"
-	} else {
-		altLabel = "𝗦𝗗"
-	}
-	var altCallbackToken string
-	for _, alt := range result.Media {
-		if alt.Quality != item.Quality && alt.URL != "" && alt.FileSize <= telegramDocumentLimit {
-			token, err := d.callbacks.Issue(ctx, actor.TelegramUserID, CallbackAction{
-				Quality: &QualityAction{
-					URL:     alt.URL,
-					Quality: alt.Quality,
-				},
-			})
-			if err == nil {
-				altCallbackToken = qualityCallbackPrefix + token
-			}
-			break
-		}
-	}
-
-	mediaUpload := MediaUpload{
-		DocumentUpload: upload,
-		Caption:        caption,
-		Video:          strings.HasPrefix(upload.ContentType, "video/"),
-	}
-	if altCallbackToken != "" {
-		mediaUpload.CallbackButtons = []CallbackButton{{
-			Text:         altLabel,
-			CallbackData: altCallbackToken,
-		}}
-	}
+	// Build buttons: [alternative quality URL] [Origin URL] side by side
+	buttons := make([]URLButton, 0, 2)
 	if strings.HasPrefix(result.SourceURL, "http://") || strings.HasPrefix(result.SourceURL, "https://") {
-		mediaUpload.Buttons = []URLButton{{
-			Text: localized(actor.Locale, copyOriginURL),
-			URL:  result.SourceURL,
-		}}
+		// Find alternative quality for the first button
+		altLabel := ""
+		altURL := ""
+		if isSDQuality(item) {
+			altLabel = "𝗛𝗗"
+		} else {
+			altLabel = "𝗦𝗗"
+		}
+		for _, alt := range result.Media {
+			if alt.Quality != item.Quality && alt.URL != "" && alt.FileSize <= telegramDocumentLimit {
+				altURL = alt.URL
+				break
+			}
+		}
+		if altURL != "" {
+			buttons = append(buttons, URLButton{Text: altLabel, URL: altURL})
+		} else {
+			buttons = append(buttons, URLButton{Text: altLabel, URL: result.SourceURL})
+		}
+		buttons = append(buttons, URLButton{Text: localized(actor.Locale, copyOriginURL), URL: result.SourceURL})
 	}
-	err = d.messenger.SendMedia(ctx, actor.ChatID, mediaUpload)
+	err = d.messenger.SendMedia(ctx, actor.ChatID, MediaUpload{DocumentUpload: upload, Caption: caption, Video: strings.HasPrefix(upload.ContentType, "video/"), Buttons: buttons})
 	cleanupArtifact(artifact.Path)
 	if err != nil {
 		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copySendFileFailed))

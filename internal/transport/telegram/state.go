@@ -26,6 +26,7 @@ type Actor struct {
 	TelegramUserID int64
 	ChatID         int64
 	Locale         Locale
+	MessageID      int64 // original user message ID, set for reply quoting
 }
 
 // Account is the opaque account identity established by the account domain.
