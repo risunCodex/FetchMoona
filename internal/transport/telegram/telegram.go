@@ -743,19 +743,19 @@ func (r *Runtime) Handler() (http.Handler, error) {
 func commandsForLocale(locale Locale) []BotCommand {
 	menus := map[Locale][]BotCommand{
 		LocaleIndonesian: {
-			{Command: "start", Description: "Mulai bot"},
-			{Command: "help", Description: "Tampilkan bantuan"},
-			{Command: "status", Description: "Cek akun dan kuota"},
-			{Command: "link", Description: "Hubungkan akun DownAria"},
-			{Command: "unlink", Description: "Lepas akun DownAria"},
+			{Command: "start", Description: "Mulai DownAria Bot"},
+			{Command: "help", Description: "Daftar perintah & cara pakai"},
+			{Command: "status", Description: "Cek plan & sisa kuota (reset 6 jam)"},
+			{Command: "link", Description: "Hubungkan akun (naikkan kuota ke 50)"},
+			{Command: "unlink", Description: "Lepas akun & kembali ke kuota tamu"},
 			{Command: "dl", Description: "Unduh media dari URL"},
 		},
 		LocaleEnglish: {
-			{Command: "start", Description: "Start the bot"},
-			{Command: "help", Description: "Show help"},
-			{Command: "status", Description: "Check account and quota"},
-			{Command: "link", Description: "Link a DownAria account"},
-			{Command: "unlink", Description: "Unlink the DownAria account"},
+			{Command: "start", Description: "Start DownAria Bot"},
+			{Command: "help", Description: "Show commands & how to use"},
+			{Command: "status", Description: "Check plan & remaining quota (6h reset)"},
+			{Command: "link", Description: "Link account (boost quota to 50)"},
+			{Command: "unlink", Description: "Unlink account & return to guest quota"},
 			{Command: "dl", Description: "Download media from a URL"},
 		},
 	}
@@ -763,6 +763,12 @@ func commandsForLocale(locale Locale) []BotCommand {
 }
 
 func registerCommandMenus(ctx context.Context, api TelegramAPI) error {
+	// Set default (no-language) commands first so every client locale gets a
+	// menu immediately on first contact, before any language-specific scope
+	// is resolved.
+	if err := api.SetCommands(ctx, "", commandsForLocale(LocaleIndonesian)); err != nil {
+		return fmt.Errorf("telegram: register default command menu: %w", err)
+	}
 	for _, locale := range []Locale{LocaleIndonesian, LocaleEnglish} {
 		if err := api.SetCommands(ctx, string(locale), commandsForLocale(locale)); err != nil {
 			return fmt.Errorf("telegram: register %s command menu: %w", locale, err)
