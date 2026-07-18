@@ -242,9 +242,9 @@ func (d *CommandDispatcher) download(ctx context.Context, actor Actor, rawURL st
 	statusID, _ := d.messenger.SendMessageID(ctx, actor.ChatID, localized(actor.Locale, copyExtracting))
 	_ = d.messenger.EditMessage(ctx, actor.ChatID, statusID, progressText(localized(actor.Locale, copyExtractingSource), 2, 8))
 
-	account, _, err := d.accounts.ReserveLink(ctx, actor)
+	account, quota, err := d.accounts.ReserveLink(ctx, actor)
 	if errors.Is(err, ErrQuotaExceeded) {
-		return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyQuotaExceeded))
+		return d.editOrSend(ctx, actor, statusID, quotaExceededMessage(actor.Locale, quota.ResetAt))
 	}
 	if err != nil {
 		return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyServerBusy))

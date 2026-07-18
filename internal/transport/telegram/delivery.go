@@ -296,6 +296,46 @@ func formatReset(t time.Time) string {
 	return t.UTC().Format("15:04 UTC")
 }
 
+// quotaExceededMessage returns the friendly quota-reached reply with a
+// human-readable countdown to the next reset window. The resetAt value comes
+// from the failed ReserveLink call so the user always sees exactly when
+// their allowance comes back.
+func quotaExceededMessage(locale Locale, resetAt time.Time) string {
+	id := locale == LocaleIndonesian
+	countdown := formatCountdown(time.Until(resetAt))
+	if countdown == "" {
+		countdown = "-"
+	}
+	if id {
+		return fmt.Sprintf(
+			"❌ Kuota Habis\n\nKamu sudah menggunakan seluruh kuota untuk sesi ini.\n⏰ Kuota akan reset dalam %s.\n\n📈 Dapatkan lebih banyak kuota:\n• /link — hubungkan akun DownAria\n• Premium — upgrade di downaria.web.id\n\n📊 Gunakan /status untuk melihat detail.",
+			countdown,
+		)
+	}
+	return fmt.Sprintf(
+		"❌ Quota Reached\n\nYou have used all available downloads for this window.\n⏰ Allowance quota will reset in %s.\n\n📈 Get more quota:\n• /link — link your DownAria account\n• Premium — upgrade at downaria.web.id\n\n📊 Use /status for details.",
+		countdown,
+	)
+}
+
+// formatCountdown renders a duration as "Xh Ym" or "Ym" or "Xs".
+func formatCountdown(d time.Duration) string {
+	if d <= 0 {
+		return ""
+	}
+	total := int(d.Round(time.Minute).Minutes())
+	hours := total / 60
+	minutes := total % 60
+	switch {
+	case hours > 0 && minutes > 0:
+		return fmt.Sprintf("%dh %dm", hours, minutes)
+	case hours > 0:
+		return fmt.Sprintf("%dh", hours)
+	default:
+		return fmt.Sprintf("%dm", minutes)
+	}
+}
+
 func qualityButtonLabel(quality string, sizeBytes int64) string {
 	label := strings.TrimSpace(quality)
 	if label == "" {

@@ -257,7 +257,9 @@ func (a *AccountQuotaAdapter) ReserveLink(ctx context.Context, actor Actor) (Acc
 		if errors.Is(err, accounts.ErrTelegramIdentityNotFound) || errors.Is(err, accounts.ErrTelegramUnlinked) {
 			return a.reserveGuest(ctx, actor.TelegramUserID)
 		}
-		return Account{}, Quota{}, mapAccountError(err)
+		// Preserve ResetAt so the caller can show a human-friendly countdown
+		// even when the charge was rejected.
+		return Account{}, quotaFromConsume(result), mapAccountError(err)
 	}
 	return telegramAccount(account), quotaFromConsume(result), nil
 }

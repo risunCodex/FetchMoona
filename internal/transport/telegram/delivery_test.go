@@ -186,3 +186,49 @@ func TestLocaleForDefaultsToIndonesianForIdCode(t *testing.T) {
 		}
 	}
 }
+
+// TestQuotaExceededMessageIncludesCountdown guards the requirement that the
+// quota-exceeded reply shows a human-readable countdown to the next reset
+// window in both locales, plus the /link and Premium CTAs.
+func TestQuotaExceededMessageIncludesCountdown(t *testing.T) {
+	reset := time.Now().Add(3*time.Hour + 45*time.Minute)
+	id := quotaExceededMessage(LocaleIndonesian, reset)
+	en := quotaExceededMessage(LocaleEnglish, reset)
+	if id == en {
+		t.Fatalf("quota-exceeded message identical across locales: %q", id)
+	}
+	for _, snippet := range []string{"/link", "Premium", "3h 45m"} {
+		if !strings.Contains(id, snippet) {
+			t.Errorf("ID quota message missing %q: %q", snippet, id)
+		}
+	}
+	for _, snippet := range []string{"/link", "Premium", "3h 45m"} {
+		if !strings.Contains(en, snippet) {
+			t.Errorf("EN quota message missing %q: %q", snippet, en)
+		}
+	}
+	if !strings.Contains(id, "reset dalam") {
+		t.Errorf("ID message must use Indonesian phrasing for reset countdown: %q", id)
+	}
+	if !strings.Contains(en, "will reset in") {
+		t.Errorf("EN message must use English phrasing for reset countdown: %q", en)
+	}
+}
+
+// TestFormatCountdown exercises the helper that renders the countdown in the
+// quota-exceeded reply, ensuring it picks the right unit shape.
+func TestFormatCountdown(t *testing.T) {
+	cases := map[time.Duration]string{
+		0:               "",
+		-1 * time.Minute: "",
+		45 * time.Minute: "45m",
+		3*time.Hour + 45*time.Minute: "3h 45m",
+		2 * time.Hour: "2h",
+		90 * time.Minute: "1h 30m",
+	}
+	for d, want := range cases {
+		if got := formatCountdown(d); got != want {
+			t.Errorf("formatCountdown(%v) = %q, want %q", d, got, want)
+		}
+	}
+}
