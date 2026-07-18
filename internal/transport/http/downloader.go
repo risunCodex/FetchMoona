@@ -160,6 +160,11 @@ func respondServiceError(r *http.Request, w http.ResponseWriter, err error) {
 		respondErr(r, w, http.StatusTooManyRequests, "too_many_concurrent", "Too many concurrent downloads. Please wait and try again.")
 		return
 	}
+	// Failed to check available disk space (syscall error, not DiskSpaceError).
+	if strings.Contains(err.Error(), "failed to check disk space") {
+		respondErr(r, w, http.StatusInsufficientStorage, "disk_check_failed", "Unable to verify available disk space.")
+		return
+	}
 	status, code := http.StatusInternalServerError, "internal_error"
 	if e, ok := err.(*downloader.ExtractError); ok {
 		code = string(e.Kind)

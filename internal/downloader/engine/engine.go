@@ -874,6 +874,14 @@ func (e *Engine) Start(ctx context.Context, url string, override Config, clientI
 		}
 	}
 
+	// Ensure the output directory exists so checkDiskSpace can stat it.
+	if err := os.MkdirAll(cfg.OutputDir, 0o755); err != nil {
+		if clientIP != "" {
+			e.releaseIPSlot(clientIP)
+		}
+		return "", fmt.Errorf("create output dir: %w", err)
+	}
+
 	// Role/global free-space floor: prefer override (via mergeConfig), else engine default.
 	minGB := cfg.MinDiskSpaceGB
 	if minGB <= 0 {
