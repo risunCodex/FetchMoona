@@ -240,7 +240,32 @@ Console issues per-user keys managed under `/v1/web/account/keys*`. Clients send
 
 ### Account and quota boundary
 
-Accounts, quotas, Telegram linking, and media operations share one UTC daily allowance. Usage channels are `web`, `api`, and `telegram` for attribution only.
+Accounts, quotas, Telegram linking, and media operations share one **6-hour rolling quota window** from first use (not UTC midnight). Usage channels are `web`, `api`, and `telegram` for attribution, and each channel carries its own counter.
+
+#### Quota matrix
+
+| State | Web | Telegram | Storage |
+|---|---|---|---|
+| Guest (anon web) | 12 | — | `guest_usage` (Postgres) |
+| Telegram unlinked | — | 30 | Redis (`fetchmoona:telegram:guest-quota:<id>`, 6h TTL) |
+| Free | 30 | 50 (if linked) | `user_usage` (Postgres) |
+| Premium | 1000 | 1000 | `user_usage` |
+| Max | 5000 | 5000 | `user_usage` |
+
+`user_usage` schema:
+
+```sql
+CREATE TABLE user_usage (
+    user_id       UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    web_used      INTEGER NOT NULL DEFAULT 0 CHECK (web_used >= 0),
+    telegram_used INTEGER NOT NULL DEFAULT 0 CHECK (telegram_used >= 0),
+    api_used      INTEGER NOT NULL DEFAULT 0 CHECK (api_used >= 0),
+    window_start  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+```
+
+Channels are independent: a free user who burns all 30 web downloads still has the full Telegram quota (when linked) and vice versa. The window expires automatically when `window_start + 6h <= now()`; the UPSERT inside `consumeTx` resets the affected counter without an extra cron.
 
 ## Account platform and Telegram deployment
 
@@ -252,6 +277,18 @@ Telegram is integrated into the main API server. When `TELEGRAM_BOT_TOKEN` is se
 - **Development (`APP_ENV=development`)**: Long polling mode, no webhook. Uses in-memory callback/guest stores.
 
 The Telegram webhook handler is mounted on `/webhook/telegram` on the primary API server (port 8080). It has its own trust boundary with secret-token validation and body limits, independent of HMAC/CORS/general browser rate limiting. The bot calls the shared Go extraction/download core directly; it never calls FetchMoona's public HTTP API or exposes source/CDN URLs, task paths, keys, cookies, HMAC data, or raw telemetry secrets.
+
+The Telegram runtime is built on [`gopkg.in/telebot.v4`](https://gopkg.in/telebot.v4) v4.0.0-beta.10. The `Client` struct wraps `*telebot.Bot`, replacing the prior hand-rolled multipart/raw-HTTP path. Update types (`Update`, `Message`, `CallbackQuery`, `Chat`, `User`) live alongside the library types but never leak to the dispatcher.
+
+**Menu auto-sync on deploy**: `Runtime.SyncCommandMenu(ctx)` is called from `server.go` `newTelegram` after the runtime is built. Each startup re-pushes the command menu in the default scope plus `id` and `en` locales, so deploys always refresh the bot menu without manual intervention. A `setMyCommands` failure must never block the webhook.
+
+**Media presentation**:
+- Captions drop the author/profile line by design. Instagram captions wrap in `<expandable_blockquote>` so long text collapses by default instead of pushing the inline keyboard off-screen.
+- Inline keyboard after media delivery uses a 1 / 2-3 grid:
+  - **Row 1**: `🎧 Convert to MP3` (callback, server-side ffmpeg convert)
+  - **Row 2**: alternative-quality URL button (`𝗛𝗗` or `𝗦𝗗`) side-by-side with `Origin URL`
+- Quota-exceeded reply embeds a human-readable countdown to the next reset window (`3h 45m`).
+- Bot copy is bilingual (`id` + `en`); friendly multi-line for status/error/help; single-line for progress. See [`docs/bot-breakdown.md`](docs/bot-breakdown.md) for the full message matrix and ASCII layouts.
 
 ## Development
 

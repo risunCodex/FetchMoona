@@ -108,15 +108,15 @@ type URLButton struct {
 // Telegram HTTP implementation can satisfy it without a bot framework.
 // Chat action types for SendChatAction (sendChatAction API).
 const (
-	ChatActionTyping         = "typing"
-	ChatActionUploadPhoto    = "upload_photo"
-	ChatActionRecordVideo    = "record_video"
-	ChatActionUploadVideo    = "upload_video"
-	ChatActionRecordVoice    = "record_voice"
-	ChatActionUploadVoice    = "upload_voice"
-	ChatActionUploadDocument = "upload_document"
-	ChatActionChooseSticker  = "choose_sticker"
-	ChatActionFindLocation   = "find_location"
+	ChatActionTyping          = "typing"
+	ChatActionUploadPhoto     = "upload_photo"
+	ChatActionRecordVideo     = "record_video"
+	ChatActionUploadVideo     = "upload_video"
+	ChatActionRecordVoice     = "record_voice"
+	ChatActionUploadVoice     = "upload_voice"
+	ChatActionUploadDocument  = "upload_document"
+	ChatActionChooseSticker   = "choose_sticker"
+	ChatActionFindLocation    = "find_location"
 	ChatActionRecordVideoNote = "record_video_note"
 	ChatActionUploadVideoNote = "upload_video_note"
 )
@@ -375,7 +375,9 @@ func quotaFromConsume(result accounts.ConsumeResult) Quota {
 func (a *AccountQuotaAdapter) reserveGuest(ctx context.Context, telegramUserID int64) (Account, Quota, error) {
 	quota, err := a.guests.Reserve(ctx, telegramUserID)
 	if err != nil {
-		return Account{}, Quota{}, fmt.Errorf("telegram: reserve guest quota: %w", err)
+		// Quota exhaustion still carries the active window end. Keep it so the
+		// delivery layer can render an accurate reset countdown.
+		return Account{}, quota, fmt.Errorf("telegram: reserve guest quota: %w", err)
 	}
 	return guestAccount(telegramUserID), quota, nil
 }
@@ -778,12 +780,12 @@ const redisGuestQuotaPrefix = "fetchmoona:telegram:guest-quota:"
 var reserveGuestQuotaScript = redis.NewScript(`
 local used = redis.call('INCR', KEYS[1])
 if used == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end
-if used > tonumber(ARGV[2]) then
-  redis.call('DECR', KEYS[1])
-  return {-1, 0}
-end
 local ttl = redis.call('PTTL', KEYS[1])
 if ttl < 0 then ttl = 0 end
+if used > tonumber(ARGV[2]) then
+  redis.call('DECR', KEYS[1])
+  return {-1, ttl}
+end
 return {tonumber(ARGV[2]) - used, ttl}
 `)
 
@@ -831,11 +833,11 @@ func (s *RedisGuestQuotaStore) Reserve(ctx context.Context, telegramUserID int64
 		return Quota{}, fmt.Errorf("telegram: invalid Redis guest quota response")
 	}
 	remaining := vals[0]
-	if remaining < 0 {
-		return Quota{Remaining: 0, ResetAt: resetAt}, ErrQuotaExceeded
-	}
 	if len(vals) >= 2 && vals[1] > 0 {
 		resetAt = s.now().UTC().Add(time.Duration(vals[1]) * time.Millisecond)
+	}
+	if remaining < 0 {
+		return Quota{Remaining: 0, ResetAt: resetAt}, ErrQuotaExceeded
 	}
 	return Quota{Remaining: int(remaining), ResetAt: resetAt}, nil
 }
@@ -844,15 +846,26 @@ func (s *RedisGuestQuotaStore) Status(ctx context.Context, telegramUserID int64)
 	if telegramUserID <= 0 {
 		return Quota{}, ErrAccountUnavailable
 	}
-	key, resetAt, _ := s.keyAndReset(telegramUserID)
+	key, _, _ := s.keyAndReset(telegramUserID)
 	used, err := s.client.Get(ctx, key).Int()
 	if err == redis.Nil {
-		used = 0
-	} else if err != nil {
+		// A window starts only on the first successful extract. Do not invent a
+		// reset time just because the user opened /status before using quota.
+		return Quota{Remaining: s.limit}, nil
+	}
+	if err != nil {
 		return Quota{}, fmt.Errorf("telegram: read Redis guest quota: %w", err)
 	}
 	if used < 0 || used > s.limit {
 		return Quota{}, fmt.Errorf("telegram: corrupt Redis guest quota state")
+	}
+	ttl, err := s.client.PTTL(ctx, key).Result()
+	if err != nil {
+		return Quota{}, fmt.Errorf("telegram: read Redis guest quota TTL: %w", err)
+	}
+	var resetAt time.Time
+	if ttl > 0 {
+		resetAt = s.now().UTC().Add(ttl)
 	}
 	return Quota{Remaining: s.limit - used, ResetAt: resetAt}, nil
 }

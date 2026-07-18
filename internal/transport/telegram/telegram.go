@@ -253,7 +253,7 @@ func (c *Client) SendFallbackButton(ctx context.Context, chatID int64, text, cal
 	options := &telebot.SendOptions{
 		ReplyMarkup: &telebot.ReplyMarkup{
 			InlineKeyboard: [][]telebot.InlineButton{{
-				{Text: "Continue", Unique: callbackData},
+				{Text: "Continue", Data: callbackData},
 			}},
 		},
 	}
@@ -271,7 +271,7 @@ func (c *Client) SendMenuButtons(ctx context.Context, chatID int64, text string,
 		if strings.TrimSpace(button.Text) == "" || len(button.CallbackData) == 0 || len(button.CallbackData) > 64 {
 			return fmt.Errorf("telegram: invalid menu callback button")
 		}
-		row = append(row, telebot.InlineButton{Text: button.Text, Unique: button.CallbackData})
+		row = append(row, telebot.InlineButton{Text: button.Text, Data: button.CallbackData})
 	}
 	options := &telebot.SendOptions{
 		ReplyMarkup: &telebot.ReplyMarkup{InlineKeyboard: [][]telebot.InlineButton{row}},
@@ -290,7 +290,7 @@ func (c *Client) SendQualityButtons(ctx context.Context, chatID int64, text stri
 		if strings.TrimSpace(button.Text) == "" || len(button.CallbackData) == 0 || len(button.CallbackData) > 64 {
 			return fmt.Errorf("telegram: invalid quality callback button")
 		}
-		row = append(row, telebot.InlineButton{Text: button.Text, Unique: button.CallbackData})
+		row = append(row, telebot.InlineButton{Text: button.Text, Data: button.CallbackData})
 	}
 	for _, extra := range extras {
 		if strings.TrimSpace(extra.Text) == "" || strings.TrimSpace(extra.URL) == "" {
@@ -402,7 +402,7 @@ func buildReplyMarkup(rows [][]InlineButton, fallbackURL []URLButton, fallbackCa
 			case b.URL != "":
 				encoded[i] = append(encoded[i], telebot.InlineButton{Text: b.Text, URL: b.URL})
 			case b.CallbackData != "":
-				encoded[i] = append(encoded[i], telebot.InlineButton{Text: b.Text, Unique: b.CallbackData})
+				encoded[i] = append(encoded[i], telebot.InlineButton{Text: b.Text, Data: b.CallbackData})
 			}
 		}
 	}

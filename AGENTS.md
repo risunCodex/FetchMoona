@@ -91,8 +91,19 @@ Go is canonical account authority.
 - Usage channels: `web|api|telegram`
 - API keys: free none, premium max 2, max max 5
 - Raw API key is returned only on create/rotate
-- Daily reset: 00:00 UTC
-- Guest 10, free 25, premium 500, max 2,000
+- **Reset window**: 6 hours rolling from first use (`window_start = now()`), not UTC midnight.
+
+### Quota matrix
+
+| State | Web | Telegram | Storage |
+|---|---|---|---|
+| Guest (anon web) | 12 | — | `guest_usage` (Postgres) |
+| Telegram unlinked | — | 30 | Redis (`fetchmoona:telegram:guest-quota:<id>`, 6h TTL) |
+| Free | 30 | 50 (if linked) | `user_usage` (Postgres) |
+| Premium | 1000 | 1000 | `user_usage` |
+| Max | 5000 | 5000 | `user_usage` |
+
+`user_usage` carries per-channel counters (`web_used`, `telegram_used`, `api_used`) and a single `window_start` for the rolling window. Channels are independent — they do not share a pool. `consumeTx` charges the relevant channel only, and the WHERE clause on the UPSERT resets the window when `window_start + 6h <= now()`.
 
 Only extract consumes one daily unit. `accounts.operationCosts` must contain only `extract`. Public download/status/file/merge/convert use `PublicIdentity()` so channel, account, API-key attribution, ownership, and resource/rate limits remain without quota charge. Quota exhaustion is HTTP 402; HTTP 429 is rate limiting.
 
@@ -118,12 +129,18 @@ Nuxt HMAC V2 binds canonical method, path, query, timestamp, nonce, raw-body has
 ## Telegram
 
 - Runs inside the unified binary.
+- Built on `gopkg.in/telebot.v4` v4.0.0-beta.10. The `Client` struct in `internal/transport/telegram` wraps `*telebot.Bot`; update types live alongside telebot types without leaking them to the dispatcher.
 - Production uses secret-verified webhook; development uses long polling. The runtime writes its registration/polling state directly to the shared `ReadinessDeps.BotTelegramReachable` atomic used by `/health/ready`.
 - `telegram_identities.language` is the canonical locale preference. Language callbacks persist it, subsequent updates resolve it before replying, and the selected chat command menu is synchronized through `setMyCommands`. Command-menu synchronization is best-effort presentation and must never make the bot unready.
+- **Menu auto-sync on every deploy**: `Runtime.SyncCommandMenu(ctx)` is called from `server.go` `newTelegram` after the runtime is built. Each startup re-pushes the command menu in the default scope plus `id` and `en` locales, so deploys always refresh the bot menu without manual intervention. Never let a `setMyCommands` failure block the webhook.
+- Quota window is 6 hours rolling from first use (`window_start = now()`), not UTC midnight. See "Quota contract" below for the matrix.
 - Normal URL flow automatically ranks highest quality by height, width, declared size, then label.
 - If the artifact exceeds 50 MB, clean it and retry once using the best SD candidate.
 - `sendVideo` for video MIME; `sendDocument` otherwise.
-- Captions are HTML escaped/bounded, author first and quoted title second, with Origin URL button.
+- Captions drop author by design. Instagram captions wrap in `<expandable_blockquote>` so long text collapses by default.
+- Media inline keyboard uses a 1 / 2-3 grid: Row 1 is `🎧 Convert to MP3` callback (server-side ffmpeg convert); Row 2 is alternative-quality URL button side-by-side with `Origin URL`.
+- Bot copy is bilingual (`id` + `en`); friendly multi-line for status/error/help; single-line for progress. Any new copyKey must pass the `TestFriendlyMessagesAreMultiLine` and `TestProgressMessagesStaySingleLine` invariants. See `docs/bot-breakdown.md` for the full message matrix and ASCII layouts.
+- Quota-exceeded reply embeds a human-readable countdown to the next reset window via `quotaExceededMessage(locale, resetAt)`. Preserve `Quota.ResetAt` in `ErrQuotaExceeded` paths so the countdown stays accurate.
 - Legacy quality callbacks remain only for previously issued callback tokens; normal flow must not issue new quality callbacks.
 
 ## Runtime dependencies
