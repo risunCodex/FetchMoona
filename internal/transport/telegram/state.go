@@ -758,9 +758,11 @@ local used = redis.call('INCR', KEYS[1])
 if used == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end
 if used > tonumber(ARGV[2]) then
   redis.call('DECR', KEYS[1])
-  return {-1}
+  return {-1, 0}
 end
-return {tonumber(ARGV[2]) - used}
+local ttl = redis.call('PTTL', KEYS[1])
+if ttl < 0 then ttl = 0 end
+return {tonumber(ARGV[2]) - used, ttl}
 `)
 
 // RedisGuestQuotaStore provides the bounded unlinked Telegram quota with an
@@ -799,17 +801,21 @@ func (s *RedisGuestQuotaStore) Reserve(ctx context.Context, telegramUserID int64
 		return Quota{}, ErrAccountUnavailable
 	}
 	key, resetAt, ttl := s.keyAndReset(telegramUserID)
-	remaining, err := reserveGuestQuotaScript.Run(ctx, s.client, []string{key}, ttl.Milliseconds(), s.limit).Int64Slice()
+	vals, err := reserveGuestQuotaScript.Run(ctx, s.client, []string{key}, ttl.Milliseconds(), s.limit).Int64Slice()
 	if err != nil {
 		return Quota{}, fmt.Errorf("telegram: reserve Redis guest quota: %w", err)
 	}
-	if len(remaining) != 1 {
+	if len(vals) < 1 {
 		return Quota{}, fmt.Errorf("telegram: invalid Redis guest quota response")
 	}
-	if remaining[0] < 0 {
+	remaining := vals[0]
+	if remaining < 0 {
 		return Quota{Remaining: 0, ResetAt: resetAt}, ErrQuotaExceeded
 	}
-	return Quota{Remaining: int(remaining[0]), ResetAt: resetAt}, nil
+	if len(vals) >= 2 && vals[1] > 0 {
+		resetAt = s.now().UTC().Add(time.Duration(vals[1]) * time.Millisecond)
+	}
+	return Quota{Remaining: int(remaining), ResetAt: resetAt}, nil
 }
 
 func (s *RedisGuestQuotaStore) Status(ctx context.Context, telegramUserID int64) (Quota, error) {
@@ -831,9 +837,9 @@ func (s *RedisGuestQuotaStore) Status(ctx context.Context, telegramUserID int64)
 
 func (s *RedisGuestQuotaStore) keyAndReset(telegramUserID int64) (string, time.Time, time.Duration) {
 	now := s.now().UTC()
-	day := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
-	resetAt := day.AddDate(0, 0, 1)
-	return fmt.Sprintf("%s%d:%s", redisGuestQuotaPrefix, telegramUserID, day.Format("20060102")), resetAt, resetAt.Sub(now)
+	key := fmt.Sprintf("%s%d", redisGuestQuotaPrefix, telegramUserID)
+	resetAt := now.Add(6 * time.Hour)
+	return key, resetAt, 6 * time.Hour
 }
 
 var _ GuestQuotaStore = (*RedisGuestQuotaStore)(nil)

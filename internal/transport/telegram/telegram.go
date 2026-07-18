@@ -772,13 +772,20 @@ func registerCommandMenus(ctx context.Context, api TelegramAPI) error {
 }
 
 // Run starts the Telegram runtime: registers the production webhook or
+// SyncCommandMenu calls Telegrams setMyCommands for all supported locales
+// so the bot's command menu is always up to date after a deploy.
+func (r *Runtime) SyncCommandMenu(ctx context.Context) error {
+	return registerCommandMenus(ctx, r.api)
+}
+
+// Run tears down any stale webhook (development) or registers it (production),
 // removes it for development polling, and starts the poller in development.
 // When mounted on an external server, the caller is responsible for
 // graceful shutdown and context cancellation.
 func (r *Runtime) Run(ctx context.Context) error {
 	// Command-menu synchronization is presentation-only. A transient Telegram
 	// API rejection must never disable webhook registration or polling.
-	_ = registerCommandMenus(ctx, r.api)
+	_ = r.SyncCommandMenu(ctx)
 	if r.config.IsDevelopment() {
 		if err := r.api.DeleteWebhook(ctx); err != nil {
 			return fmt.Errorf("telegram: delete development webhook: %w", err)

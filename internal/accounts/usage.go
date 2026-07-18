@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"math"
 	"net/netip"
 	"net/url"
 	"strconv"
@@ -88,36 +87,49 @@ func (s *Store) ConsumeGuest(ctx context.Context, input GuestConsumeInput) (Gues
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	resetAt, usageDate, err := utcQuotaDay(ctx, tx)
-	if err != nil {
-		return GuestConsumeResult{}, err
+	limit := GuestQuotaLimit
+	if input.Channel == ChannelTelegram {
+		limit = GuestTelegramQuota
 	}
-	var plan string
-	var limit int
-	// Guest quota is a compile-time constant, not a DB policy table.
-	limit = GuestQuotaLimit
-	plan = "guest"
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO guest_daily_usage (channel, identity_hash, usage_date)
-		VALUES ($1, $2, $3)
-		ON CONFLICT (channel, identity_hash, usage_date) DO NOTHING`, input.Channel, input.IdentityHash, usageDate); err != nil {
-		return GuestConsumeResult{}, fmt.Errorf("accounts: initialize guest daily usage: %w", err)
-	}
+	plan := "guest"
+	now := time.Now().UTC()
+
 	var used int
+	var windowStart time.Time
 	err = tx.QueryRow(ctx, `
-		UPDATE guest_daily_usage
-		SET used = used + $4, updated_at = now()
-		WHERE channel = $1 AND identity_hash = $2 AND usage_date = $3 AND used + $4 <= $5
-		RETURNING used`, input.Channel, input.IdentityHash, usageDate, input.Cost, limit).Scan(&used)
+		INSERT INTO guest_usage (channel, identity_hash, used, window_start)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT (channel, identity_hash) DO UPDATE SET
+			used = CASE
+				WHEN guest_usage.window_start + INTERVAL '6 hours' <= $4 THEN $3
+				ELSE guest_usage.used + $3
+			END,
+			window_start = CASE
+				WHEN guest_usage.window_start + INTERVAL '6 hours' <= $4 THEN $4
+				ELSE guest_usage.window_start
+			END,
+			updated_at = now()
+		WHERE guest_usage.channel = $1 AND guest_usage.identity_hash = $2
+		AND (
+			guest_usage.window_start + INTERVAL '6 hours' <= $4
+			OR guest_usage.used + $3 <= $5
+		)
+		RETURNING used, window_start`,
+		input.Channel, input.IdentityHash, input.Cost, now, limit).Scan(&used, &windowStart)
+
+	resetAt := windowStart.Add(6 * time.Hour)
 	if err == pgx.ErrNoRows {
-		if err := tx.QueryRow(ctx, `
-			SELECT used FROM guest_daily_usage WHERE channel = $1 AND identity_hash = $2 AND usage_date = $3`, input.Channel, input.IdentityHash, usageDate).Scan(&used); err != nil {
-			return GuestConsumeResult{}, fmt.Errorf("accounts: read exhausted guest quota: %w", err)
+		_ = tx.QueryRow(ctx, `
+			SELECT used, window_start FROM guest_usage WHERE channel = $1 AND identity_hash = $2`,
+			input.Channel, input.IdentityHash).Scan(&used, &windowStart)
+		resetAt = windowStart.Add(6 * time.Hour)
+		if resetAt.Before(time.Now().UTC()) {
+			resetAt = time.Now().UTC().Add(6 * time.Hour)
 		}
 		return GuestConsumeResult{Allowed: false, Plan: plan, Used: used, Limit: limit, Remaining: max(0, limit-used), ResetAt: resetAt}, ErrQuotaExceeded
 	}
 	if err != nil {
-		return GuestConsumeResult{}, fmt.Errorf("accounts: charge guest daily quota: %w", err)
+		return GuestConsumeResult{}, fmt.Errorf("accounts: charge guest usage: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return GuestConsumeResult{}, fmt.Errorf("accounts: commit guest quota consumption: %w", err)
@@ -140,67 +152,98 @@ func (s *Store) beginQuotaTx(ctx context.Context) (pgx.Tx, error) {
 func (s *Store) consumeTx(ctx context.Context, tx pgx.Tx, input ConsumeInput) (ConsumeResult, error) {
 	var status UserStatus
 	var plan Plan
-	var limit int
 	if err := tx.QueryRow(ctx, `
-		SELECT status, plan, daily_quota_limit FROM users WHERE id = $1 FOR UPDATE`, input.UserID).Scan(&status, &plan, &limit); err != nil {
+		SELECT status, plan FROM users WHERE id = $1 FOR UPDATE`, input.UserID).Scan(&status, &plan); err != nil {
 		if err == pgx.ErrNoRows {
 			return ConsumeResult{}, ErrUserNotFound
 		}
 		return ConsumeResult{}, fmt.Errorf("accounts: lock quota user: %w", err)
 	}
-	resetAt, usageDate, err := utcQuotaDay(ctx, tx)
-	if err != nil {
-		return ConsumeResult{}, err
-	}
 	if statusErr := userStatusError(status); statusErr != nil {
-		return ConsumeResult{Plan: string(plan), Limit: limit, ResetAt: resetAt}, statusErr
+		return ConsumeResult{Plan: string(plan)}, statusErr
 	}
-	if limit <= 0 {
-		limit = math.MaxInt32
-	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO user_daily_usage (user_id, usage_date)
-		VALUES ($1, $2)
-		ON CONFLICT (user_id, usage_date) DO NOTHING`, input.UserID, usageDate); err != nil {
-		return ConsumeResult{}, fmt.Errorf("accounts: initialize daily usage: %w", err)
-	}
-	var used int
-	err = tx.QueryRow(ctx, `
-		UPDATE user_daily_usage
-		SET total_used = total_used + $3,
-			web_used = web_used + CASE WHEN $4 = 'web' THEN $3 ELSE 0 END,
-			telegram_used = telegram_used + CASE WHEN $4 = 'telegram' THEN $3 ELSE 0 END,
-			api_used = api_used + CASE WHEN $4 = 'api' THEN $3 ELSE 0 END,
+
+	limit := ChannelLimit(plan, input.Channel)
+	now := time.Now().UTC()
+
+	var webUsed, telegramUsed, apiUsed int
+	var windowStart time.Time
+	err := tx.QueryRow(ctx, `
+		INSERT INTO user_usage (user_id, web_used, telegram_used, api_used, window_start)
+		VALUES ($1,
+			CASE WHEN $2 = 'web' THEN $3 ELSE 0 END,
+			CASE WHEN $2 = 'telegram' THEN $3 ELSE 0 END,
+			CASE WHEN $2 = 'api' THEN $3 ELSE 0 END,
+			$4)
+		ON CONFLICT (user_id) DO UPDATE SET
+			web_used = CASE
+				WHEN user_usage.window_start + INTERVAL '6 hours' <= $4 THEN
+					CASE WHEN $2 = 'web' THEN $3 ELSE 0 END
+				ELSE user_usage.web_used + CASE WHEN $2 = 'web' THEN $3 ELSE 0 END
+			END,
+			telegram_used = CASE
+				WHEN user_usage.window_start + INTERVAL '6 hours' <= $4 THEN
+					CASE WHEN $2 = 'telegram' THEN $3 ELSE 0 END
+				ELSE user_usage.telegram_used + CASE WHEN $2 = 'telegram' THEN $3 ELSE 0 END
+			END,
+			api_used = CASE
+				WHEN user_usage.window_start + INTERVAL '6 hours' <= $4 THEN
+					CASE WHEN $2 = 'api' THEN $3 ELSE 0 END
+				ELSE user_usage.api_used + CASE WHEN $2 = 'api' THEN $3 ELSE 0 END
+			END,
+			window_start = CASE
+				WHEN user_usage.window_start + INTERVAL '6 hours' <= $4 THEN $4
+				ELSE user_usage.window_start
+			END,
 			updated_at = now()
-		WHERE user_id = $1 AND usage_date = $2
-		  AND CASE $4
-			WHEN 'telegram' THEN telegram_used + $3
-			WHEN 'web' THEN web_used + $3
-			WHEN 'api' THEN api_used + $3
-			ELSE total_used + $3
-		  END <= $5
-		RETURNING total_used`, input.UserID, usageDate, input.Cost, input.Channel, limit).Scan(&used)
+		WHERE user_usage.user_id = $1
+		AND (
+			user_usage.window_start + INTERVAL '6 hours' <= $4
+			OR (
+				CASE $2
+					WHEN 'web' THEN user_usage.web_used
+					WHEN 'telegram' THEN user_usage.telegram_used
+					WHEN 'api' THEN user_usage.api_used
+				END + $3 <= $5
+			)
+		)
+		RETURNING web_used, telegram_used, api_used, window_start`,
+		input.UserID, input.Channel, input.Cost, now, limit).Scan(&webUsed, &telegramUsed, &apiUsed, &windowStart)
+
+	var used int
+	switch input.Channel {
+	case ChannelWeb:
+		used = webUsed
+	case ChannelTelegram:
+		used = telegramUsed
+	case ChannelAPI:
+		used = apiUsed
+	}
+
+	resetAt := windowStart.Add(6 * time.Hour)
 	if err == pgx.ErrNoRows {
-		if err := tx.QueryRow(ctx, `
-			SELECT total_used FROM user_daily_usage WHERE user_id = $1 AND usage_date = $2`, input.UserID, usageDate).Scan(&used); err != nil {
-			return ConsumeResult{}, fmt.Errorf("accounts: read exhausted quota: %w", err)
+		// Read current usage for error response
+		_ = tx.QueryRow(ctx, `
+			SELECT web_used, telegram_used, api_used, window_start
+			FROM user_usage WHERE user_id = $1`, input.UserID).Scan(&webUsed, &telegramUsed, &apiUsed, &windowStart)
+		switch input.Channel {
+		case ChannelWeb:
+			used = webUsed
+		case ChannelTelegram:
+			used = telegramUsed
+		case ChannelAPI:
+			used = apiUsed
+		}
+		resetAt = windowStart.Add(6 * time.Hour)
+		if resetAt.Before(time.Now().UTC()) {
+			resetAt = time.Now().UTC().Add(6 * time.Hour)
 		}
 		return ConsumeResult{Allowed: false, Plan: string(plan), Used: used, Limit: limit, Remaining: max(0, limit-used), ResetAt: resetAt}, ErrQuotaExceeded
 	}
 	if err != nil {
-		return ConsumeResult{}, fmt.Errorf("accounts: charge daily quota: %w", err)
+		return ConsumeResult{}, fmt.Errorf("accounts: charge usage: %w", err)
 	}
 	return ConsumeResult{Allowed: true, Plan: string(plan), Used: used, Limit: limit, Remaining: limit - used, ResetAt: resetAt}, nil
-}
-
-func utcQuotaDay(ctx context.Context, tx pgx.Tx) (time.Time, time.Time, error) {
-	var usageDate time.Time
-	if err := tx.QueryRow(ctx, `SELECT CURRENT_DATE`).Scan(&usageDate); err != nil {
-		return time.Time{}, time.Time{}, fmt.Errorf("accounts: obtain UTC quota day: %w", err)
-	}
-	usageDate = usageDate.UTC()
-	resetAt := time.Date(usageDate.Year(), usageDate.Month(), usageDate.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, 1)
-	return resetAt, usageDate, nil
 }
 
 func max(a, b int) int {
@@ -210,8 +253,7 @@ func max(a, b int) int {
 	return b
 }
 
-// GetGuestDailyUsage returns a guest identity's current UTC-day usage without charging.
-// Missing rows mean the guest has not consumed anything today.
+// GetGuestDailyUsage returns a guest identity's current 6h-window usage without charging.
 func (s *Store) GetGuestDailyUsage(ctx context.Context, channel Channel, identityHash string) (GuestConsumeResult, error) {
 	channel = Channel(strings.ToLower(strings.TrimSpace(string(channel))))
 	if channel != ChannelWeb && channel != ChannelAPI && channel != ChannelTelegram {
@@ -221,33 +263,31 @@ func (s *Store) GetGuestDailyUsage(ctx context.Context, channel Channel, identit
 	if len(identityHash) != 64 {
 		return GuestConsumeResult{}, fmt.Errorf("accounts: guest identity hash is required")
 	}
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return GuestConsumeResult{}, fmt.Errorf("accounts: begin guest usage summary: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `SET LOCAL TIME ZONE 'UTC'`); err != nil {
-		return GuestConsumeResult{}, fmt.Errorf("accounts: set UTC guest usage timezone: %w", err)
-	}
-	resetAt, usageDate, err := utcQuotaDay(ctx, tx)
-	if err != nil {
-		return GuestConsumeResult{}, err
-	}
+
 	limit := GuestQuotaLimit
+	if channel == ChannelTelegram {
+		limit = GuestTelegramQuota
+	}
+
 	var used int
-	err = tx.QueryRow(ctx, `
-		SELECT COALESCE(usage.used, 0)
-		FROM (SELECT $3::date AS usage_date) AS today
-		LEFT JOIN guest_daily_usage usage
-		  ON usage.channel = $1
-		 AND usage.identity_hash = $2
-		 AND usage.usage_date = today.usage_date`, channel, identityHash, usageDate).Scan(&used)
-	if err != nil {
-		return GuestConsumeResult{}, fmt.Errorf("accounts: load guest daily usage: %w", err)
+	var windowStart time.Time
+	err := s.pool.QueryRow(ctx, `
+		SELECT used, window_start FROM guest_usage WHERE channel = $1 AND identity_hash = $2`,
+		channel, identityHash).Scan(&used, &windowStart)
+	if err == pgx.ErrNoRows {
+		used = 0
+		windowStart = time.Now().UTC()
+	} else if err != nil {
+		return GuestConsumeResult{}, fmt.Errorf("accounts: load guest usage: %w", err)
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return GuestConsumeResult{}, fmt.Errorf("accounts: commit guest usage summary: %w", err)
+
+	resetAt := windowStart.Add(6 * time.Hour)
+	if resetAt.Before(time.Now().UTC()) {
+		// Window expired — no quota used in current window
+		used = 0
+		resetAt = time.Now().UTC().Add(6 * time.Hour)
 	}
+
 	return GuestConsumeResult{
 		Allowed:   used < limit,
 		Plan:      "guest",
@@ -258,21 +298,14 @@ func (s *Store) GetGuestDailyUsage(ctx context.Context, channel Channel, identit
 	}, nil
 }
 
-// GetDailyUsage returns a user's current UTC-day global usage. It never
+// GetDailyUsage returns a user's current 6h-window usage. It never
 // exposes credentials, telemetry, or another user's data.
 func (s *Store) GetDailyUsage(ctx context.Context, userID string) (DailyUsage, error) {
 	if !validUUID(userID) {
 		return DailyUsage{}, ErrInvalidUserID
 	}
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return DailyUsage{}, fmt.Errorf("accounts: begin usage summary: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `SET LOCAL TIME ZONE 'UTC'`); err != nil {
-		return DailyUsage{}, fmt.Errorf("accounts: set UTC usage timezone: %w", err)
-	}
-	user, err := scanUser(tx.QueryRow(ctx, `
+
+	user, err := scanUser(s.pool.QueryRow(ctx, `
 		SELECT id, email, username, password_hash, role, plan, daily_quota_limit, status,
 		       created_at, updated_at
 		FROM users WHERE id = $1`, userID))
@@ -285,30 +318,38 @@ func (s *Store) GetDailyUsage(ctx context.Context, userID string) (DailyUsage, e
 	if err := userStatusError(user.Status); err != nil {
 		return DailyUsage{}, err
 	}
-	resetAt, usageDate, err := utcQuotaDay(ctx, tx)
-	if err != nil {
-		return DailyUsage{}, err
+
+	now := time.Now().UTC()
+	var webUsed, apiUsed, telegramUsed int
+	var windowStart time.Time
+	err = s.pool.QueryRow(ctx, `
+		SELECT web_used, telegram_used, api_used, window_start
+		FROM user_usage WHERE user_id = $1`, userID).Scan(&webUsed, &telegramUsed, &apiUsed, &windowStart)
+	if err == pgx.ErrNoRows {
+		webUsed = 0
+		telegramUsed = 0
+		apiUsed = 0
+		windowStart = now
 	}
-	var totalUsed, webUsed, apiUsed, telegramUsed int
-	if err := tx.QueryRow(ctx, `
-		SELECT COALESCE(total_used, 0), COALESCE(web_used, 0), COALESCE(api_used, 0), COALESCE(telegram_used, 0)
-		FROM (SELECT $2::date AS usage_date) AS today
-		LEFT JOIN user_daily_usage usage
-		  ON usage.user_id = $1 AND usage.usage_date = today.usage_date`, userID, usageDate).
-		Scan(&totalUsed, &webUsed, &apiUsed, &telegramUsed); err != nil {
-		return DailyUsage{}, fmt.Errorf("accounts: load daily usage: %w", err)
+
+	totalUsed := webUsed + telegramUsed + apiUsed
+	resetAt := windowStart.Add(6 * time.Hour)
+	if resetAt.Before(now) {
+		totalUsed = 0
+		webUsed = 0
+		telegramUsed = 0
+		apiUsed = 0
+		resetAt = now.Add(6 * time.Hour)
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return DailyUsage{}, fmt.Errorf("accounts: commit usage summary: %w", err)
-	}
+
 	return DailyUsage{
 		User:         user,
-		UsageDate:    usageDate,
+		UsageDate:    windowStart,
 		TotalUsed:    totalUsed,
 		WebUsed:      webUsed,
 		APIUsed:      apiUsed,
 		TelegramUsed: telegramUsed,
-		Remaining:    max(0, user.DailyQuotaLimit-totalUsed),
+		Remaining:    max(0, int(user.DailyQuotaLimit)-totalUsed),
 		ResetAt:      resetAt,
 	}, nil
 }

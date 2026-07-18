@@ -67,131 +67,128 @@ func localized(locale Locale, key copyKey) string {
 	switch key {
 	case copyStart:
 		if id {
-			return "👋 Selamat datang di DownAria Bot!\n\nKirim URL media dari YouTube, Instagram, TikTok, Facebook, Twitter/X, dan platform lainnya.\n\nGunakan /help untuk melihat semua perintah."
+			return "👋 Halo! Selamat datang di DownAria Bot.\n\n🤖 Aku bisa bantu mengunduh media dari YouTube, Instagram, TikTok, Facebook, Twitter/X, dan lainnya.\n\n📤 Kirim URL langsung untuk mulai download.\n📖 Ketik /help untuk melihat semua perintah."
 		}
-		return "👋 Welcome to DownAria Bot!\n\nSend a media URL from YouTube, Instagram, TikTok, Facebook, Twitter/X, and more.\n\nUse /help to see every command."
+		return "👋 Welcome to DownAria Bot!\n\n🤖 I can help download media from YouTube, Instagram, TikTok, Facebook, Twitter/X, and more.\n\n📤 Send a URL to start downloading.\n📖 Type /help to see every command."
 	case copyHelp:
 		if id {
-			return "📖 Daftar Perintah:\n\n🎯 Perintah Utama:\n/start - Mulai bot\n/help - Tampilkan bantuan\n/status - Cek status akun & kuota\n/link <kode> - Hubungkan akun DownAria\n/unlink - Lepas tautan akun\n/dl <URL> - Unduh media\n\n💡 Cara Pakai:\nKirim URL langsung, atau pakai /dl <URL>.\n\nContoh:\nhttps://youtube.com/watch?v=...\nhttps://instagram.com/p/...\nhttps://tiktok.com/@user/video/...\nhttps://web.facebook.com/share/r/..."
+			return "📖 Bantuan DownAria\n\n🎯 Perintah utama:\n/start — mulai bot\n/help — tampilkan bantuan\n/status — cek akun dan kuota\n/link <kode> — hubungkan akun DownAria\n/unlink — lepas tautan akun\n/dl <URL> — unduh media\n\n💡 Cara pakai:\nKirim URL media langsung, atau gunakan /dl <URL>."
 		}
-		return "📖 Available commands:\n\n🎯 Main commands:\n/start - Start the bot\n/help - Show this help\n/status - Check account & quota\n/link <code> - Link your DownAria account\n/unlink - Unlink account\n/dl <URL> - Download media\n\n💡 How to use:\nSend a URL directly, or use /dl <URL>.\n\nExamples:\nhttps://youtube.com/watch?v=...\nhttps://instagram.com/p/...\nhttps://tiktok.com/@user/video/...\nhttps://web.facebook.com/share/r/..."
+		return "📖 DownAria Help\n\n🎯 Main commands:\n/start — start the bot\n/help — show this help\n/status — check your account and quota\n/link <code> — link your DownAria account\n/unlink — unlink your account\n/dl <URL> — download media\n\n💡 How to use:\nSend a media URL directly, or use /dl <URL>."
 	case copyUnknown:
 		if id {
-			return "Pesan tidak valid atau menu tidak tersedia.\n\nKirim URL media untuk langsung download, atau pilih menu di bawah."
+			return "🤔 Pesan atau perintah ini belum dikenali.\n\n📤 Kirim URL media untuk langsung download, atau pilih menu di bawah."
 		}
-		return "That message is not a valid command.\n\nSend a media URL to download, or use the menu below."
+		return "🤔 I do not recognize that message or command.\n\n📤 Send a media URL to download it, or use the menu below."
 	case copyDefaultInvalid:
 		return localized(locale, copyUnknown)
 	case copyLinkUsage:
 		if id {
-			return "🔗 Format: /link <kode>\n\nDapatkan kode dari Console DownAria → Telegram."
+			return "🔗 Hubungkan Akun\n\n1. Buka downaria.web.id → Console\n2. Masuk ke Telegram\n3. Salin kode tautan\n4. Kirim /link <kode> di sini\n\n📈 Setelah terhubung, kuota Telegram free menjadi 50 download per sesi."
 		}
-		return "🔗 Usage: /link <code>\n\nGet a code from the DownAria Console → Telegram page."
+		return "🔗 Link Your Account\n\n1. Open downaria.web.id → Console\n2. Go to Telegram\n3. Copy your link code\n4. Send /link <code> here\n\n📈 Once linked, the free Telegram quota becomes 50 downloads per window."
 	case copyStatusUnavailable:
 		if id {
-			return "❌ Status akun belum tersedia. Coba lagi sebentar."
+			return "❌ Status Belum Tersedia\n\nMaaf, status akun belum bisa diakses saat ini.\n⏰ Coba lagi beberapa saat lagi ya."
 		}
-		return "❌ Account status is unavailable right now. Please try again shortly."
+		return "❌ Status Unavailable\n\nSorry, your account status cannot be reached right now.\n⏰ Please try again in a moment."
 	case copyQuotaExceeded:
 		if id {
-			return "❌ Limit harian tercapai. Upgrade ke Premium untuk kuota lebih tinggi!"
+			return "❌ Kuota Habis\n\nKamu sudah menggunakan seluruh kuota untuk sesi ini.\n\n📈 Dapatkan lebih banyak kuota:\n• /link — hubungkan akun DownAria\n• Premium — upgrade di downaria.web.id\n\n📊 Gunakan /status untuk melihat waktu reset."
 		}
-		return "❌ Daily limit reached. Upgrade to Premium for a higher quota!"
+		return "❌ Quota Reached\n\nYou have used all available downloads for this window.\n\n📈 Get more quota:\n• /link — link your DownAria account\n• Premium — upgrade at downaria.web.id\n\n📊 Use /status to see the reset time."
 	case copyExtractFailed:
 		if id {
-			return "❌ Gagal mengekstrak media. Coba URL lain atau coba lagi nanti."
+			return "❌ Gagal Ekstrak Media\n\nMedia dari URL tersebut tidak dapat dibaca.\n\n💡 Coba periksa URL, gunakan tautan lain, atau ulangi beberapa saat lagi."
 		}
-		return "❌ Failed to extract media. Try another URL or try again later."
+		return "❌ Could Not Extract Media\n\nThe media at that URL could not be read.\n\n💡 Check the URL, try a different link, or retry in a moment."
 	case copyNoFormats:
 		if id {
-			return "❌ Tidak ada format download tersedia untuk URL ini."
+			return "❌ Format Tidak Tersedia\n\nTidak ada format media yang dapat diunduh dari URL ini.\n\n💡 Mungkin tautan tersebut tidak berisi media yang didukung."
 		}
-		return "❌ No download formats are available for this URL."
+		return "❌ No Downloadable Format\n\nThere is no media format available to download from this URL.\n\n💡 The link may not contain supported media."
 	case copyDownloadFailed:
 		if id {
-			return "❌ Gagal menyiapkan unduhan. Coba lagi sebentar."
+			return "❌ Download Gagal\n\nTerjadi kendala saat menyiapkan file untuk dikirim.\n⏰ Silakan coba lagi beberapa saat lagi."
 		}
-		return "❌ Failed to prepare the download. Please try again shortly."
+		return "❌ Download Failed\n\nSomething went wrong while preparing the file to send.\n⏰ Please try again in a moment."
 	case copySendFileFailed:
 		if id {
-			return "❌ Gagal mengirim file lewat Telegram."
+			return "❌ Gagal Mengirim File\n\nFile sudah disiapkan, tetapi Telegram tidak dapat menerimanya.\n💡 Coba kirim URL yang sama sekali lagi."
 		}
-		return "❌ Failed to send the file through Telegram."
+		return "❌ Could Not Send File\n\nThe file was prepared, but Telegram could not accept it.\n💡 Please try the same URL again."
 	case copyFileTooLarge:
 		if id {
-			return "❌ File terlalu besar untuk dikirim lewat bot Telegram.\nBatas: 50 MB."
+			return "❌ File Terlalu Besar\n\nFile ini melebihi batas 50 MB dari Telegram, jadi bot tidak bisa mengirimkannya.\n\n💡 Coba kualitas yang lebih rendah atau download lewat downaria.web.id."
 		}
-		return "❌ This file is too large to send through the Telegram bot.\nLimit: 50 MB."
+		return "❌ File Too Large\n\nThis file exceeds Telegram's 50 MB limit, so the bot cannot send it.\n\n💡 Try a lower quality or download it from downaria.web.id."
 	case copyFallbackReady:
 		if id {
-			return "⚠️ Download langsung tidak tersedia. Lanjutkan di DownAria."
+			return "⚠️ Pengiriman Langsung Tidak Tersedia\n\nMedia tidak dapat dikirim langsung melalui Telegram.\n🔗 Lanjutkan lewat tombol Open in DownAria di bawah."
 		}
-		return "⚠️ Direct delivery is unavailable. Continue in DownAria."
+		return "⚠️ Direct Delivery Is Unavailable\n\nThe media cannot be sent through Telegram directly.\n🔗 Continue with the Open in DownAria button below."
 	case copyCallbackInvalid:
 		if id {
-			return "❌ Tombol sudah tidak berlaku. Kirim URL lagi ya."
+			return "❌ Tombol Tidak Berlaku\n\nTombol ini sudah tidak dapat digunakan.\n📤 Kirim URL lagi untuk mendapatkan pilihan baru."
 		}
-		return "❌ This button is no longer valid. Please send the URL again."
+		return "❌ Button Is No Longer Valid\n\nThis button can no longer be used.\n📤 Send the URL again to get fresh options."
 	case copyCallbackExpired:
 		if id {
-			return "❌ Tombol kedaluwarsa. Kirim URL lagi untuk pilihan baru."
+			return "❌ Sesi Berakhir\n\nPilihan download ini sudah kedaluwarsa.\n📤 Kirim URL lagi untuk mendapatkan pilihan baru."
 		}
-		return "❌ This button expired. Send the URL again for fresh choices."
+		return "❌ Session Expired\n\nThese download options have expired.\n📤 Send the URL again to get fresh options."
 	case copyLinkSuccess:
 		if id {
-			return "✅ Akun Telegram-mu berhasil dihubungkan ke akun DownAria!\nGunakan /status untuk melihat kuota."
+			return "✅ Akun Berhasil Terhubung!\n\nAkun Telegram kamu sekarang tertaut dengan DownAria.\n\n📊 Ketik /status untuk melihat kuota kamu."
 		}
-		return "✅ Your Telegram account is now linked to DownAria!\nUse /status to check your quota."
+		return "✅ Account Linked Successfully!\n\nYour Telegram account is now linked to DownAria.\n\n📊 Type /status to check your quota."
 	case copyLinkInvalidCode:
 		if id {
-			return "❌ Kode tautan tidak valid. Pastikan kamu menyalinnya dengan benar."
+			return "❌ Kode Tidak Valid\n\nKode tautan tidak dikenali. Pastikan kode disalin dengan benar dari Console DownAria.\n\n💡 Buat kode baru bila diperlukan."
 		}
-		return "❌ Invalid link code. Make sure you copied it correctly."
+		return "❌ Invalid Code\n\nThat link code is not recognized. Make sure it was copied correctly from the DownAria Console.\n\n💡 Generate a new code if needed."
 	case copyLinkExpired:
 		if id {
-			return "❌ Kode tautan sudah kedaluwarsa. Minta kode baru dari Console."
+			return "❌ Kode Kedaluwarsa\n\nKode tautan ini sudah tidak berlaku.\n\n💡 Minta kode baru dari downaria.web.id → Console → Telegram."
 		}
-		return "❌ Link code has expired. Request a new code from the Console."
+		return "❌ Code Expired\n\nThis link code is no longer valid.\n\n💡 Request a new one at downaria.web.id → Console → Telegram."
 	case copyLinkReplay:
 		if id {
-			return "❌ Kode tautan sudah pernah digunakan."
+			return "❌ Kode Sudah Dipakai\n\nSetiap kode tautan hanya dapat digunakan satu kali.\n\n💡 Buat kode baru dari Console DownAria."
 		}
-		return "❌ This link code has already been used."
+		return "❌ Code Already Used\n\nEach link code can only be used once.\n\n💡 Generate a new code from the DownAria Console."
 	case copyLinkConflict:
 		if id {
-			return "❌ Akun Telegram ini sudah tertaut ke akun lain."
+			return "❌ Telegram Sudah Tertaut\n\nAkun Telegram ini sudah terhubung dengan akun DownAria lain.\n\n💡 Gunakan /unlink dahulu bila ingin menggantinya."
 		}
-		return "❌ This Telegram account is already linked to another account."
+		return "❌ Telegram Already Linked\n\nThis Telegram account is already linked to a different DownAria account.\n\n💡 Use /unlink first if you want to change it."
 	case copyLinkUnavailable:
 		if id {
-			return "❌ Akun tidak tersedia untuk penautan saat ini."
+			return "❌ Akun Belum Tersedia\n\nAkun tidak dapat ditautkan saat ini.\n⏰ Coba lagi beberapa saat lagi."
 		}
-		return "❌ Account is currently unavailable for linking."
+		return "❌ Account Unavailable\n\nThe account cannot be linked right now.\n⏰ Please try again in a moment."
 	case copyLinkAlready:
 		if id {
-			return "ℹ️ Akun Telegram kamu sudah tertaut. Gunakan /unlink untuk melepas."
+			return "ℹ️ Akun Sudah Terhubung\n\nTelegram kamu sudah tertaut dengan DownAria.\n\n📊 Cek kuota: /status\n🔗 Lepas tautan: /unlink"
 		}
-		return "ℹ️ Your Telegram is already linked. Use /unlink to disconnect."
+		return "ℹ️ Account Already Linked\n\nYour Telegram is already linked to DownAria.\n\n📊 Check quota: /status\n🔗 Unlink: /unlink"
 	case copyUnlinkSuccess:
 		if id {
-			return "✅ Tautan akun berhasil dilepas."
+			return "✅ Tautan Dilepas\n\nAkun Telegram tidak lagi terhubung dengan DownAria.\n\n📊 Kuota kembali ke batas guest.\n🔗 Gunakan /link jika ingin terhubung lagi."
 		}
-		return "✅ Account unlinked successfully."
+		return "✅ Account Unlinked\n\nYour Telegram account is no longer connected to DownAria.\n\n📊 Your quota has returned to the guest limit.\n🔗 Use /link when you want to connect again."
 	case copyUnlinkNotLinked:
 		if id {
-			return "ℹ️ Tidak ada akun yang tertaut."
+			return "ℹ️ Belum Ada Akun Tertaut\n\nTelegram kamu belum terhubung dengan akun DownAria mana pun.\n\n🔗 Gunakan /link <kode> untuk menghubungkan akun."
 		}
-		return "ℹ️ No account is currently linked."
+		return "ℹ️ No Linked Account\n\nYour Telegram is not linked to a DownAria account yet.\n\n🔗 Use /link <code> to connect your account."
 	case copyProcessing:
-		if id {
-			return "⏳ Processing..."
-		}
 		return "⏳ Processing..."
 	case copyExtracting:
 		if id {
-			return "⏳ Mengekstrak..."
+			return "⏳ Mengekstrak media..."
 		}
-		return "⏳ Extracting..."
+		return "⏳ Extracting media..."
 	case copyExtractingSource:
 		if id {
 			return "Mengekstrak sumber..."
@@ -208,34 +205,28 @@ func localized(locale Locale, key copyKey) string {
 		}
 		return "Choose a download quality:"
 	case copyMenuHelp:
-		if id {
-			return "Help"
-		}
 		return "Help"
 	case copyMenuStatus:
-		if id {
-			return "Status"
-		}
 		return "Status"
 	case copyServerBusy:
 		if id {
-			return "⏳ Server sedang sibuk, coba lagi sebentar."
+			return "⏳ Server Sedang Sibuk\n\nServer sedang melayani banyak permintaan.\n⏰ Silakan coba lagi dalam beberapa saat."
 		}
-		return "⏳ Server is busy, please try again shortly."
+		return "⏳ Server Is Busy\n\nThe server is handling many requests right now.\n⏰ Please try again in a moment."
 	case copyOriginURL:
 		return "Origin URL"
 	case copyOpenDownaria:
 		return "Open in DownAria"
 	case copyDownloading:
 		if id {
-			return "📥 Mengirim Media.."
+			return "📥 Mengirim media..."
 		}
-		return "📥 Sending Media.."
+		return "📥 Sending media..."
 	case copyDownloadComplete:
 		if id {
-			return "Download selesai"
+			return "✅ Download selesai"
 		}
-		return "Download complete"
+		return "✅ Download complete"
 	default:
 		return ""
 	}
@@ -262,16 +253,16 @@ func statusLinkedMessage(locale Locale, plan string, quota Quota) string {
 		planLabel = "FREE"
 	}
 	if locale == LocaleIndonesian {
-		return fmt.Sprintf("👤 Status Akun\n\n🎖️ Plan: %s\n📊 Sisa kuota: %d\n⏰ Reset: %s", planLabel, quota.Remaining, formatReset(quota.ResetAt))
+		return fmt.Sprintf("👤 Status Akun\n\n🎖️ Plan: %s\n📊 Sisa kuota: %d\n⏰ Reset: %s\n\n🔗 Gunakan /unlink untuk melepas tautan akun.", planLabel, quota.Remaining, formatReset(quota.ResetAt))
 	}
-	return fmt.Sprintf("👤 Account status\n\n🎖️ Plan: %s\n📊 Remaining quota: %d\n⏰ Reset: %s", planLabel, quota.Remaining, formatReset(quota.ResetAt))
+	return fmt.Sprintf("👤 Account Status\n\n🎖️ Plan: %s\n📊 Remaining quota: %d\n⏰ Reset: %s\n\n🔗 Use /unlink to disconnect your account.", planLabel, quota.Remaining, formatReset(quota.ResetAt))
 }
 
 func statusUnlinkedMessage(locale Locale, quota Quota) string {
 	if locale == LocaleIndonesian {
-		return fmt.Sprintf("👤 Status Akun\n\n🎖️ Plan: FREE (tamu)\n📊 Sisa kuota: %d\n⏰ Reset: %s\n\n🔗 Tautkan akun dengan /link <kode> dari Console.", quota.Remaining, formatReset(quota.ResetAt))
+		return fmt.Sprintf("👤 Status Akun\n\n🎖️ Plan: FREE (tamu)\n📊 Sisa kuota: %d\n⏰ Reset: %s\n\n📈 Hubungkan akun DownAria untuk mendapatkan kuota Telegram lebih banyak.\n🔗 Gunakan /link <kode> dari Console.", quota.Remaining, formatReset(quota.ResetAt))
 	}
-	return fmt.Sprintf("👤 Account status\n\n🎖️ Plan: FREE (guest)\n📊 Remaining quota: %d\n⏰ Reset: %s\n\n🔗 Link your account with /link <code> from the Console.", quota.Remaining, formatReset(quota.ResetAt))
+	return fmt.Sprintf("👤 Account Status\n\n🎖️ Plan: FREE (guest)\n📊 Remaining quota: %d\n⏰ Reset: %s\n\n📈 Link your DownAria account for a larger Telegram quota.\n🔗 Use /link <code> from the Console.", quota.Remaining, formatReset(quota.ResetAt))
 }
 
 func formatReset(t time.Time) string {

@@ -253,7 +253,7 @@ func (s *Server) newTelegram(ctx context.Context) (*telegramtransport.Runtime, [
 	var callbacks telegramtransport.CallbackStore
 	closers := []func(){}
 	if s.cfg.Environment == telegramtransport.EnvironmentProduction {
-		g, err := telegramtransport.NewRedisGuestQuotaStore(ctx, s.cfg.TelegramRedisURL, 3)
+		g, err := telegramtransport.NewRedisGuestQuotaStore(ctx, s.cfg.TelegramRedisURL, accounts.GuestTelegramQuota)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -290,6 +290,10 @@ func (s *Server) newTelegram(ctx context.Context) (*telegramtransport.Runtime, [
 			closeFn()
 		}
 		return nil, nil, err
+	}
+	// Sync Telegram command menu on every start so deploy always updates it.
+	if syncErr := runtime.SyncCommandMenu(ctx); syncErr != nil {
+		s.log.Warn("telegram: sync command menu", slog.String("error", syncErr.Error()))
 	}
 	return runtime, closers, nil
 }

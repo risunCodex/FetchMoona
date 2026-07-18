@@ -25,15 +25,46 @@ const (
 	PlanMax     Plan = "max"
 )
 
-// DefaultQuota returns the daily quota limit for a given plan.
+// GuestQuotaLimit is the compile-time constant for guest extract/download quota per 6h window.
+const GuestQuotaLimit = 12
+
+// Quota limits per plan per 6-hour rolling window.
+const (
+	GuestWebQuota        = 12   // anonymous web users
+	GuestTelegramQuota   = 30   // Telegram non-linked to account
+	FreeWebQuota         = 30   // web free login
+	FreeTelegramQuota    = 50   // Telegram linked to free account
+	PremiumQuota         = 1000 // premium plan (all channels)
+	MaxQuota             = 5000 // max plan (all channels)
+)
+
+// ChannelLimit returns the per-channel quota limit for a given plan.
+func ChannelLimit(plan Plan, channel Channel) int {
+	switch plan {
+	case PlanPremium:
+		return PremiumQuota
+	case PlanMax:
+		return MaxQuota
+	default: // free
+		switch channel {
+		case ChannelTelegram:
+			return FreeTelegramQuota
+		default:
+			return FreeWebQuota
+		}
+	}
+}
+
+// DefaultQuota returns the per-channel daily quota limit for a given plan
+// (used as the legacy daily_quota_limit in the users table).
 func DefaultQuota(plan Plan) int {
 	switch plan {
 	case PlanPremium:
-		return 500
+		return PremiumQuota
 	case PlanMax:
-		return 5000
+		return MaxQuota
 	default:
-		return 25
+		return FreeWebQuota
 	}
 }
 
@@ -132,9 +163,6 @@ type GuestConsumeResult struct {
 	Remaining int
 	ResetAt   time.Time
 }
-
-// GuestQuotaLimit is the compile-time constant for daily guest extract/download quota.
-const GuestQuotaLimit = 10
 
 // APIKey is a user-scoped API credential. Raw keys are never stored.
 type APIKey struct {
@@ -839,27 +867,28 @@ CREATE TABLE IF NOT EXISTS user_api_keys (
 CREATE INDEX IF NOT EXISTS user_api_keys_active_user_idx
     ON user_api_keys(user_id) WHERE revoked_at IS NULL;
 
--- ── User daily usage ─────────────────────────────────────────────────
-CREATE TABLE IF NOT EXISTS user_daily_usage (
-    user_id       UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    usage_date    DATE NOT NULL,
-    total_used    INTEGER NOT NULL DEFAULT 0 CHECK (total_used >= 0),
+// ── 3: User usage (6-hour rolling window, replaces user_daily_usage) ──
+-- Ensure old daily-UTC tables are gone
+DROP TABLE IF EXISTS user_daily_usage CASCADE;
+DROP TABLE IF EXISTS guest_daily_usage CASCADE;
+
+CREATE TABLE IF NOT EXISTS user_usage (
+    user_id       UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
     web_used      INTEGER NOT NULL DEFAULT 0 CHECK (web_used >= 0),
     telegram_used INTEGER NOT NULL DEFAULT 0 CHECK (telegram_used >= 0),
     api_used      INTEGER NOT NULL DEFAULT 0 CHECK (api_used >= 0),
-    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (user_id, usage_date),
-    CHECK (total_used = web_used + telegram_used + api_used)
+    window_start  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- ── 4: Guest daily usage (no FK to users — guest pool) ────────────────
-CREATE TABLE IF NOT EXISTS guest_daily_usage (
+-- ── 4: Guest usage (6-hour rolling window, replaces guest_daily_usage) ──
+CREATE TABLE IF NOT EXISTS guest_usage (
     channel       TEXT NOT NULL CHECK (channel IN ('web', 'telegram', 'api')),
     identity_hash CHAR(64) NOT NULL CHECK (identity_hash ~ '^[0-9a-f]{64}$'),
-    usage_date    DATE NOT NULL,
     used          INTEGER NOT NULL DEFAULT 0 CHECK (used >= 0),
+    window_start  TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (channel, identity_hash, usage_date)
+    PRIMARY KEY (channel, identity_hash)
 );
 
 -- ── 5: Telegram identities (user_id FK) ───────────────────────────────
@@ -956,7 +985,6 @@ CREATE INDEX IF NOT EXISTS runtime_tasks_status_idx
 -- Ensure additive columns/indexes exist on upgraded databases that predate API keys.
 -- CREATE TABLE IF NOT EXISTS is a no-op on old usage_events, so indexes that need
 -- api_key_id MUST run only after the additive ALTER TABLE below.
-ALTER TABLE user_daily_usage ADD COLUMN IF NOT EXISTS api_used INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE usage_events ADD COLUMN IF NOT EXISTS api_key_id UUID REFERENCES user_api_keys(id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS usage_events_key_time_idx ON usage_events(api_key_id, occurred_at DESC);
 
@@ -988,18 +1016,11 @@ DO $$
 DECLARE item RECORD;
 BEGIN
     FOR item IN SELECT conrelid::regclass AS table_name, conname FROM pg_constraint
-        WHERE contype = 'c' AND conrelid IN ('user_daily_usage'::regclass, 'guest_daily_usage'::regclass,
-        'usage_events'::regclass, 'runtime_tasks'::regclass)
-        AND (pg_get_constraintdef(oid) ILIKE '%channel%' OR pg_get_constraintdef(oid) ILIKE '%total_used%')
+        WHERE contype = 'c' AND conrelid IN ('usage_events'::regclass, 'runtime_tasks'::regclass)
+        AND (pg_get_constraintdef(oid) ILIKE '%channel%')
     LOOP EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I', item.table_name, item.conname); END LOOP;
 END;
 $$;
-ALTER TABLE user_daily_usage DROP CONSTRAINT IF EXISTS user_daily_usage_total_check;
-ALTER TABLE guest_daily_usage DROP CONSTRAINT IF EXISTS guest_daily_usage_channel_check;
-ALTER TABLE usage_events DROP CONSTRAINT IF EXISTS usage_events_channel_check;
-ALTER TABLE runtime_tasks DROP CONSTRAINT IF EXISTS runtime_tasks_channel_check;
-ALTER TABLE user_daily_usage ADD CONSTRAINT user_daily_usage_total_check CHECK (total_used = web_used + telegram_used + api_used);
-ALTER TABLE guest_daily_usage ADD CONSTRAINT guest_daily_usage_channel_check CHECK (channel IN ('web', 'telegram', 'api'));
 ALTER TABLE usage_events ADD CONSTRAINT usage_events_channel_check CHECK (channel IN ('web', 'telegram', 'api'));
 ALTER TABLE runtime_tasks ADD CONSTRAINT runtime_tasks_channel_check CHECK (channel IN ('web', 'telegram', 'api'));
 
