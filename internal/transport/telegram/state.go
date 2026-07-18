@@ -71,6 +71,10 @@ type MediaUpload struct {
 	Caption string
 	Video   bool
 	Buttons []URLButton
+
+	// CallbackButtons are rendered in the same inline keyboard as Buttons,
+	// grouped into rows of up to 2 buttons per row.
+	CallbackButtons []CallbackButton
 }
 
 // CallbackButton is an opaque inline callback. CallbackData is a short token,

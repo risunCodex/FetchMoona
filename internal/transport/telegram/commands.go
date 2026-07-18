@@ -286,33 +286,6 @@ func (d *CommandDispatcher) download(ctx context.Context, actor Actor, rawURL st
 	if deliveredItem == nil {
 		return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyFileTooLarge))
 	}
-
-	// Send alternative quality callback button
-	for _, c := range candidates {
-		if c.Quality != deliveredItem.Quality {
-			altLabel := "SD"
-			if isSDQuality(*deliveredItem) {
-				altLabel = "HD"
-			}
-			token, err := d.callbacks.Issue(ctx, actor.TelegramUserID, CallbackAction{
-				Quality: &QualityAction{
-					URL:     c.URL,
-					Quality: c.Quality,
-				},
-			})
-			if err == nil {
-				_ = d.messenger.SendQualityButtons(ctx, actor.ChatID,
-					fmt.Sprintf("✅ %s", localized(actor.Locale, copyDownloadComplete)),
-					[]CallbackButton{{
-						Text:         altLabel,
-						CallbackData: qualityCallbackPrefix + token,
-					}},
-					URLButton{Text: localized(actor.Locale, copyOriginURL), URL: result.SourceURL},
-				)
-			}
-			break
-		}
-	}
 	return nil
 }
 
@@ -367,18 +340,51 @@ func (d *CommandDispatcher) downloadItem(ctx context.Context, actor Actor, princ
 		SizeBytes:   info.Size(),
 		Path:        artifact.Path,
 	}
-	label := "𝗛𝗗"
-	if isSDQuality(item) {
-		label = "𝗦𝗗"
-	}
-	buttons := make([]URLButton, 0, 2)
-	if strings.HasPrefix(result.SourceURL, "http://") || strings.HasPrefix(result.SourceURL, "https://") {
-		buttons = append(buttons, URLButton{Text: label, URL: result.SourceURL}, URLButton{Text: localized(actor.Locale, copyOriginURL), URL: result.SourceURL})
-	}
 	author := html.EscapeString(truncateRunes(result.Author, 180))
 	title := html.EscapeString(truncateRunes(result.Title, 780))
 	caption := fmt.Sprintf("<b>%s</b>\n%s", author, title)
-	err = d.messenger.SendMedia(ctx, actor.ChatID, MediaUpload{DocumentUpload: upload, Caption: caption, Video: strings.HasPrefix(upload.ContentType, "video/"), Buttons: buttons})
+
+	// Find alternative quality for callback button
+	altLabel := ""
+	if isSDQuality(item) {
+		altLabel = "𝗛𝗗"
+	} else {
+		altLabel = "𝗦𝗗"
+	}
+	var altCallbackToken string
+	for _, alt := range result.Media {
+		if alt.Quality != item.Quality && alt.URL != "" && alt.FileSize <= telegramDocumentLimit {
+			token, err := d.callbacks.Issue(ctx, actor.TelegramUserID, CallbackAction{
+				Quality: &QualityAction{
+					URL:     alt.URL,
+					Quality: alt.Quality,
+				},
+			})
+			if err == nil {
+				altCallbackToken = qualityCallbackPrefix + token
+			}
+			break
+		}
+	}
+
+	mediaUpload := MediaUpload{
+		DocumentUpload: upload,
+		Caption:        caption,
+		Video:          strings.HasPrefix(upload.ContentType, "video/"),
+	}
+	if altCallbackToken != "" {
+		mediaUpload.CallbackButtons = []CallbackButton{{
+			Text:         altLabel,
+			CallbackData: altCallbackToken,
+		}}
+	}
+	if strings.HasPrefix(result.SourceURL, "http://") || strings.HasPrefix(result.SourceURL, "https://") {
+		mediaUpload.Buttons = []URLButton{{
+			Text: localized(actor.Locale, copyOriginURL),
+			URL:  result.SourceURL,
+		}}
+	}
+	err = d.messenger.SendMedia(ctx, actor.ChatID, mediaUpload)
 	cleanupArtifact(artifact.Path)
 	if err != nil {
 		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copySendFileFailed))

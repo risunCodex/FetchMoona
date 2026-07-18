@@ -213,10 +213,22 @@ func (c *Client) SendMedia(ctx context.Context, chatID int64, upload MediaUpload
 			_ = writer.WriteField("caption", upload.Caption)
 			_ = writer.WriteField("parse_mode", "HTML")
 		}
-		if len(upload.Buttons) > 0 {
-			rows := make([][]map[string]string, 0, len(upload.Buttons))
-			for _, button := range upload.Buttons {
-				rows = append(rows, []map[string]string{{"text": button.Text, "url": button.URL}})
+		if len(upload.Buttons) > 0 || len(upload.CallbackButtons) > 0 {
+			allButtons := make([]map[string]string, 0, len(upload.Buttons)+len(upload.CallbackButtons))
+			for _, b := range upload.Buttons {
+				allButtons = append(allButtons, map[string]string{"text": b.Text, "url": b.URL})
+			}
+			for _, b := range upload.CallbackButtons {
+				allButtons = append(allButtons, map[string]string{"text": b.Text, "callback_data": b.CallbackData})
+			}
+			// Group into rows of up to 2 buttons per row.
+			rows := make([][]map[string]string, 0, (len(allButtons)+1)/2)
+			for i := 0; i < len(allButtons); i += 2 {
+				end := i + 2
+				if end > len(allButtons) {
+					end = len(allButtons)
+				}
+				rows = append(rows, allButtons[i:end])
 			}
 			markup, marshalErr := json.Marshal(map[string]any{"inline_keyboard": rows})
 			if marshalErr != nil {
