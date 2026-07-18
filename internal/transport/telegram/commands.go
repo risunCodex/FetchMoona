@@ -333,8 +333,9 @@ func (d *CommandDispatcher) downloadItem(ctx context.Context, actor Actor, princ
 	title := html.EscapeString(truncateRunes(result.Title, 780))
 	caption := fmt.Sprintf("<b>%s</b>\n%s", author, title)
 
-	// Show sending status before uploading to Telegram
+	// Show sending status and presence before uploading to Telegram
 	_ = d.messenger.EditMessage(ctx, actor.ChatID, statusID, localized(actor.Locale, copyDownloading))
+	_ = d.messenger.SendChatAction(ctx, actor.ChatID, ChatActionUploadDocument)
 
 	// Build buttons: [alternative quality URL] [Origin URL] side by side
 	buttons := make([]URLButton, 0, 2)

@@ -173,6 +173,16 @@ func (c *Client) DeleteMessage(ctx context.Context, chatID, messageID int64) err
 	})
 }
 
+func (c *Client) SendChatAction(ctx context.Context, chatID int64, action string) error {
+	if chatID <= 0 {
+		return nil
+	}
+	return c.call(ctx, "sendChatAction", map[string]any{
+		"chat_id": chatID,
+		"action":  action,
+	})
+}
+
 // SendDocument uploads one already-downloaded regular artifact. The client
 // never fetches source URLs and verifies the dispatcher-provided size before
 // streaming a bounded multipart body to Telegram.

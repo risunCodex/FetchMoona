@@ -93,11 +93,27 @@ type URLButton struct {
 
 // Messenger is the small Telegram output boundary used by commands. A direct
 // Telegram HTTP implementation can satisfy it without a bot framework.
+// Chat action types for SendChatAction (sendChatAction API).
+const (
+	ChatActionTyping         = "typing"
+	ChatActionUploadPhoto    = "upload_photo"
+	ChatActionRecordVideo    = "record_video"
+	ChatActionUploadVideo    = "upload_video"
+	ChatActionRecordVoice    = "record_voice"
+	ChatActionUploadVoice    = "upload_voice"
+	ChatActionUploadDocument = "upload_document"
+	ChatActionChooseSticker  = "choose_sticker"
+	ChatActionFindLocation   = "find_location"
+	ChatActionRecordVideoNote = "record_video_note"
+	ChatActionUploadVideoNote = "upload_video_note"
+)
+
 type Messenger interface {
 	SendMessage(ctx context.Context, chatID int64, text string) error
 	SendMessageID(ctx context.Context, chatID int64, text string) (int64, error)
 	EditMessage(ctx context.Context, chatID, messageID int64, text string) error
 	DeleteMessage(ctx context.Context, chatID, messageID int64) error
+	SendChatAction(ctx context.Context, chatID int64, action string) error
 	SendDocument(ctx context.Context, chatID int64, upload DocumentUpload) error
 	SendMedia(ctx context.Context, chatID int64, upload MediaUpload) error
 	SendFallbackButton(ctx context.Context, chatID int64, text, callbackData string) error
