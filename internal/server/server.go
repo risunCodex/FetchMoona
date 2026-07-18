@@ -51,6 +51,7 @@ type Config struct {
 	AccountLinkCodeTTL                                                                         time.Duration
 	AccountTelemetryPepper                                                                     string
 	Environment, TelegramBotToken, TelegramWebhookURL, TelegramWebhookSecret, TelegramRedisURL string
+	TelegramAdminIDs                                                                           []int64
 	TelegramMaxBodyBytes                                                                       int64
 	RedisURL                                                                                   string
 	RedisMaxConns, RedisMinConns                                                               int
@@ -67,7 +68,7 @@ func Load() (Config, error) {
 		Host: envOr("HOST", "127.0.0.1"), Port: envOr("PORT", "8080"), LogLevel: envOr("LOG_LEVEL", "info"), LogFormat: envOr("LOG_FORMAT", "pretty"),
 		ExtractTimeout: envDuration("EXTRACT_TIMEOUT", 60*time.Second), DownloadStaleTimeout: envDuration("DOWNLOAD_STALE_TIMEOUT", 100*time.Second), DownloadConcurrency: envIntClamped("DOWNLOAD_CONCURRENCY", 8, 1, 64), MaxConcurrentDownloads: envIntClamped("MAX_CONCURRENT_DOWNLOADS", 20, 1, 100), MaxConcurrentPerIP: envIntClamped("MAX_CONCURRENT_PER_IP", 3, 1, 20), DownloadQueueTimeout: envDuration("DOWNLOAD_QUEUE_TIMEOUT", 10*time.Second), MaxFileSizeMB: envIntClamped("MAX_FILE_SIZE_MB", 892, 0, 10240), RateLimitRPM: envIntClamped("RATE_LIMIT_RPM", 60, 0, 1000), BodySizeLimitMB: envIntClamped("BODY_SIZE_LIMIT_MB", 10, 1, 100), ShutdownTimeout: envDuration("SHUTDOWN_TIMEOUT", 15*time.Second), TaskTTL: envDuration("TASK_TTL", 30*time.Minute), MaxTrackedTasks: envIntClamped("MAX_TRACKED_TASKS", 100, 10, 10000), DownloadDir: strings.TrimSpace(os.Getenv("DOWNLOAD_DIR")), MinDiskSpaceGB: envIntClamped("MIN_DISK_SPACE_GB", 0, 0, 1000),
 		DatabaseURL: envOr("DATABASE_URL", ""), DatabaseMaxConns: envIntClamped("DATABASE_MAX_CONNS", 10, 1, 100), DatabaseMinConns: envIntClamped("DATABASE_MIN_CONNS", 0, 0, 100), AccountsEnabled: envBool("ACCOUNTS_ENABLED", false), AllowRegistration: envBool("ALLOW_REGISTRATION", true), AccountLinkCodeTTL: envDuration("ACCOUNT_LINK_CODE_TTL", 10*time.Minute), AccountTelemetryPepper: envOr("ACCOUNT_TELEMETRY_PEPPER", ""),
-		Environment: envOr("APP_ENV", ""), TelegramBotToken: envOr("TELEGRAM_BOT_TOKEN", ""), TelegramWebhookURL: envOr("TELEGRAM_WEBHOOK_URL", ""), TelegramWebhookSecret: envOr("TELEGRAM_WEBHOOK_SECRET", ""), TelegramRedisURL: envOr("TELEGRAM_REDIS_URL", ""), TelegramMaxBodyBytes: int64(envIntClamped("TELEGRAM_MAX_BODY_BYTES", 1048576, 1, 4194304)),
+		Environment: envOr("APP_ENV", ""), TelegramBotToken: envOr("TELEGRAM_BOT_TOKEN", ""), TelegramWebhookURL: envOr("TELEGRAM_WEBHOOK_URL", ""), TelegramWebhookSecret: envOr("TELEGRAM_WEBHOOK_SECRET", ""), TelegramRedisURL: envOr("TELEGRAM_REDIS_URL", ""), TelegramAdminIDs: envInt64List("TELEGRAM_ADMIN_IDS"), TelegramMaxBodyBytes: int64(envIntClamped("TELEGRAM_MAX_BODY_BYTES", 1048576, 1, 4194304)),
 		RedisURL: envOr("REDIS_URL", ""), RedisMaxConns: envIntClamped("REDIS_MAX_CONNS", 10, 1, 100), RedisMinConns: envIntClamped("REDIS_MIN_CONNS", 0, 0, 100), HMACSecret: envOr("HMAC_SECRET", ""), AllowedOrigin: envOr("ALLOWED_ORIGIN", ""), HMACMaxAge: envDuration("HMAC_MAX_AGE", 5*time.Minute), ReadHeaderTimeout: envDuration("READ_HEADER_TIMEOUT", 10*time.Second), ReadTimeout: envDuration("READ_TIMEOUT", 30*time.Second), WriteTimeout: envDuration("WRITE_TIMEOUT", 60*time.Second), IdleTimeout: envDuration("IDLE_TIMEOUT", 60*time.Second),
 	}
 	if err := cfg.validate(); err != nil {
@@ -280,11 +281,11 @@ func (s *Server) newTelegram(ctx context.Context) (*telegramtransport.Runtime, [
 		}
 		callbacks = c
 	}
-	quota, err := telegramtransport.NewAccountQuotaAdapter(s.store, guests)
+	quota, err := telegramtransport.NewAccountQuotaAdapter(s.store, guests, telegramtransport.WithAdminTelegramIDs(s.cfg.TelegramAdminIDs))
 	if err != nil {
 		return nil, nil, err
 	}
-	runtime, err := telegramtransport.NewRuntime(telegramtransport.Config{Environment: s.cfg.Environment, BotToken: s.cfg.TelegramBotToken, WebhookURL: s.cfg.TelegramWebhookURL, WebhookSecret: s.cfg.TelegramWebhookSecret, RedisURL: s.cfg.TelegramRedisURL, MaxBodyBytes: s.cfg.TelegramMaxBodyBytes, ShutdownTimeout: s.cfg.ShutdownTimeout}, telegramtransport.Dependencies{Accounts: quota, Downloader: s.service, Callbacks: callbacks, Ready: &s.readiness.BotTelegramReachable})
+	runtime, err := telegramtransport.NewRuntime(telegramtransport.Config{Environment: s.cfg.Environment, BotToken: s.cfg.TelegramBotToken, WebhookURL: s.cfg.TelegramWebhookURL, WebhookSecret: s.cfg.TelegramWebhookSecret, RedisURL: s.cfg.TelegramRedisURL, AdminUserIDs: s.cfg.TelegramAdminIDs, MaxBodyBytes: s.cfg.TelegramMaxBodyBytes, ShutdownTimeout: s.cfg.ShutdownTimeout}, telegramtransport.Dependencies{Accounts: quota, Downloader: s.service, Callbacks: callbacks, Ready: &s.readiness.BotTelegramReachable})
 	if err != nil {
 		for _, closeFn := range closers {
 			closeFn()
@@ -414,6 +415,28 @@ func envDuration(k string, d time.Duration) time.Duration {
 	}
 	return n
 }
+func envInt64List(key string) []int64 {
+	value := strings.TrimSpace(os.Getenv(key))
+	if value == "" {
+		return nil
+	}
+	seen := make(map[int64]struct{})
+	ids := make([]int64, 0)
+	for _, raw := range strings.Split(value, ",") {
+		id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+		if err != nil || id <= 0 {
+			slog.Warn("server: ignoring invalid Telegram admin ID", "key", key)
+			continue
+		}
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
 func envIntClamped(k string, d, min, max int) int {
 	v := os.Getenv(k)
 	if v == "" {

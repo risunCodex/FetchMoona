@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -74,6 +75,8 @@ func (d *CommandDispatcher) dispatchMessage(ctx context.Context, message Message
 		return d.messenger.SendMessage(ctx, actor.ChatID, localized(actor.Locale, copyHelp))
 	case "/status":
 		return d.status(ctx, actor)
+	case "/admin":
+		return d.adminStatus(ctx, actor)
 	case "/link":
 		return d.linkAccount(ctx, actor, argument)
 	case "/unlink":
@@ -124,6 +127,9 @@ func (d *CommandDispatcher) dispatchCallback(ctx context.Context, callback Callb
 
 	action, err := d.callbacks.Consume(ctx, actor.TelegramUserID, strings.TrimPrefix(callback.Data, prefix))
 	if err != nil {
+		if !errors.Is(err, ErrCallbackExpired) && !errors.Is(err, ErrCallbackReplay) && !errors.Is(err, ErrCallbackOwner) {
+			slog.Error("telegram callback consume failed", "action", prefix, "chat_id", actor.ChatID, "error", err)
+		}
 		return d.messenger.AnswerCallback(ctx, callback.ID, localized(actor.Locale, copyCallbackExpired))
 	}
 	if action.Fallback != nil {
@@ -135,10 +141,7 @@ func (d *CommandDispatcher) dispatchCallback(ctx context.Context, callback Callb
 
 	_ = d.messenger.AnswerCallback(ctx, callback.ID, localized(actor.Locale, copyProcessing))
 	if action.Mp3 != nil {
-		statusID, _ := d.messenger.SendMessageID(ctx, actor.ChatID, localized(actor.Locale, copyConverting))
-		if tooLarge, _ := d.convertAndSendMp3(ctx, actor, action.Mp3.URL, statusID); tooLarge {
-			_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyFileTooLarge))
-		}
+		d.startMP3Conversion(actor, action.Mp3.URL)
 		return nil
 	}
 	statusID, _ := d.messenger.SendMessageID(ctx, actor.ChatID, localized(actor.Locale, copyDownloading))
@@ -194,6 +197,17 @@ func (d *CommandDispatcher) setLocale(ctx context.Context, callbackID string, ac
 		return d.messenger.SendMessage(ctx, actor.ChatID, "✅ Bahasa diubah ke Bahasa Indonesia.")
 	}
 	return d.messenger.SendMessage(ctx, actor.ChatID, "✅ Language changed to English.")
+}
+
+func (d *CommandDispatcher) adminStatus(ctx context.Context, actor Actor) error {
+	account, _, err := d.accounts.Status(ctx, actor)
+	if err != nil || !account.Admin {
+		return d.messenger.SendMessage(ctx, actor.ChatID, localized(actor.Locale, copyUnknown))
+	}
+	if actor.Locale == LocaleIndonesian {
+		return d.messenger.SendMessage(ctx, actor.ChatID, "🛡️ Mode Admin Aktif\n\nTelegram ID kamu diizinkan oleh konfigurasi server. Download Telegram tidak mengonsumsi kuota.")
+	}
+	return d.messenger.SendMessage(ctx, actor.ChatID, "🛡️ Admin Mode Active\n\nYour Telegram ID is allowed by server configuration. Telegram downloads do not consume quota.")
 }
 
 func (d *CommandDispatcher) status(ctx context.Context, actor Actor) error {
@@ -266,6 +280,15 @@ func (d *CommandDispatcher) download(ctx context.Context, actor Actor, rawURL st
 
 	_ = d.messenger.EditMessage(ctx, actor.ChatID, statusID, progressText(localized(actor.Locale, copyResolvingMedia), 5, 8))
 
+	if isGalleryResult(result) {
+		if err := d.downloadGallery(ctx, actor, principal, result, statusID); err != nil {
+			return err
+		}
+		_ = d.messenger.DeleteMessage(ctx, actor.ChatID, statusID)
+		_ = d.messenger.DeleteMessage(ctx, actor.ChatID, actor.MessageID)
+		return nil
+	}
+
 	candidates := automaticQualityCandidates(result.Media)
 	if lowQuality {
 		candidates = automaticSDQualityCandidates(result.Media)
@@ -292,6 +315,71 @@ func (d *CommandDispatcher) download(ctx context.Context, actor Actor, rawURL st
 	}
 	// Delete the user's original URL message
 	_ = d.messenger.DeleteMessage(ctx, actor.ChatID, actor.MessageID)
+	return nil
+}
+
+func isGalleryResult(result *downloader.Result) bool {
+	if result == nil || len(result.Media) < 2 {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(result.ContentType)) {
+	case "image", "carousel":
+		return true
+	default:
+		return false
+	}
+}
+
+func (d *CommandDispatcher) downloadGallery(ctx context.Context, actor Actor, principal downloader.Principal, result *downloader.Result, statusID int64) error {
+	for start := 0; start < len(result.Media); start += telegramAlbumItemLimit {
+		end := start + telegramAlbumItemLimit
+		if end > len(result.Media) {
+			end = len(result.Media)
+		}
+		if err := d.downloadGalleryBatch(ctx, actor, principal, result, result.Media[start:end], statusID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *CommandDispatcher) downloadGalleryBatch(ctx context.Context, actor Actor, principal downloader.Principal, result *downloader.Result, items []downloader.MediaItem, statusID int64) error {
+	uploads := make([]MediaAlbumItem, 0, len(items))
+	paths := make([]string, 0, len(items))
+	defer func() {
+		for _, path := range paths {
+			cleanupArtifact(path)
+		}
+	}()
+
+	for _, item := range items {
+		filename := item.Filename
+		if filename == "" {
+			filename = downloader.BuildFilename(downloader.FilenameConfig{Author: result.Author, Title: result.Title, PostID: result.PostID, Platform: result.Platform, Ext: item.Ext})
+		}
+		artifact, err := d.downloader.DownloadAndWait(ctx, principal, downloader.DownloadRequest{URL: item.URL, AudioURL: item.AudioURL, SourceURL: result.SourceURL, Filename: filename, Author: result.Author, Title: result.Title, Platform: result.Platform, PostID: result.PostID, Ext: item.Ext})
+		if err != nil {
+			return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyDownloadFailed))
+		}
+		paths = append(paths, artifact.Path)
+		info, err := os.Lstat(artifact.Path)
+		if err != nil || !info.Mode().IsRegular() || info.Size() > telegramDocumentLimit {
+			return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyFileTooLarge))
+		}
+		contentType := downloader.MIMEFromExt(filepath.Ext(artifact.Path), "application/octet-stream")
+		if !strings.HasPrefix(contentType, "image/") && !strings.HasPrefix(contentType, "video/") {
+			return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyNoFormats))
+		}
+		uploads = append(uploads, MediaAlbumItem{DocumentUpload: DocumentUpload{Filename: downloader.SafeFilename(filepath.Base(artifact.Path)), ContentType: contentType, SizeBytes: info.Size(), Path: artifact.Path}, Video: strings.HasPrefix(contentType, "video/")})
+	}
+
+	if len(uploads) == 1 {
+		return d.messenger.SendMedia(ctx, actor.ChatID, MediaUpload{DocumentUpload: uploads[0].DocumentUpload, Caption: buildMediaCaption(result), Video: uploads[0].Video})
+	}
+	_ = d.messenger.SendChatAction(ctx, actor.ChatID, ChatActionUploadPhoto)
+	if err := d.messenger.SendMediaAlbum(ctx, actor.ChatID, MediaAlbumUpload{Items: uploads, Caption: buildMediaCaption(result)}); err != nil {
+		return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copySendFileFailed))
+	}
 	return nil
 }
 
@@ -393,11 +481,13 @@ func buildMediaCaption(result *downloader.Result) string {
 func (d *CommandDispatcher) mediaKeyboard(ctx context.Context, actor Actor, result *downloader.Result, item downloader.MediaItem) [][]InlineButton {
 	rows := make([][]InlineButton, 0, 2)
 
-	// Row 1: Convert to MP3 callback (only if the source likely carries audio)
-	if token, err := d.callbacks.Issue(ctx, actor.TelegramUserID, CallbackAction{Mp3: &Mp3Action{URL: result.SourceURL}}); err == nil && token != "" {
-		rows = append(rows, []InlineButton{
-			{Text: localized(actor.Locale, copyMenuConvert), CallbackData: mp3CallbackPrefix + token},
-		})
+	// Row 1: MP3 conversion is meaningful only for extracted video.
+	if strings.EqualFold(strings.TrimSpace(result.ContentType), "video") {
+		if token, err := d.callbacks.Issue(ctx, actor.TelegramUserID, CallbackAction{Mp3: &Mp3Action{URL: result.SourceURL}}); err == nil && token != "" {
+			rows = append(rows, []InlineButton{
+				{Text: localized(actor.Locale, copyMenuConvert), CallbackData: mp3CallbackPrefix + token},
+			})
+		}
 	}
 
 	// Row 2: alternative-quality URL + Origin URL, side by side
@@ -426,6 +516,28 @@ func (d *CommandDispatcher) alternativeQualityButton(result *downloader.Result, 
 }
 
 // waitForTask polls the downloader service until the task finishes.
+const mp3CallbackTimeout = 10 * time.Minute
+
+// startMP3Conversion acknowledges the inline callback before starting work.
+// Telegram retries webhook requests that take too long; keeping conversion off
+// the request path prevents a retry from consuming the one-time MP3 token.
+func (d *CommandDispatcher) startMP3Conversion(actor Actor, sourceURL string) {
+	go func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				slog.Error("telegram MP3 conversion worker panicked", "chat_id", actor.ChatID, "panic", recovered)
+			}
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), mp3CallbackTimeout)
+		defer cancel()
+		statusID, _ := d.messenger.SendMessageID(ctx, actor.ChatID, localized(actor.Locale, copyConverting))
+		if tooLarge, _ := d.convertAndSendMp3(ctx, actor, sourceURL, statusID); tooLarge {
+			_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyFileTooLarge))
+		}
+	}()
+}
+
 func waitForTask(ctx context.Context, s *downloader.Service, taskID string) (downloader.Artifact, error) {
 	ticker := time.NewTicker(150 * time.Millisecond)
 	defer ticker.Stop()

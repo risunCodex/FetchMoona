@@ -105,6 +105,7 @@ Keep every secret server-side and use **distinct random values per environment**
 | `TELEGRAM_BOT_TOKEN` | Telegram Bot API identity. | Rotate in BotFather, then restart the unified `fetchmoona` server. Never reuse archived tokens. |
 | `TELEGRAM_WEBHOOK_SECRET` | Verifies Telegram webhook requests. | Update bot webhook configuration and restart the bot together. |
 | `TELEGRAM_REDIS_URL` | Shared callback/guest-quota Redis connection for production bot replicas. Requires a Redis-protocol `redis://` or TLS `rediss://` endpoint. | Replace when credentials rotate; bot fails closed if Redis is unavailable. |
+| `TELEGRAM_ADMIN_IDS` | Comma-separated stable numeric Telegram user IDs allowed to use `/admin` and bypass Telegram quota. | Remove an ID and restart to revoke access; usernames and chat text are never trusted. |
 | `INTERNAL_API_KEY` | Optional remote access credential for protected cookie endpoints. | Existing remote callers lose access until updated. |
 | `DATABASE_URL` | PostgreSQL credentials for canonical account data. | Update both Nuxt and Go deployment configuration if they share the same database. |
 
@@ -142,6 +143,7 @@ The unified server requires the canonical account platform: set `ACCOUNTS_ENABLE
 | `TELEGRAM_WEBHOOK_URL` | (empty) | Required absolute HTTPS Telegram webhook endpoint in production (e.g., `https://api.downaria.web.id/webhook/telegram`). |
 | `TELEGRAM_WEBHOOK_SECRET` | (empty) | Required 32–256 character URL-safe webhook secret in production. |
 | `TELEGRAM_REDIS_URL` | (empty) | Required shared Redis URL in production for one-time callbacks and guest quota. Accepts Redis OSS/redis.io, Redis Cloud, Upstash TCP, and compatible managed Redis through `redis://` or `rediss://`. An Upstash REST `https://` URL is not compatible with this TCP Redis client. |
+| `TELEGRAM_ADMIN_IDS` | (empty) | Comma-separated stable numeric Telegram user IDs. Listed IDs receive a scoped `/admin` command and bypass only Telegram quota charging; no username-based elevation exists. |
 
 ## Supported Platforms
 

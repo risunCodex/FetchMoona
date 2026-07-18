@@ -38,6 +38,7 @@ type Config struct {
 	WebhookURL      string
 	WebhookSecret   string
 	RedisURL        string
+	AdminUserIDs    []int64
 	MaxBodyBytes    int64
 	ShutdownTimeout time.Duration
 }
@@ -107,6 +108,7 @@ type TelegramAPI interface {
 	SetWebhook(ctx context.Context, webhookURL, secret string) error
 	DeleteWebhook(ctx context.Context) error
 	SetCommands(ctx context.Context, languageCode string, commands []BotCommand) error
+	SetUserCommands(ctx context.Context, userID int64, languageCode string, commands []BotCommand) error
 	GetUpdates(ctx context.Context, offset int64, timeoutSeconds int) ([]Update, error)
 }
 
@@ -241,6 +243,39 @@ func (c *Client) SendMedia(ctx context.Context, chatID int64, upload MediaUpload
 	return err
 }
 
+// SendMediaAlbum uploads two through ten local photo/video artifacts as one
+// Telegram media group. Telegram only permits the caption on the first item.
+func (c *Client) SendMediaAlbum(ctx context.Context, chatID int64, upload MediaAlbumUpload) error {
+	if len(upload.Items) < 2 || len(upload.Items) > telegramAlbumLimit {
+		return fmt.Errorf("telegram: media album must contain 2 to %d items", telegramAlbumLimit)
+	}
+	album := make(telebot.Album, 0, len(upload.Items))
+	for index, item := range upload.Items {
+		if item.SizeBytes < 0 || item.SizeBytes > telegramDocLimit || strings.TrimSpace(item.Path) == "" {
+			return fmt.Errorf("telegram: invalid media album item %d", index)
+		}
+		info, err := os.Stat(item.Path)
+		if err != nil || !info.Mode().IsRegular() || info.Size() != item.SizeBytes {
+			return fmt.Errorf("telegram: media album artifact %d changed or is unsafe", index)
+		}
+		filename := item.Filename
+		if filename == "" {
+			filename = filepathBase(item.Path)
+		}
+		caption := ""
+		if index == 0 {
+			caption = upload.Caption
+		}
+		if item.Video {
+			album = append(album, &telebot.Video{File: telebot.FromDisk(item.Path), Caption: caption, FileName: filename})
+			continue
+		}
+		album = append(album, &telebot.Photo{File: telebot.FromDisk(item.Path), Caption: caption})
+	}
+	_, err := c.bot.SendAlbum(c.chat(chatID), album, telebot.ModeHTML)
+	return err
+}
+
 // SendDocument uploads one already-downloaded regular artifact.
 func (c *Client) SendDocument(ctx context.Context, chatID int64, upload DocumentUpload) error {
 	return c.SendMedia(ctx, chatID, MediaUpload{DocumentUpload: upload})
@@ -345,6 +380,19 @@ func (c *Client) SetCommands(ctx context.Context, languageCode string, commands 
 		return c.bot.SetCommands(cmds)
 	}
 	return c.bot.SetCommands(cmds, languageCode)
+}
+
+// SetUserCommands pins a command menu to one private-chat member. The stable
+// numeric user ID is used for both private chat and member scope.
+func (c *Client) SetUserCommands(ctx context.Context, userID int64, languageCode string, commands []BotCommand) error {
+	if userID <= 0 {
+		return fmt.Errorf("telegram: command user ID must be positive")
+	}
+	cmds := make([]telebot.Command, 0, len(commands))
+	for _, cmd := range commands {
+		cmds = append(cmds, telebot.Command{Text: cmd.Command, Description: cmd.Description})
+	}
+	return c.bot.SetCommands(cmds, telebot.CommandScope{Type: telebot.CommandScopeChatMember, ChatID: userID, UserID: userID}, languageCode)
 }
 
 // SetChatCommands pins a custom menu to a single chat.
@@ -711,6 +759,11 @@ func (r *Runtime) SyncCommandMenu(ctx context.Context) error {
 			return fmt.Errorf("telegram: register %s command menu: %w", locale, err)
 		}
 	}
+	for _, userID := range r.config.AdminUserIDs {
+		if err := r.api.SetUserCommands(ctx, userID, "", adminCommandsForLocale(LocaleIndonesian)); err != nil {
+			return fmt.Errorf("telegram: register admin command menu for %d: %w", userID, err)
+		}
+	}
 	return nil
 }
 
@@ -737,6 +790,14 @@ func (r *Runtime) Run(ctx context.Context) error {
 	defer r.ready.Store(false)
 	<-ctx.Done()
 	return nil
+}
+
+func adminCommandsForLocale(locale Locale) []BotCommand {
+	commands := append([]BotCommand(nil), commandsForLocale(locale)...)
+	if locale == LocaleEnglish {
+		return append(commands, BotCommand{Command: "admin", Description: "Show bot operator status"})
+	}
+	return append(commands, BotCommand{Command: "admin", Description: "Tampilkan status operator bot"})
 }
 
 func commandsForLocale(locale Locale) []BotCommand {

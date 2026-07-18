@@ -31,8 +31,9 @@ type Actor struct {
 
 // Account is the opaque account identity established by the account domain.
 type Account struct {
-	ID   string
-	Plan string
+	ID    string
+	Plan  string
+	Admin bool
 }
 
 // Quota is safe to expose in a chat status response.
@@ -83,6 +84,20 @@ type MediaUpload struct {
 	KeyboardRows [][]InlineButton
 }
 
+// MediaAlbumItem is one photo or video entry in a Telegram media group.
+// Telegram albums accept two through ten items and only photo/video media.
+type MediaAlbumItem struct {
+	DocumentUpload
+	Video bool
+}
+
+// MediaAlbumUpload carries a gallery. Its caption is attached to the first
+// item because Bot API media groups cannot carry inline keyboards.
+type MediaAlbumUpload struct {
+	Items   []MediaAlbumItem
+	Caption string
+}
+
 // InlineButton is either a URL button (URL != "") or a callback button
 // (CallbackData != ""). Exactly one must be set.
 type InlineButton struct {
@@ -129,6 +144,7 @@ type Messenger interface {
 	SendChatAction(ctx context.Context, chatID int64, action string) error
 	SendDocument(ctx context.Context, chatID int64, upload DocumentUpload) error
 	SendMedia(ctx context.Context, chatID int64, upload MediaUpload) error
+	SendMediaAlbum(ctx context.Context, chatID int64, upload MediaAlbumUpload) error
 	SendFallbackButton(ctx context.Context, chatID int64, text, callbackData string) error
 	SendMenuButtons(ctx context.Context, chatID int64, text string, buttons []CallbackButton) error
 	SendQualityButtons(ctx context.Context, chatID int64, text string, buttons []CallbackButton, extras ...URLButton) error
@@ -161,22 +177,54 @@ type GuestQuotaStore interface {
 // An unlinked identity is handled only through an injected bounded guest policy;
 // a reachable Store error is never downgraded into guest access.
 type AccountQuotaAdapter struct {
-	store  accountStore
-	guests GuestQuotaStore
+	store    accountStore
+	guests   GuestQuotaStore
+	adminIDs map[int64]struct{}
+}
+
+// AccountQuotaOption configures trusted transport-only authorization policy.
+type AccountQuotaOption func(*AccountQuotaAdapter) error
+
+// WithAdminTelegramIDs allows the listed stable numeric Telegram identities to
+// bypass Telegram quota charging. It never trusts usernames or chat text.
+func WithAdminTelegramIDs(ids []int64) AccountQuotaOption {
+	return func(adapter *AccountQuotaAdapter) error {
+		for _, id := range ids {
+			if id <= 0 {
+				return fmt.Errorf("telegram: admin ID must be positive")
+			}
+			adapter.adminIDs[id] = struct{}{}
+		}
+		return nil
+	}
 }
 
 // NewAccountQuotaAdapter creates the account/quota bridge used by the Telegram
 // composition root. Store may be nil only when all callers use the bounded guest
 // policy; guests is always required so production cannot fall back to memory.
-func NewAccountQuotaAdapter(store accountStore, guests GuestQuotaStore) (*AccountQuotaAdapter, error) {
+func NewAccountQuotaAdapter(store accountStore, guests GuestQuotaStore, options ...AccountQuotaOption) (*AccountQuotaAdapter, error) {
 	if guests == nil {
 		return nil, fmt.Errorf("telegram: bounded guest quota store is required")
 	}
-	return &AccountQuotaAdapter{store: store, guests: guests}, nil
+	adapter := &AccountQuotaAdapter{store: store, guests: guests, adminIDs: make(map[int64]struct{})}
+	for _, option := range options {
+		if option == nil {
+			continue
+		}
+		if err := option(adapter); err != nil {
+			return nil, err
+		}
+	}
+	return adapter, nil
 }
 
 func newAccountQuotaAdapter(store accountStore, guestLimit int, now func() time.Time) *AccountQuotaAdapter {
-	return &AccountQuotaAdapter{store: store, guests: newGuestQuota(guestLimit, now)}
+	return &AccountQuotaAdapter{store: store, guests: newGuestQuota(guestLimit, now), adminIDs: make(map[int64]struct{})}
+}
+
+func (a *AccountQuotaAdapter) isAdmin(telegramUserID int64) bool {
+	_, ok := a.adminIDs[telegramUserID]
+	return ok
 }
 
 func (a *AccountQuotaAdapter) ResolveLocale(ctx context.Context, actor Actor) (Locale, error) {
@@ -228,6 +276,9 @@ func (a *AccountQuotaAdapter) SetLocale(ctx context.Context, actor Actor, locale
 func (a *AccountQuotaAdapter) ReserveLink(ctx context.Context, actor Actor) (Account, Quota, error) {
 	if err := validateActor(actor); err != nil {
 		return Account{}, Quota{}, err
+	}
+	if a.isAdmin(actor.TelegramUserID) {
+		return Account{ID: fmt.Sprintf("telegram-admin-%d", actor.TelegramUserID), Plan: "max", Admin: true}, Quota{Remaining: -1}, nil
 	}
 	if a.store == nil {
 		return a.reserveGuest(ctx, actor.TelegramUserID)
@@ -318,6 +369,9 @@ func (a *AccountQuotaAdapter) UnlinkIdentity(ctx context.Context, actor Actor) e
 func (a *AccountQuotaAdapter) Status(ctx context.Context, actor Actor) (Account, Quota, error) {
 	if err := validateActor(actor); err != nil {
 		return Account{}, Quota{}, err
+	}
+	if a.isAdmin(actor.TelegramUserID) {
+		return Account{ID: fmt.Sprintf("telegram-admin-%d", actor.TelegramUserID), Plan: "max", Admin: true}, Quota{Remaining: -1}, nil
 	}
 	if a.store == nil {
 		return a.statusGuest(ctx, actor.TelegramUserID)

@@ -44,6 +44,39 @@ func TestReserveGuestPreservesResetAtOnQuotaExceeded(t *testing.T) {
 	}
 }
 
+func TestAdminTelegramIDBypassesOnlyTelegramQuota(t *testing.T) {
+	adapter, err := NewAccountQuotaAdapter(nil, quotaExceededGuestStore{}, WithAdminTelegramIDs([]int64{5075765463}))
+	if err != nil {
+		t.Fatalf("NewAccountQuotaAdapter() error = %v", err)
+	}
+	account, quota, err := adapter.ReserveLink(context.Background(), Actor{TelegramUserID: 5075765463, ChatID: 5075765463})
+	if err != nil || !account.Admin || account.Plan != "max" || quota.Remaining != -1 {
+		t.Fatalf("admin ReserveLink() = %#v, %#v, %v; want unlimited admin access", account, quota, err)
+	}
+	if _, _, err := adapter.ReserveLink(context.Background(), Actor{TelegramUserID: 7, ChatID: 7}); !errors.Is(err, ErrQuotaExceeded) {
+		t.Fatalf("non-admin ReserveLink() error = %v, want ErrQuotaExceeded", err)
+	}
+}
+
+func TestAdminMenuIsNotPartOfPublicCommands(t *testing.T) {
+	for _, locale := range []Locale{LocaleIndonesian, LocaleEnglish} {
+		for _, command := range commandsForLocale(locale) {
+			if command.Command == "admin" {
+				t.Fatalf("public %s menu must not expose /admin", locale)
+			}
+		}
+		found := false
+		for _, command := range adminCommandsForLocale(locale) {
+			if command.Command == "admin" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("admin %s menu must include /admin", locale)
+		}
+	}
+}
+
 func TestRedisProtocolURLCompatibility(t *testing.T) {
 	valid := []string{
 		"redis://default:password@127.0.0.1:6379/0",                      // Redis OSS / redis.io
@@ -101,6 +134,44 @@ func TestMP3CallbackActionIssuesAndRendersForFacebookVideo(t *testing.T) {
 	}, downloader.MediaItem{Quality: "hd", URL: "https://video.example/hd.mp4"})
 	if len(rows) < 1 || len(rows[0]) != 1 || !strings.HasPrefix(rows[0][0].CallbackData, mp3CallbackPrefix) {
 		t.Fatalf("Facebook video keyboard = %#v, want first MP3 callback row", rows)
+	}
+}
+
+func TestMediaKeyboardOmitsMP3ForNonVideoContent(t *testing.T) {
+	store, err := NewDevelopmentCallbackStore(EnvironmentDevelopment, time.Minute)
+	if err != nil {
+		t.Fatalf("NewDevelopmentCallbackStore() error = %v", err)
+	}
+	dispatcher := &CommandDispatcher{callbacks: store}
+	for _, contentType := range []string{"image", "carousel", "post", "audio"} {
+		t.Run(contentType, func(t *testing.T) {
+			rows := dispatcher.mediaKeyboard(context.Background(), Actor{TelegramUserID: 42, Locale: LocaleEnglish}, &downloader.Result{
+				ContentType: contentType,
+				SourceURL:   "https://example.com/post",
+			}, downloader.MediaItem{})
+			for _, row := range rows {
+				for _, button := range row {
+					if strings.HasPrefix(button.CallbackData, mp3CallbackPrefix) {
+						t.Fatalf("%s keyboard must not expose an MP3 callback: %#v", contentType, rows)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestGalleryResultsUseEveryMediaItem(t *testing.T) {
+	gallery := &downloader.Result{ContentType: "carousel", Media: []downloader.MediaItem{{URL: "https://img.example/1.jpg"}, {URL: "https://img.example/2.jpg"}}}
+	if !isGalleryResult(gallery) {
+		t.Fatal("carousel with multiple items must use the media-group path")
+	}
+	imageGallery := &downloader.Result{ContentType: " IMAGE ", Media: []downloader.MediaItem{{URL: "https://img.example/1.jpg"}, {URL: "https://img.example/2.jpg"}}}
+	if !isGalleryResult(imageGallery) {
+		t.Fatal("image gallery must use the media-group path")
+	}
+	videoVariants := &downloader.Result{ContentType: "video", Media: []downloader.MediaItem{{Quality: "1080p"}, {Quality: "480p"}}}
+	if isGalleryResult(videoVariants) {
+		t.Fatal("video quality variants must not be treated as a gallery")
 	}
 }
 
