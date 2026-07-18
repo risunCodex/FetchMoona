@@ -867,7 +867,7 @@ CREATE TABLE IF NOT EXISTS user_api_keys (
 CREATE INDEX IF NOT EXISTS user_api_keys_active_user_idx
     ON user_api_keys(user_id) WHERE revoked_at IS NULL;
 
-// ── 3: User usage (6-hour rolling window, replaces user_daily_usage) ──
+-- ── 3: User usage (6-hour rolling window, replaces user_daily_usage) ──
 -- Ensure old daily-UTC tables are gone
 DROP TABLE IF EXISTS user_daily_usage CASCADE;
 DROP TABLE IF EXISTS guest_daily_usage CASCADE;
