@@ -73,6 +73,37 @@ func TestAutomaticSDQualityCandidatesPreferLowestSDFormat(t *testing.T) {
 	}
 }
 
+func TestMP3CallbackActionIssuesAndRendersForFacebookVideo(t *testing.T) {
+	store, err := NewDevelopmentCallbackStore(EnvironmentDevelopment, time.Minute)
+	if err != nil {
+		t.Fatalf("NewDevelopmentCallbackStore() error = %v", err)
+	}
+	const owner = int64(42)
+	const sourceURL = "https://www.facebook.com/reel/123"
+	token, err := store.Issue(context.Background(), owner, CallbackAction{Mp3: &Mp3Action{URL: sourceURL}})
+	if err != nil {
+		t.Fatalf("Issue(MP3) error = %v", err)
+	}
+	action, err := store.Consume(context.Background(), owner, token)
+	if err != nil || action.Mp3 == nil || action.Mp3.URL != sourceURL {
+		t.Fatalf("Consume(MP3) = %#v, %v; want source action", action, err)
+	}
+
+	dispatcher := &CommandDispatcher{callbacks: store}
+	rows := dispatcher.mediaKeyboard(context.Background(), Actor{TelegramUserID: owner, Locale: LocaleEnglish}, &downloader.Result{
+		Platform:    "facebook",
+		ContentType: "video",
+		SourceURL:   sourceURL,
+		Media: []downloader.MediaItem{
+			{Quality: "hd", URL: "https://video.example/hd.mp4"},
+			{Quality: "sd", URL: "https://video.example/sd.mp4"},
+		},
+	}, downloader.MediaItem{Quality: "hd", URL: "https://video.example/hd.mp4"})
+	if len(rows) < 1 || len(rows[0]) != 1 || !strings.HasPrefix(rows[0][0].CallbackData, mp3CallbackPrefix) {
+		t.Fatalf("Facebook video keyboard = %#v, want first MP3 callback row", rows)
+	}
+}
+
 func TestBuildReplyMarkupEmitsCallbackDataAndMediaGrid(t *testing.T) {
 	markup := buildReplyMarkup([][]InlineButton{
 		{{Text: "🎧 Convert to MP3", CallbackData: "mp3:token"}},

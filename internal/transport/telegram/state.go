@@ -649,7 +649,17 @@ func newCallbackToken() (string, error) {
 }
 
 func validateCallbackAction(action CallbackAction) error {
-	if (action.Fallback == nil) == (action.Quality == nil) {
+	actions := 0
+	if action.Fallback != nil {
+		actions++
+	}
+	if action.Quality != nil {
+		actions++
+	}
+	if action.Mp3 != nil {
+		actions++
+	}
+	if actions != 1 {
 		return fmt.Errorf("telegram: callback action must contain exactly one action")
 	}
 	if action.Fallback != nil {
@@ -661,8 +671,14 @@ func validateCallbackAction(action CallbackAction) error {
 		}
 		return nil
 	}
-	if strings.TrimSpace(action.Quality.URL) == "" || strings.TrimSpace(action.Quality.Quality) == "" {
-		return fmt.Errorf("telegram: quality callback action is incomplete")
+	if action.Quality != nil {
+		if strings.TrimSpace(action.Quality.URL) == "" || strings.TrimSpace(action.Quality.Quality) == "" {
+			return fmt.Errorf("telegram: quality callback action is incomplete")
+		}
+		return nil
+	}
+	if strings.TrimSpace(action.Mp3.URL) == "" {
+		return fmt.Errorf("telegram: MP3 callback action is incomplete")
 	}
 	return nil
 }
