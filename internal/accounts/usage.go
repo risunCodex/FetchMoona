@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"math"
 	"net/netip"
 	"net/url"
 	"strconv"
@@ -153,6 +154,9 @@ func (s *Store) consumeTx(ctx context.Context, tx pgx.Tx, input ConsumeInput) (C
 	}
 	if statusErr := userStatusError(status); statusErr != nil {
 		return ConsumeResult{Plan: string(plan), Limit: limit, ResetAt: resetAt}, statusErr
+	}
+	if limit <= 0 {
+		limit = math.MaxInt32
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO user_daily_usage (user_id, usage_date)

@@ -296,19 +296,21 @@ func (c *Client) SendQualityButtons(ctx context.Context, chatID int64, text stri
 	if len(buttons) == 0 || len(buttons) > telegramAlbumItemLimit {
 		return fmt.Errorf("telegram: quality button count must be 1 to %d", telegramAlbumItemLimit)
 	}
-	keyboard := make([][]map[string]string, 0, len(buttons)+len(extras))
+	keyboard := make([][]map[string]string, 0, 1+len(extras))
+	row := make([]map[string]string, 0, len(buttons)+len(extras))
 	for _, button := range buttons {
 		if strings.TrimSpace(button.Text) == "" || len(button.CallbackData) == 0 || len(button.CallbackData) > 64 {
 			return fmt.Errorf("telegram: invalid quality callback button")
 		}
-		keyboard = append(keyboard, []map[string]string{{"text": button.Text, "callback_data": button.CallbackData}})
+		row = append(row, map[string]string{"text": button.Text, "callback_data": button.CallbackData})
 	}
 	for _, extra := range extras {
 		if strings.TrimSpace(extra.Text) == "" || strings.TrimSpace(extra.URL) == "" {
 			continue
 		}
-		keyboard = append(keyboard, []map[string]string{{"text": extra.Text, "url": extra.URL}})
+		row = append(row, map[string]string{"text": extra.Text, "url": extra.URL})
 	}
+	keyboard = append(keyboard, row)
 	return c.call(ctx, "sendMessage", map[string]any{"chat_id": chatID, "text": text, "reply_markup": map[string]any{"inline_keyboard": keyboard}})
 }
 

@@ -59,6 +59,7 @@ const (
 	copyOriginURL
 	copyOpenDownaria
 	copyDownloading
+	copyDownloadComplete
 )
 
 func localized(locale Locale, key copyKey) string {
@@ -227,9 +228,14 @@ func localized(locale Locale, key copyKey) string {
 		return "Open in DownAria"
 	case copyDownloading:
 		if id {
-			return "📥 Menyiapkan %s..."
+			return "📥 Mengirim Media.."
 		}
-		return "📥 Preparing %s..."
+		return "📥 Sending Media.."
+	case copyDownloadComplete:
+		if id {
+			return "Download selesai"
+		}
+		return "Download complete"
 	default:
 		return ""
 	}
