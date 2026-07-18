@@ -76,9 +76,9 @@ func localized(locale Locale, key copyKey) string {
 		return "👋 Welcome to DownAria Bot!\n\n🤖 I can help download media from YouTube, Instagram, TikTok, Facebook, Twitter/X, and more.\n\n📤 Send a URL to start downloading.\n📖 Type /help to see every command."
 	case copyHelp:
 		if id {
-			return "📖 Bantuan DownAria\n\n🎯 Perintah utama:\n/start — mulai bot\n/help — tampilkan bantuan\n/status — cek akun dan kuota\n/link <kode> — hubungkan akun DownAria\n/unlink — lepas tautan akun\n/dl <URL> — unduh media\n\n💡 Cara pakai:\nKirim URL media langsung, atau gunakan /dl <URL>."
+			return "📖 Bantuan DownAria\n\n🎯 Perintah utama:\n/start — mulai bot\n/help — tampilkan bantuan\n/status — cek akun dan kuota\n/link <kode> — hubungkan akun DownAria\n/unlink — lepas tautan akun\n/sd <URL> — unduh kualitas rendah otomatis\n\n💡 Cara pakai:\nKirim URL media langsung untuk kualitas terbaik, atau gunakan /sd <URL> untuk kualitas rendah."
 		}
-		return "📖 DownAria Help\n\n🎯 Main commands:\n/start — start the bot\n/help — show this help\n/status — check your account and quota\n/link <code> — link your DownAria account\n/unlink — unlink your account\n/dl <URL> — download media\n\n💡 How to use:\nSend a media URL directly, or use /dl <URL>."
+		return "📖 DownAria Help\n\n🎯 Main commands:\n/start — start the bot\n/help — show this help\n/status — check your account and quota\n/link <code> — link your DownAria account\n/unlink — unlink your account\n/sd <URL> — automatically download low quality\n\n💡 How to use:\nSend a media URL directly for the best quality, or use /sd <URL> for low quality."
 	case copyUnknown:
 		if id {
 			return "🤔 Pesan atau perintah ini belum dikenali.\n\n📤 Kirim URL media untuk langsung download, atau pilih menu di bawah."

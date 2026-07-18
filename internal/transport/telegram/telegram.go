@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -142,13 +143,13 @@ func (c *Client) chat(chatID int64) telebot.Recipient { return telebot.ChatID(ch
 
 // SendMessage posts a plain text message.
 func (c *Client) SendMessage(ctx context.Context, chatID int64, text string) error {
-	_, err := c.bot.Send(c.chat(chatID), text, &telebot.SendOptions{ParseMode: telebot.ModeHTML})
+	_, err := c.bot.Send(c.chat(chatID), text)
 	return err
 }
 
 // SendMessageID posts a text message and returns its assigned ID.
 func (c *Client) SendMessageID(ctx context.Context, chatID int64, text string) (int64, error) {
-	msg, err := c.bot.Send(c.chat(chatID), text, &telebot.SendOptions{ParseMode: telebot.ModeHTML})
+	msg, err := c.bot.Send(c.chat(chatID), text)
 	if err != nil {
 		return 0, err
 	}
@@ -161,7 +162,7 @@ func (c *Client) EditMessage(ctx context.Context, chatID, messageID int64, text 
 		return nil
 	}
 	msg := &telebot.Message{ID: int(messageID), Chat: &telebot.Chat{ID: chatID}}
-	_, err := c.bot.Edit(msg, text, &telebot.SendOptions{ParseMode: telebot.ModeHTML})
+	_, err := c.bot.Edit(msg, text)
 	return err
 }
 
@@ -569,10 +570,26 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.dispatcher.DispatchTelegramUpdate(r.Context(), update); err != nil {
+		logWebhookDispatchError(update, err)
 		http.Error(w, "unable to process update", http.StatusInternalServerError)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func logWebhookDispatchError(update Update, err error) {
+	attrs := []slog.Attr{
+		slog.Int64("update_id", update.UpdateID),
+		slog.String("update_type", "callback_query"),
+		slog.String("error", err.Error()),
+	}
+	if update.Message != nil {
+		attrs[1] = slog.String("update_type", "message")
+		attrs = append(attrs, slog.Int64("chat_id", update.Message.Chat.ID))
+	} else if update.CallbackQuery != nil && update.CallbackQuery.Message != nil {
+		attrs = append(attrs, slog.Int64("chat_id", update.CallbackQuery.Message.Chat.ID))
+	}
+	slog.LogAttrs(context.Background(), slog.LevelError, "telegram webhook dispatch failed", attrs...)
 }
 
 func (h *WebhookHandler) validSecret(got string) bool {
@@ -730,7 +747,7 @@ func commandsForLocale(locale Locale) []BotCommand {
 			{Command: "status", Description: "Cek plan & sisa kuota (reset 6 jam)"},
 			{Command: "link", Description: "Hubungkan akun (naikkan kuota ke 50)"},
 			{Command: "unlink", Description: "Lepas akun & kembali ke kuota tamu"},
-			{Command: "dl", Description: "Unduh media dari URL"},
+			{Command: "sd", Description: "Unduh kualitas rendah otomatis"},
 		},
 		LocaleEnglish: {
 			{Command: "start", Description: "Start DownAria Bot"},
@@ -738,7 +755,7 @@ func commandsForLocale(locale Locale) []BotCommand {
 			{Command: "status", Description: "Check plan & remaining quota (6h reset)"},
 			{Command: "link", Description: "Link account (boost quota to 50)"},
 			{Command: "unlink", Description: "Unlink account & return to guest quota"},
-			{Command: "dl", Description: "Download media from a URL"},
+			{Command: "sd", Description: "Automatically download low quality"},
 		},
 	}
 	return menus[locale]

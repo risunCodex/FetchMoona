@@ -100,6 +100,18 @@ func TestFriendlyMessagesAreMultiLine(t *testing.T) {
 // TestProgressMessagesStaySingleLine guards the discipline that progress and
 // label messages must NOT be multi-line — they live in chat status slots that
 // flicker every few seconds and would feel noisy if padded.
+func TestHelpUsesLiteralSDCommandSyntax(t *testing.T) {
+	for _, locale := range []Locale{LocaleIndonesian, LocaleEnglish} {
+		text := localized(locale, copyHelp)
+		if !strings.Contains(text, "/sd <URL>") {
+			t.Errorf("help locale %s must document literal /sd <URL>: %q", locale, text)
+		}
+		if strings.Contains(text, "&lt;") || strings.Contains(text, "&gt;") {
+			t.Errorf("help locale %s must be plain text, not HTML-escaped: %q", locale, text)
+		}
+	}
+}
+
 func TestProgressMessagesStaySingleLine(t *testing.T) {
 	progressKeys := []copyKey{
 		copyExtracting,
@@ -172,13 +184,13 @@ func TestStatusMessagesRespectLocale(t *testing.T) {
 // "id" (and Indonesian-prefixed codes) to Indonesian without regressing.
 func TestLocaleForDefaultsToIndonesianForIdCode(t *testing.T) {
 	cases := map[string]Locale{
-		"id":        LocaleIndonesian,
-		"ID":        LocaleIndonesian,
-		"id-ID":     LocaleIndonesian,
-		"en":        LocaleEnglish,
-		"en-US":     LocaleEnglish,
-		"ru-RU":     LocaleEnglish,
-		"":          LocaleEnglish,
+		"id":    LocaleIndonesian,
+		"ID":    LocaleIndonesian,
+		"id-ID": LocaleIndonesian,
+		"en":    LocaleEnglish,
+		"en-US": LocaleEnglish,
+		"ru-RU": LocaleEnglish,
+		"":      LocaleEnglish,
 	}
 	for input, want := range cases {
 		if got := localeFor(input); got != want {
@@ -219,12 +231,12 @@ func TestQuotaExceededMessageIncludesCountdown(t *testing.T) {
 // quota-exceeded reply, ensuring it picks the right unit shape.
 func TestFormatCountdown(t *testing.T) {
 	cases := map[time.Duration]string{
-		0:               "",
-		-1 * time.Minute: "",
-		45 * time.Minute: "45m",
+		0:                            "",
+		-1 * time.Minute:             "",
+		45 * time.Minute:             "45m",
 		3*time.Hour + 45*time.Minute: "3h 45m",
-		2 * time.Hour: "2h",
-		90 * time.Minute: "1h 30m",
+		2 * time.Hour:                "2h",
+		90 * time.Minute:             "1h 30m",
 	}
 	for d, want := range cases {
 		if got := formatCountdown(d); got != want {

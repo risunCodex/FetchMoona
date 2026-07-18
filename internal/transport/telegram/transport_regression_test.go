@@ -7,6 +7,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"fetchmoona/internal/downloader"
+
+	"github.com/redis/go-redis/v9"
 )
 
 type quotaExceededGuestStore struct {
@@ -37,6 +41,35 @@ func TestReserveGuestPreservesResetAtOnQuotaExceeded(t *testing.T) {
 	}
 	if got := formatCountdown(time.Until(quota.ResetAt)); got == "" || got == "-" {
 		t.Fatalf("quota countdown = %q, want active reset countdown", got)
+	}
+}
+
+func TestRedisProtocolURLCompatibility(t *testing.T) {
+	valid := []string{
+		"redis://default:password@127.0.0.1:6379/0",                      // Redis OSS / redis.io
+		"rediss://default:password@redis.example.com:6380/0",             // Redis Cloud / managed TLS
+		"rediss://default:password@global-sunfish-123.upstash.io:6379/0", // Upstash TCP TLS
+	}
+	for _, rawURL := range valid {
+		t.Run(rawURL, func(t *testing.T) {
+			if _, err := redis.ParseURL(rawURL); err != nil {
+				t.Fatalf("redis.ParseURL(%q) error = %v", rawURL, err)
+			}
+		})
+	}
+	if _, err := redis.ParseURL("https://example.upstash.io"); err == nil {
+		t.Fatal("Upstash REST HTTPS URL must not be accepted as a Redis protocol endpoint")
+	}
+}
+
+func TestAutomaticSDQualityCandidatesPreferLowestSDFormat(t *testing.T) {
+	candidates := automaticSDQualityCandidates([]downloader.MediaItem{
+		{Quality: "1080p", Height: 1080, Width: 1920, FileSize: 20 << 20},
+		{Quality: "480p", Height: 480, Width: 854, FileSize: 8 << 20},
+		{Quality: "360p", Height: 360, Width: 640, FileSize: 5 << 20},
+	})
+	if len(candidates) != 1 || candidates[0].Quality != "360p" {
+		t.Fatalf("/sd candidates = %#v, want lowest SD 360p", candidates)
 	}
 }
 

@@ -78,13 +78,13 @@ func (d *CommandDispatcher) dispatchMessage(ctx context.Context, message Message
 		return d.linkAccount(ctx, actor, argument)
 	case "/unlink":
 		return d.unlinkAccount(ctx, actor)
-	case "/dl":
+	case "/sd":
 		actor.MessageID = message.MessageID
-		return d.download(ctx, actor, argument)
+		return d.download(ctx, actor, argument, true)
 	default:
 		if url := firstURL(message.Text); url != "" {
 			actor.MessageID = message.MessageID
-			return d.download(ctx, actor, url)
+			return d.download(ctx, actor, url, false)
 		}
 		return d.sendDefaultMenu(ctx, actor)
 	}
@@ -233,7 +233,9 @@ func (d *CommandDispatcher) sendDefaultMenu(ctx context.Context, actor Actor) er
 	})
 }
 
-func (d *CommandDispatcher) download(ctx context.Context, actor Actor, rawURL string) error {
+// download sends the best automatic format for a direct URL, or the lowest
+// available format when lowQuality is requested through /sd.
+func (d *CommandDispatcher) download(ctx context.Context, actor Actor, rawURL string, lowQuality bool) error {
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
 		return d.messenger.SendMessage(ctx, actor.ChatID, localized(actor.Locale, copyLinkUsage))
@@ -265,6 +267,9 @@ func (d *CommandDispatcher) download(ctx context.Context, actor Actor, rawURL st
 	_ = d.messenger.EditMessage(ctx, actor.ChatID, statusID, progressText(localized(actor.Locale, copyResolvingMedia), 5, 8))
 
 	candidates := automaticQualityCandidates(result.Media)
+	if lowQuality {
+		candidates = automaticSDQualityCandidates(result.Media)
+	}
 	var deliveredItem *downloader.MediaItem
 	for index, item := range candidates {
 		if item.FileSize > telegramDocumentLimit {
@@ -551,6 +556,34 @@ func automaticQualityCandidates(media []downloader.MediaItem) []downloader.Media
 		}
 	}
 	return []downloader.MediaItem{best}
+}
+
+// automaticSDQualityCandidates returns the lowest explicit SD format first.
+// When a provider omits an SD label, it falls back to the lowest resolution
+// rather than silently sending the high-quality default.
+func automaticSDQualityCandidates(media []downloader.MediaItem) []downloader.MediaItem {
+	items := append([]downloader.MediaItem(nil), media...)
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].Height != items[j].Height {
+			return items[i].Height < items[j].Height
+		}
+		if items[i].Width != items[j].Width {
+			return items[i].Width < items[j].Width
+		}
+		if items[i].FileSize != items[j].FileSize {
+			return items[i].FileSize < items[j].FileSize
+		}
+		return items[i].Quality < items[j].Quality
+	})
+	for _, item := range items {
+		if isSDQuality(item) {
+			return []downloader.MediaItem{item}
+		}
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	return []downloader.MediaItem{items[0]}
 }
 
 func isSDQuality(item downloader.MediaItem) bool {

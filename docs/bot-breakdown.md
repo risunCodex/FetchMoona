@@ -28,7 +28,7 @@ User Message
 │
 ├─ /unlink ─────────────────────────────────►  ✅ Lepas tautan akun
 │
-├─ /dl <URL> ───────────────────────────────►  📥 Download langsung
+├─ /sd <URL> ───────────────────────────────►  📥 Download kualitas rendah otomatis
 │
 ├─ URL langsung (detected by regex) ────────►  📥 Download langsung
 │
@@ -50,7 +50,7 @@ Bot register command menu via `SyncCommandMenu()` di setiap startup:
 /status  - Cek akun dan kuota
 /link    - Hubungkan akun DownAria
 /unlink  - Lepas akun DownAria
-/dl      - Unduh media dari URL
+/sd      - Unduh kualitas rendah otomatis
 ```
 
 **EN:**
@@ -60,7 +60,7 @@ Bot register command menu via `SyncCommandMenu()` di setiap startup:
 /status  - Check account and quota
 /link    - Link a DownAria account
 /unlink  - Unlink the DownAria account
-/dl      - Download media from a URL
+/sd      - Automatically download low quality
 ```
 
 ### Callback Tree
@@ -85,7 +85,7 @@ Callback Data (from inline keyboard)
 ## 2. Flow Download (Main Path)
 
 ```
-User sends URL (or /dl <URL>)
+User sends URL (best quality) or /sd <URL> (low quality)
 │
 ├─ 1. SendMessage: "⏳ Mengekstrak..."
 │    EditMessage: "Mengekstrak sumber...\n██░░░░░░ 2/8"
@@ -219,10 +219,10 @@ Kirim URL langsung, atau gunakan perintah di bawah.
 /status             Cek status akun & kuota
 /link <kode>        Hubungkan akun DownAria
 /unlink             Lepas tautan akun
-/dl <URL>           Unduh media dari URL
+/sd <URL>           Unduh kualitas rendah otomatis
 
 💡 Cara Pakai:
-Kirim URL langsung, atau pakai /dl <URL>.
+Kirim URL langsung untuk kualitas terbaik, atau pakai /sd <URL> untuk kualitas rendah.
 
 Contoh:
 https://youtube.com/watch?v=...
