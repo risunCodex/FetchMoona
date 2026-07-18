@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"fetchmoona/internal/accounts"
 	"fetchmoona/internal/downloader"
@@ -152,6 +153,11 @@ func respondServiceError(r *http.Request, w http.ResponseWriter, err error) {
 	var diskErr *engine.DiskSpaceError
 	if errors.As(err, &diskErr) {
 		respondErr(r, w, http.StatusInsufficientStorage, "insufficient_disk", diskErr.Error())
+		return
+	}
+	// Map engine/IP concurrent limit error to 429 instead of 500.
+	if strings.Contains(err.Error(), "too many concurrent downloads") {
+		respondErr(r, w, http.StatusTooManyRequests, "too_many_concurrent", "Too many concurrent downloads. Please wait and try again.")
 		return
 	}
 	status, code := http.StatusInternalServerError, "internal_error"

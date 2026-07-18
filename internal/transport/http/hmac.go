@@ -233,6 +233,9 @@ func (a *AuthSystem) InternalHMACAuth() Middleware {
 				channel, accountID, _ := webAttributionHeaders(r)
 				ctx := context.WithValue(r.Context(), internalChannelKey, channel)
 				ctx = context.WithValue(ctx, internalAccountIDKey, accountID)
+				if ip := r.Header.Get("X-DA-Client-IP"); ip != "" {
+					ctx = context.WithValue(ctx, internalClientIPKey, ip)
+				}
 				r = r.WithContext(ctx)
 			}
 			if strings.HasPrefix(path, "/v1/internal/operator/") {
@@ -241,6 +244,9 @@ func (a *AuthSystem) InternalHMACAuth() Middleware {
 				ctx := context.WithValue(r.Context(), internalChannelKey, channel)
 				ctx = context.WithValue(ctx, internalAccountIDKey, accountID)
 				ctx = context.WithValue(ctx, internalOperatorRoleKey, operatorRole)
+				if ip := r.Header.Get("X-DA-Client-IP"); ip != "" {
+					ctx = context.WithValue(ctx, internalClientIPKey, ip)
+				}
 				r = r.WithContext(ctx)
 			}
 			next.ServeHTTP(w, r)

@@ -30,6 +30,7 @@ const userIDKey ctxKey = "user_id"
 const internalChannelKey ctxKey = "internal_channel"
 const internalAccountIDKey ctxKey = "internal_account_id"
 const internalOperatorRoleKey ctxKey = "internal_operator_role"
+const internalClientIPKey ctxKey = "internal_client_ip"
 
 // Middleware wraps an http.Handler with extra behaviour.
 type Middleware func(http.Handler) http.Handler
@@ -372,10 +373,14 @@ func (rl *rateLimiter) cleanup() {
 	}
 }
 
-// clientIP extracts the client IP from RemoteAddr directly.
-// This server binds to 127.0.0.1 only — X-Forwarded-For and X-Real-IP are
-// NOT trusted since there is no reverse proxy in front of this service.
+// clientIP extracts the client IP from the HMAC-trusted X-DA-Client-IP header
+// first, falling back to the TCP RemoteAddr for direct local/public requests.
+// The X-DA-Client-IP is set by the Nuxt HMAC proxy and is HMAC-verified, so
+// it cannot be forged by external callers.
 func clientIP(r *http.Request) string {
+	if ip := InternalClientIPFromContext(r.Context()); ip != "" {
+		return ip
+	}
 	if r.RemoteAddr == "" {
 		return "127.0.0.1:0"
 	}
@@ -433,6 +438,14 @@ func InternalAccountIDFromContext(ctx context.Context) string {
 func InternalOperatorRoleFromContext(ctx context.Context) string {
 	role, _ := ctx.Value(internalOperatorRoleKey).(string)
 	return role
+}
+
+// InternalClientIPFromContext returns the trusted client IP forwarded by the
+// Nuxt HMAC proxy via X-DA-Client-IP. Empty means the call did not go through
+// the trusted HMAC ingress (e.g. public API or direct local request).
+func InternalClientIPFromContext(ctx context.Context) string {
+	ip, _ := ctx.Value(internalClientIPKey).(string)
+	return ip
 }
 
 // InternalOperatorAuth is a middleware that gates internal operator routes.
