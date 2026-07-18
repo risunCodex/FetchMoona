@@ -126,8 +126,11 @@ func (d *CommandDispatcher) dispatchCallback(ctx context.Context, callback Callb
 	}
 
 	action, err := d.callbacks.Consume(ctx, actor.TelegramUserID, strings.TrimPrefix(callback.Data, prefix))
+	if errors.Is(err, ErrCallbackReplay) {
+		return d.messenger.AnswerCallback(ctx, callback.ID, localized(actor.Locale, copyProcessing))
+	}
 	if err != nil {
-		if !errors.Is(err, ErrCallbackExpired) && !errors.Is(err, ErrCallbackReplay) && !errors.Is(err, ErrCallbackOwner) {
+		if !errors.Is(err, ErrCallbackExpired) && !errors.Is(err, ErrCallbackOwner) {
 			slog.Error("telegram callback consume failed", "action", prefix, "chat_id", actor.ChatID, "error", err)
 		}
 		return d.messenger.AnswerCallback(ctx, callback.ID, localized(actor.Locale, copyCallbackExpired))

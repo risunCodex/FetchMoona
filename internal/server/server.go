@@ -260,7 +260,7 @@ func (s *Server) newTelegram(ctx context.Context) (*telegramtransport.Runtime, [
 		}
 		guests = g
 		closers = append(closers, func() { _ = g.Close() })
-		c, err := telegramtransport.NewRedisCallbackStore(ctx, s.cfg.TelegramRedisURL, 10*time.Minute)
+		c, err := telegramtransport.NewPostgresCallbackStore(s.store, 10*time.Minute)
 		if err != nil {
 			for _, closeFn := range closers {
 				closeFn()
@@ -268,7 +268,6 @@ func (s *Server) newTelegram(ctx context.Context) (*telegramtransport.Runtime, [
 			return nil, nil, err
 		}
 		callbacks = c
-		closers = append(closers, func() { _ = c.Close() })
 	} else {
 		g, err := telegramtransport.NewDevelopmentGuestQuotaStore(s.cfg.Environment)
 		if err != nil {

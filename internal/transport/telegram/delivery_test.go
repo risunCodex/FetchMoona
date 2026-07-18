@@ -112,6 +112,14 @@ func TestHelpUsesLiteralSDCommandSyntax(t *testing.T) {
 	}
 }
 
+func TestCallbackReplayUsesProcessingMessage(t *testing.T) {
+	for _, locale := range []Locale{LocaleIndonesian, LocaleEnglish} {
+		if got := localized(locale, copyProcessing); got == localized(locale, copyCallbackExpired) {
+			t.Errorf("locale %s must distinguish callback replay from expired session", locale)
+		}
+	}
+}
+
 func TestProgressMessagesStaySingleLine(t *testing.T) {
 	progressKeys := []copyKey{
 		copyExtracting,

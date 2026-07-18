@@ -2,12 +2,60 @@ package accounts
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"strings"
 	"time"
 )
+
+var (
+	ErrTelegramCallbackNotFound   = errors.New("accounts: Telegram callback not found")
+	ErrTelegramCallbackOwner      = errors.New("accounts: Telegram callback owner mismatch")
+	ErrTelegramCallbackProcessing = errors.New("accounts: Telegram callback already processing")
+)
+
+// IssueTelegramCallback stores an opaque, owner-bound callback capability.
+func (s *Store) IssueTelegramCallback(ctx context.Context, token string, telegramID int64, action json.RawMessage, expiresAt time.Time) error {
+	if strings.TrimSpace(token) == "" || telegramID <= 0 || len(action) == 0 || !expiresAt.After(time.Now()) {
+		return fmt.Errorf("accounts: invalid Telegram callback")
+	}
+	if _, err := s.pool.Exec(ctx, `INSERT INTO telegram_callback_actions (token, telegram_id, action, expires_at) VALUES ($1, $2, $3::jsonb, $4)`, token, telegramID, action, expiresAt); err != nil {
+		return fmt.Errorf("accounts: issue Telegram callback: %w", err)
+	}
+	return nil
+}
+
+// ConsumeTelegramCallback atomically transitions a pending capability to processing.
+func (s *Store) ConsumeTelegramCallback(ctx context.Context, token string, telegramID int64) (json.RawMessage, error) {
+	if strings.TrimSpace(token) == "" || telegramID <= 0 {
+		return nil, ErrTelegramCallbackOwner
+	}
+	var action json.RawMessage
+	err := s.pool.QueryRow(ctx, `UPDATE telegram_callback_actions SET state = 'processing', consumed_at = now() WHERE token = $1 AND telegram_id = $2 AND state = 'pending' AND expires_at > now() RETURNING action`, token, telegramID).Scan(&action)
+	if err == nil {
+		return action, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("accounts: consume Telegram callback: %w", err)
+	}
+	var owner int64
+	var state string
+	if err := s.pool.QueryRow(ctx, `SELECT telegram_id, state FROM telegram_callback_actions WHERE token = $1`, token).Scan(&owner, &state); errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrTelegramCallbackNotFound
+	} else if err != nil {
+		return nil, fmt.Errorf("accounts: inspect Telegram callback: %w", err)
+	}
+	if owner != telegramID {
+		return nil, ErrTelegramCallbackOwner
+	}
+	if state == "processing" {
+		return nil, ErrTelegramCallbackProcessing
+	}
+	return nil, ErrTelegramCallbackNotFound
+}
 
 // UpsertTelegramIdentity records the stable numeric Telegram identity and
 // mutable delivery metadata.

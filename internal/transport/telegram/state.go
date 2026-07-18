@@ -163,6 +163,8 @@ type accountStore interface {
 	ResolveTelegramIdentity(context.Context, int64) (accounts.TelegramIdentity, error)
 	GetDailyUsage(context.Context, string) (accounts.DailyUsage, error)
 	UnlinkTelegram(context.Context, string, accounts.AuditEvent) error
+	IssueTelegramCallback(context.Context, string, int64, json.RawMessage, time.Time) error
+	ConsumeTelegramCallback(context.Context, string, int64) (json.RawMessage, error)
 }
 
 // GuestQuotaStore reserves and reports the deliberately small entitlement for
@@ -844,6 +846,74 @@ func (s *RedisCallbackStore) Consume(ctx context.Context, ownerTelegramUserID in
 }
 
 var _ CallbackStore = (*RedisCallbackStore)(nil)
+
+// callbackPersistence is the minimal durable capability API implemented by
+// accounts.Store; keeping it narrow makes callback semantics testable in isolation.
+type callbackPersistence interface {
+	IssueTelegramCallback(context.Context, string, int64, json.RawMessage, time.Time) error
+	ConsumeTelegramCallback(context.Context, string, int64) (json.RawMessage, error)
+}
+
+// PostgresCallbackStore keeps callback capabilities durable across process
+// restarts and replicas. Redis remains dedicated to guest quota counters.
+type PostgresCallbackStore struct {
+	store callbackPersistence
+	ttl   time.Duration
+}
+
+func NewPostgresCallbackStore(store callbackPersistence, ttl time.Duration) (*PostgresCallbackStore, error) {
+	if store == nil {
+		return nil, fmt.Errorf("telegram: PostgreSQL callback store requires account store")
+	}
+	if ttl <= 0 || ttl > 24*time.Hour {
+		return nil, fmt.Errorf("telegram: callback TTL must be between 1ns and 24h")
+	}
+	return &PostgresCallbackStore{store: store, ttl: ttl}, nil
+}
+
+func (s *PostgresCallbackStore) Issue(ctx context.Context, ownerTelegramUserID int64, action CallbackAction) (string, error) {
+	if ownerTelegramUserID <= 0 {
+		return "", fmt.Errorf("telegram: callback owner is required")
+	}
+	if err := validateCallbackAction(action); err != nil {
+		return "", err
+	}
+	token, err := newCallbackToken()
+	if err != nil {
+		return "", err
+	}
+	payload, err := json.Marshal(action)
+	if err != nil {
+		return "", fmt.Errorf("telegram: encode callback state: %w", err)
+	}
+	if err := s.store.IssueTelegramCallback(ctx, token, ownerTelegramUserID, payload, time.Now().Add(s.ttl)); err != nil {
+		return "", fmt.Errorf("telegram: store callback state: %w", err)
+	}
+	return token, nil
+}
+
+func (s *PostgresCallbackStore) Consume(ctx context.Context, ownerTelegramUserID int64, token string) (CallbackAction, error) {
+	payload, err := s.store.ConsumeTelegramCallback(ctx, token, ownerTelegramUserID)
+	if errors.Is(err, accounts.ErrTelegramCallbackProcessing) {
+		return CallbackAction{}, ErrCallbackReplay
+	}
+	if errors.Is(err, accounts.ErrTelegramCallbackOwner) {
+		return CallbackAction{}, ErrCallbackOwner
+	}
+	if errors.Is(err, accounts.ErrTelegramCallbackNotFound) {
+		return CallbackAction{}, ErrCallbackExpired
+	}
+	if err != nil {
+		return CallbackAction{}, fmt.Errorf("telegram: consume callback state: %w", err)
+	}
+	var action CallbackAction
+	if err := json.Unmarshal(payload, &action); err != nil || validateCallbackAction(action) != nil {
+		return CallbackAction{}, fmt.Errorf("telegram: corrupt callback state")
+	}
+	return action, nil
+}
+
+var _ CallbackStore = (*PostgresCallbackStore)(nil)
 
 const redisGuestQuotaPrefix = "fetchmoona:telegram:guest-quota:"
 

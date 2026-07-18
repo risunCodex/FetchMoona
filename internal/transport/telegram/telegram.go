@@ -749,20 +749,29 @@ func (r *Runtime) Handler() (http.Handler, error) {
 	return NewWebhookHandler(r.config.WebhookSecret, r.config.MaxBodyBytes, r.dispatcher)
 }
 
-// SyncCommandMenu registers the command menu in every supported locale.
+// SyncCommandMenu refreshes every command scope once during server startup.
+// The default Indonesian menu serves as the fallback, while English and
+// administrator-specific scopes receive their own localized definitions.
 func (r *Runtime) SyncCommandMenu(ctx context.Context) error {
-	if err := r.api.SetCommands(ctx, "", commandsForLocale(LocaleIndonesian)); err != nil {
-		return fmt.Errorf("telegram: register default command menu: %w", err)
-	}
-	for _, locale := range []Locale{LocaleIndonesian, LocaleEnglish} {
-		if err := r.api.SetCommands(ctx, string(locale), commandsForLocale(locale)); err != nil {
-			return fmt.Errorf("telegram: register %s command menu: %w", locale, err)
+	var syncErrors []error
+	record := func(err error) {
+		if err != nil {
+			syncErrors = append(syncErrors, err)
 		}
+	}
+
+	record(r.api.SetCommands(ctx, "", commandsForLocale(LocaleIndonesian)))
+	for _, locale := range []Locale{LocaleIndonesian, LocaleEnglish} {
+		record(r.api.SetCommands(ctx, string(locale), commandsForLocale(locale)))
 	}
 	for _, userID := range r.config.AdminUserIDs {
-		if err := r.api.SetUserCommands(ctx, userID, "", adminCommandsForLocale(LocaleIndonesian)); err != nil {
-			return fmt.Errorf("telegram: register admin command menu for %d: %w", userID, err)
+		record(r.api.SetUserCommands(ctx, userID, "", adminCommandsForLocale(LocaleIndonesian)))
+		for _, locale := range []Locale{LocaleIndonesian, LocaleEnglish} {
+			record(r.api.SetUserCommands(ctx, userID, string(locale), adminCommandsForLocale(locale)))
 		}
+	}
+	if len(syncErrors) > 0 {
+		return fmt.Errorf("telegram: synchronize command menu: %w", errors.Join(syncErrors...))
 	}
 	return nil
 }
@@ -770,7 +779,6 @@ func (r *Runtime) SyncCommandMenu(ctx context.Context) error {
 // Run starts the runtime: registers the webhook in production or begins
 // polling in development.
 func (r *Runtime) Run(ctx context.Context) error {
-	_ = r.SyncCommandMenu(ctx)
 	if r.config.IsDevelopment() {
 		if err := r.api.DeleteWebhook(ctx); err != nil {
 			return fmt.Errorf("telegram: delete development webhook: %w", err)

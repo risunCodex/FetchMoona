@@ -30,12 +30,12 @@ const GuestQuotaLimit = 12
 
 // Quota limits per plan per 6-hour rolling window.
 const (
-	GuestWebQuota        = 12   // anonymous web users
-	GuestTelegramQuota   = 30   // Telegram non-linked to account
-	FreeWebQuota         = 30   // web free login
-	FreeTelegramQuota    = 50   // Telegram linked to free account
-	PremiumQuota         = 1000 // premium plan (all channels)
-	MaxQuota             = 5000 // max plan (all channels)
+	GuestWebQuota      = 12   // anonymous web users
+	GuestTelegramQuota = 30   // Telegram non-linked to account
+	FreeWebQuota       = 30   // web free login
+	FreeTelegramQuota  = 50   // Telegram linked to free account
+	PremiumQuota       = 1000 // premium plan (all channels)
+	MaxQuota           = 5000 // max plan (all channels)
 )
 
 // ChannelLimit returns the per-channel quota limit for a given plan.
@@ -919,6 +919,19 @@ CREATE TABLE IF NOT EXISTS telegram_link_codes (
 );
 CREATE INDEX IF NOT EXISTS telegram_link_codes_pending_expiry_idx
     ON telegram_link_codes(expires_at) WHERE consumed_at IS NULL;
+
+-- ── 7: Durable Telegram callback capabilities ────────────────────────
+CREATE TABLE IF NOT EXISTS telegram_callback_actions (
+    token          TEXT PRIMARY KEY CHECK (char_length(token) BETWEEN 8 AND 128),
+    telegram_id    BIGINT NOT NULL,
+    action         JSONB NOT NULL CHECK (jsonb_typeof(action) = 'object'),
+    state          TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'processing')),
+    expires_at     TIMESTAMPTZ NOT NULL,
+    consumed_at    TIMESTAMPTZ,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS telegram_callback_actions_expiry_idx
+    ON telegram_callback_actions(expires_at) WHERE state = 'pending';
 
 -- ── Usage events ─────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS usage_events (

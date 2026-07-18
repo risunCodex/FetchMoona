@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"fetchmoona/internal/accounts"
 	"fetchmoona/internal/downloader"
 
 	"github.com/redis/go-redis/v9"
@@ -15,6 +16,88 @@ import (
 
 type quotaExceededGuestStore struct {
 	quota Quota
+}
+
+type commandSyncCall struct {
+	admin        bool
+	userID       int64
+	languageCode string
+	commands     []BotCommand
+}
+
+type commandSyncFake struct {
+	calls []commandSyncCall
+	fail  map[string]error
+}
+
+func (f *commandSyncFake) SetCommands(_ context.Context, languageCode string, commands []BotCommand) error {
+	f.calls = append(f.calls, commandSyncCall{languageCode: languageCode, commands: append([]BotCommand(nil), commands...)})
+	return f.fail["public:"+languageCode]
+}
+
+func (f *commandSyncFake) SetUserCommands(_ context.Context, userID int64, languageCode string, commands []BotCommand) error {
+	f.calls = append(f.calls, commandSyncCall{admin: true, userID: userID, languageCode: languageCode, commands: append([]BotCommand(nil), commands...)})
+	return f.fail["admin:"+languageCode]
+}
+
+func (*commandSyncFake) SetWebhook(context.Context, string, string) error { return nil }
+func (*commandSyncFake) DeleteWebhook(context.Context) error              { return nil }
+func (*commandSyncFake) GetUpdates(context.Context, int64, int) ([]Update, error) {
+	return nil, nil
+}
+func (*commandSyncFake) SendMessage(context.Context, int64, string) error { return nil }
+func (*commandSyncFake) SendMessageID(context.Context, int64, string) (int64, error) {
+	return 0, nil
+}
+func (*commandSyncFake) EditMessage(context.Context, int64, int64, string) error   { return nil }
+func (*commandSyncFake) DeleteMessage(context.Context, int64, int64) error         { return nil }
+func (*commandSyncFake) SendChatAction(context.Context, int64, string) error       { return nil }
+func (*commandSyncFake) SendDocument(context.Context, int64, DocumentUpload) error { return nil }
+func (*commandSyncFake) SendMedia(context.Context, int64, MediaUpload) error       { return nil }
+func (*commandSyncFake) SendMediaAlbum(context.Context, int64, MediaAlbumUpload) error {
+	return nil
+}
+func (*commandSyncFake) SendFallbackButton(context.Context, int64, string, string) error { return nil }
+func (*commandSyncFake) SendMenuButtons(context.Context, int64, string, []CallbackButton) error {
+	return nil
+}
+func (*commandSyncFake) SendQualityButtons(context.Context, int64, string, []CallbackButton, ...URLButton) error {
+	return nil
+}
+func (*commandSyncFake) AnswerCallback(context.Context, string, string) error { return nil }
+
+type durableCallbackRecord struct {
+	owner  int64
+	action json.RawMessage
+	state  string
+}
+
+type durableCallbackFake struct {
+	records map[string]durableCallbackRecord
+}
+
+func (s *durableCallbackFake) IssueTelegramCallback(_ context.Context, token string, owner int64, action json.RawMessage, _ time.Time) error {
+	if s.records == nil {
+		s.records = make(map[string]durableCallbackRecord)
+	}
+	s.records[token] = durableCallbackRecord{owner: owner, action: append(json.RawMessage(nil), action...), state: "pending"}
+	return nil
+}
+
+func (s *durableCallbackFake) ConsumeTelegramCallback(_ context.Context, token string, owner int64) (json.RawMessage, error) {
+	record, ok := s.records[token]
+	if !ok {
+		return nil, accounts.ErrTelegramCallbackNotFound
+	}
+	if record.owner != owner {
+		return nil, accounts.ErrTelegramCallbackOwner
+	}
+	if record.state == "processing" {
+		return nil, accounts.ErrTelegramCallbackProcessing
+	}
+	record.state = "processing"
+	s.records[token] = record
+	return append(json.RawMessage(nil), record.action...), nil
 }
 
 func (s quotaExceededGuestStore) Reserve(context.Context, int64) (Quota, error) {
@@ -55,6 +138,45 @@ func TestAdminTelegramIDBypassesOnlyTelegramQuota(t *testing.T) {
 	}
 	if _, _, err := adapter.ReserveLink(context.Background(), Actor{TelegramUserID: 7, ChatID: 7}); !errors.Is(err, ErrQuotaExceeded) {
 		t.Fatalf("non-admin ReserveLink() error = %v, want ErrQuotaExceeded", err)
+	}
+}
+
+func TestSyncCommandMenuUpdatesLocalizedScopesIndependently(t *testing.T) {
+	api := &commandSyncFake{fail: map[string]error{"public:": errors.New("default unavailable")}}
+	runtime := &Runtime{config: Config{AdminUserIDs: []int64{5075765463}}, api: api}
+	if err := runtime.SyncCommandMenu(context.Background()); err == nil {
+		t.Fatal("SyncCommandMenu() error = nil, want reported default-scope failure")
+	}
+	if len(api.calls) != 6 {
+		t.Fatalf("command sync calls = %#v, want default + Indonesian + English + three admin scopes", api.calls)
+	}
+
+	public := api.calls[:3]
+	for index, languageCode := range []string{"", string(LocaleIndonesian), string(LocaleEnglish)} {
+		if public[index].admin || public[index].languageCode != languageCode {
+			t.Fatalf("public command call = %#v, want %q locale scope", public[index], languageCode)
+		}
+	}
+	for _, command := range public[2].commands {
+		if command.Command == "admin" {
+			t.Fatalf("public English menu exposed admin command: %#v", public[2].commands)
+		}
+	}
+
+	for index, languageCode := range []string{"", string(LocaleIndonesian), string(LocaleEnglish)} {
+		call := api.calls[index+3]
+		if !call.admin || call.userID != 5075765463 || call.languageCode != languageCode {
+			t.Fatalf("admin command call = %#v, want %q localized chat-member scope", call, languageCode)
+		}
+		foundAdmin := false
+		for _, command := range call.commands {
+			if command.Command == "admin" {
+				foundAdmin = true
+			}
+		}
+		if !foundAdmin {
+			t.Fatalf("admin menu lacks /admin: %#v", call.commands)
+		}
 	}
 }
 
@@ -103,6 +225,34 @@ func TestAutomaticSDQualityCandidatesPreferLowestSDFormat(t *testing.T) {
 	})
 	if len(candidates) != 1 || candidates[0].Quality != "360p" {
 		t.Fatalf("/sd candidates = %#v, want lowest SD 360p", candidates)
+	}
+}
+
+func TestPostgresCallbackStoreRetainsActionAndMarksReplayProcessing(t *testing.T) {
+	persistence := &durableCallbackFake{}
+	store, err := NewPostgresCallbackStore(persistence, time.Minute)
+	if err != nil {
+		t.Fatalf("NewPostgresCallbackStore() error = %v", err)
+	}
+	token, err := store.Issue(context.Background(), 42, CallbackAction{Mp3: &Mp3Action{URL: "https://facebook.example/video"}})
+	if err != nil {
+		t.Fatalf("Issue() error = %v", err)
+	}
+	// Reconstructing the transport store simulates a bot process restart while
+	// preserving the Postgres capability record.
+	store, err = NewPostgresCallbackStore(persistence, time.Minute)
+	if err != nil {
+		t.Fatalf("NewPostgresCallbackStore() error = %v", err)
+	}
+	action, err := store.Consume(context.Background(), 42, token)
+	if err != nil || action.Mp3 == nil || action.Mp3.URL != "https://facebook.example/video" {
+		t.Fatalf("Consume() = %#v, %v; want durable MP3 action", action, err)
+	}
+	if _, err := store.Consume(context.Background(), 42, token); !errors.Is(err, ErrCallbackReplay) {
+		t.Fatalf("replayed Consume() error = %v, want ErrCallbackReplay", err)
+	}
+	if _, err := store.Consume(context.Background(), 7, token); !errors.Is(err, ErrCallbackOwner) {
+		t.Fatalf("other-owner Consume() error = %v, want ErrCallbackOwner", err)
 	}
 }
 
