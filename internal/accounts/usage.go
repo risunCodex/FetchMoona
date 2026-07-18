@@ -172,7 +172,13 @@ func (s *Store) consumeTx(ctx context.Context, tx pgx.Tx, input ConsumeInput) (C
 			telegram_used = telegram_used + CASE WHEN $4 = 'telegram' THEN $3 ELSE 0 END,
 			api_used = api_used + CASE WHEN $4 = 'api' THEN $3 ELSE 0 END,
 			updated_at = now()
-		WHERE user_id = $1 AND usage_date = $2 AND total_used + $3 <= $5
+		WHERE user_id = $1 AND usage_date = $2
+		  AND CASE $4
+			WHEN 'telegram' THEN telegram_used + $3
+			WHEN 'web' THEN web_used + $3
+			WHEN 'api' THEN api_used + $3
+			ELSE total_used + $3
+		  END <= $5
 		RETURNING total_used`, input.UserID, usageDate, input.Cost, input.Channel, limit).Scan(&used)
 	if err == pgx.ErrNoRows {
 		if err := tx.QueryRow(ctx, `
