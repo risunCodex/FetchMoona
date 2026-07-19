@@ -47,6 +47,7 @@ func (e *Extractor) CanHandle(rawURL string) bool {
 }
 
 // Extract fetches media via GraphQL (GET), falling back to Internal API with browser.
+// Failures here must stay non-terminal so registry can try yt-dlp.
 func (e *Extractor) Extract(ctx context.Context, rawURL string) (*downloader.Result, error) {
 	matches := urlPattern.FindStringSubmatch(rawURL)
 	if len(matches) < 2 {
@@ -54,9 +55,13 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string) (*downloader.Res
 	}
 	shortcode := matches[1]
 
+	var lastErr error
+
 	// Attempt 1: GraphQL public (no cookie).
 	if result, err := e.extractGraphQL(ctx, shortcode, ""); err == nil && len(result.Media) > 0 {
 		return result, nil
+	} else if err != nil {
+		lastErr = err
 	}
 
 	// Attempt 2: GraphQL with cookie from pool.
@@ -67,6 +72,9 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string) (*downloader.Res
 				return result, nil
 			} else {
 				e.pool.RecordFailure(acc.ID)
+				if err != nil {
+					lastErr = err
+				}
 			}
 
 			// Attempt 3: Internal API with cookie (mobile endpoint).
@@ -75,12 +83,19 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string) (*downloader.Res
 				if result, err := e.extractInternalAPI(ctx, mediaID, acc.RawHeader); err == nil && len(result.Media) > 0 {
 					e.pool.RecordSuccess(acc.ID)
 					return result, nil
+				} else if err != nil {
+					lastErr = err
 				}
 			}
 		}
 	}
 
-	return nil, downloader.AuthRequired()
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	// GraphQL often returns status=ok with null data without cookies.
+	// Prefer upstream over auth so callers try yt-dlp instead of hard-stopping on login copy.
+	return nil, downloader.Upstream("instagram extraction failed", nil)
 }
 
 // extractGraphQL fetches via the GraphQL endpoint using GET + query params.
@@ -118,7 +133,10 @@ func (e *Extractor) extractGraphQL(ctx context.Context, shortcode, rawCookie str
 	var payload struct {
 		Status  string `json:"status"`
 		Message string `json:"message"`
-		Data    struct {
+		Errors  []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+		Data *struct {
 			Media graphQLMedia `json:"xdt_shortcode_media"`
 		} `json:"data"`
 	}
@@ -128,7 +146,14 @@ func (e *Extractor) extractGraphQL(ctx context.Context, shortcode, rawCookie str
 	if strings.EqualFold(payload.Status, "fail") {
 		return nil, classifyMessage(payload.Message)
 	}
-	if payload.Data.Media.ID == "" {
+	if len(payload.Errors) > 0 {
+		msg := strings.TrimSpace(payload.Errors[0].Message)
+		if msg == "" {
+			msg = "instagram graphql execution error"
+		}
+		return nil, downloader.Upstream(msg, nil)
+	}
+	if payload.Data == nil || payload.Data.Media.ID == "" {
 		return nil, downloader.NoMedia()
 	}
 

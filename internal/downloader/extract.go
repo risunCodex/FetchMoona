@@ -173,9 +173,6 @@ func (r *Registry) Detect(url string) (Extractor, bool) {
 // Extract runs every matching extractor in registration order. Native providers get
 // first choice; a later universal provider can recover valid URLs they cannot parse.
 func (r *Registry) Extract(ctx context.Context, url string) (*Result, error) {
-	ctx, cancel := context.WithTimeout(ctx, r.timeout)
-	defer cancel()
-
 	var firstErr error
 	matched := false
 	for _, ext := range r.extractors {
@@ -183,7 +180,12 @@ func (r *Registry) Extract(ctx context.Context, url string) (*Result, error) {
 			continue
 		}
 		matched = true
-		result, err := runExtractor(ctx, ext, url)
+
+		// Fresh budget per extractor so native failure still leaves room for ytdlp.
+		extCtx, cancel := context.WithTimeout(ctx, r.timeout)
+		result, err := runExtractor(extCtx, ext, url)
+		cancel()
+
 		if err == nil && result != nil {
 			if result.ExtractProfile == "" {
 				result.ExtractProfile = ProfileNative
@@ -199,6 +201,7 @@ func (r *Registry) Extract(ctx context.Context, url string) (*Result, error) {
 		if firstErr == nil {
 			firstErr = err
 		}
+		// Parent canceled → stop. Per-extractor timeout must not skip later fallbacks.
 		if ctx.Err() != nil {
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				return nil, Timeout("extraction timed out")

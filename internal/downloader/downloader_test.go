@@ -55,6 +55,48 @@ func TestRegistryFallsBackAfterNativeExtractorFailure(t *testing.T) {
 	}
 }
 
+func TestRegistryFallsBackAfterAuthRequired(t *testing.T) {
+	native := extractionTestExtractor{err: AuthRequired()}
+	fallback := extractionTestExtractor{result: &Result{Platform: "ytdlp", Media: []MediaItem{{URL: "https://cdn.example/media.mp4", Ext: "mp4"}}}}
+	result, err := NewRegistry(time.Second, native, fallback).Extract(context.Background(), "https://example.com/post")
+	if err != nil {
+		t.Fatalf("Extract() error = %v", err)
+	}
+	if result.Platform != "ytdlp" {
+		t.Fatalf("result platform = %q, want ytdlp", result.Platform)
+	}
+}
+
+func TestRegistryGivesEachExtractorFreshTimeout(t *testing.T) {
+	// Shared chain budget would leave ~30ms after native and starve fallback.
+	native := &timedExtractor{delay: 70 * time.Millisecond, err: Upstream("native slow fail", nil)}
+	fallback := &timedExtractor{delay: 50 * time.Millisecond, result: &Result{Platform: "ytdlp", Media: []MediaItem{{URL: "https://cdn.example/media.mp4", Ext: "mp4"}}}}
+	result, err := NewRegistry(100*time.Millisecond, native, fallback).Extract(context.Background(), "https://example.com/post")
+	if err != nil {
+		t.Fatalf("Extract() error = %v", err)
+	}
+	if result.Platform != "ytdlp" {
+		t.Fatalf("result platform = %q, want ytdlp", result.Platform)
+	}
+}
+
+type timedExtractor struct {
+	delay  time.Duration
+	result *Result
+	err    error
+}
+
+func (e *timedExtractor) Platform() string      { return "test" }
+func (e *timedExtractor) CanHandle(string) bool { return true }
+func (e *timedExtractor) Extract(ctx context.Context, _ string) (*Result, error) {
+	select {
+	case <-time.After(e.delay):
+		return e.result, e.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 func TestExtractCacheHitSkipsSourceAndQuota(t *testing.T) {
 	cache, err := NewCache(time.Minute, 1)
 	if err != nil {

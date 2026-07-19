@@ -157,6 +157,7 @@ func truncateStderr(stderr string) string {
 // Dump mirrors yt-dlp's --dump-single-json output structure.
 type Dump struct {
 	ID               string   `json:"id"`
+	Type             string   `json:"_type"`
 	WebpageURL       string   `json:"webpage_url"`
 	WebpageURLDomain string   `json:"webpage_url_domain"`
 	OriginalURL      string   `json:"original_url"`
@@ -175,6 +176,9 @@ type Dump struct {
 	CommentCount     int64    `json:"comment_count"`
 	RepostCount      int64    `json:"repost_count"`
 	Formats          []Format `json:"formats"`
+	// Entries holds playlist/carousel children. Instagram sidecars often land here
+	// even with --no-playlist because the page itself is multi-item media.
+	Entries []*Dump `json:"entries"`
 }
 
 // Format represents a single media format from yt-dlp.
@@ -230,14 +234,63 @@ func mapToResult(d *Dump) *downloader.Result {
 		result.Engagement.Shares = downloader.Int64Ptr(d.RepostCount)
 	}
 
-	// Collect and filter formats.
-	items := collectMediaItems(d)
-	result.Media = items
+	// Playlist/carousel: one best item per entry (partial success OK).
+	if len(d.Entries) > 0 {
+		seenURL := make(map[string]bool)
+		for _, entry := range d.Entries {
+			if entry == nil {
+				continue
+			}
+			if result.Author == "" {
+				result.Author = entry.Uploader
+			}
+			if result.AuthorID == "" {
+				result.AuthorID = entry.UploaderID
+			}
+			if result.Thumbnail == "" {
+				result.Thumbnail = entry.Thumbnail
+			}
+			if result.Duration <= 0 && entry.Duration > 0 {
+				result.Duration = entry.Duration
+			}
+			item, ok := bestEntryMedia(entry)
+			if !ok || seenURL[item.URL] {
+				continue
+			}
+			seenURL[item.URL] = true
+			result.Media = append(result.Media, item)
+		}
+	} else {
+		result.Media = collectMediaItems(d)
+	}
 
-	// Content type from downloader.
-	result.ContentType = detectContentType(items)
-
+	result.ContentType = detectContentType(result.Media)
 	return result
+}
+
+// bestEntryMedia picks one downloadable media item from a playlist child.
+// Prefer progressive/merged video formats; fall back to thumbnail stills.
+func bestEntryMedia(d *Dump) (downloader.MediaItem, bool) {
+	items := collectMediaItems(d)
+	for _, item := range items {
+		if item.URL == "" || item.Quality == "audio" {
+			continue
+		}
+		return item, true
+	}
+	thumb := strings.TrimSpace(d.Thumbnail)
+	if thumb != "" {
+		ext := downloader.ExtFromURL(thumb)
+		if ext == "" {
+			ext = "jpg"
+		}
+		return downloader.MediaItem{
+			Quality: "image",
+			URL:     thumb,
+			Ext:     ext,
+		}, true
+	}
+	return downloader.MediaItem{}, false
 }
 
 // collectMediaItems filters, sorts, and maps yt-dlp formats to MediaItems.
@@ -427,6 +480,8 @@ func normalizePlatform(extractor string) string {
 	switch {
 	case strings.Contains(name, "youtube"):
 		return "youtube"
+	case strings.Contains(name, "instagram"):
+		return "instagram"
 	case strings.Contains(name, "reddit"):
 		return "reddit"
 	case strings.Contains(name, "soundcloud"):
@@ -451,20 +506,23 @@ func detectContentType(items []downloader.MediaItem) string {
 	if len(items) == 0 {
 		return "post"
 	}
-	hasVideo := false
-	for _, item := range items {
-		if item.Ext == "mp4" || item.Ext == "webm" || item.Ext == "mkv" {
-			hasVideo = true
-			break
-		}
-	}
-	if hasVideo {
-		return "video"
-	}
 	if len(items) > 1 {
 		return "carousel"
 	}
-	return "audio"
+	ext := strings.ToLower(items[0].Ext)
+	switch ext {
+	case "mp4", "webm", "mkv", "mov":
+		return "video"
+	case "mp3", "m4a", "opus", "ogg", "flac", "wav":
+		return "audio"
+	case "jpg", "jpeg", "png", "webp", "gif":
+		return "image"
+	default:
+		if items[0].Quality == "audio" {
+			return "audio"
+		}
+		return "post"
+	}
 }
 
 const (
