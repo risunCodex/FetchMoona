@@ -28,6 +28,7 @@ const (
 	defaultMaxBodyBytes    = int64(1 << 20)
 	telegramAPIBaseURL     = "https://api.telegram.org"
 	telegramDocLimit       = int64(50 << 20)
+	telegramPhotoLimit     = int64(10 << 20)
 	telegramAlbumLimit     = 10
 )
 
@@ -210,7 +211,7 @@ func (c *Client) SendChatAction(ctx context.Context, chatID int64, action string
 // SendMedia uploads a video when Telegram can render it inline, otherwise a
 // generic document. The inline keyboard is converted into telebot markup.
 func (c *Client) SendMedia(ctx context.Context, chatID int64, upload MediaUpload) error {
-	if upload.SizeBytes < 0 || upload.SizeBytes > telegramDocLimit || strings.TrimSpace(upload.Path) == "" {
+	if upload.SizeBytes <= 0 || upload.SizeBytes > telegramDocLimit || strings.TrimSpace(upload.Path) == "" {
 		return fmt.Errorf("telegram: invalid media upload")
 	}
 	info, err := os.Stat(upload.Path)
@@ -230,14 +231,17 @@ func (c *Client) SendMedia(ctx context.Context, chatID int64, upload MediaUpload
 			File:     telebot.FromDisk(upload.Path),
 			Caption:  upload.Caption,
 			FileName: filename,
+			MIME:     upload.ContentType,
 		}
-		_, err := c.bot.Send(c.chat(chatID), video, options)
-		return err
+		if _, err := c.bot.Send(c.chat(chatID), video, options); err == nil {
+			return nil
+		}
 	}
 	doc := &telebot.Document{
 		File:     telebot.FromDisk(upload.Path),
 		Caption:  upload.Caption,
 		FileName: filename,
+		MIME:     upload.ContentType,
 	}
 	_, err = c.bot.Send(c.chat(chatID), doc, options)
 	return err
@@ -251,7 +255,7 @@ func (c *Client) SendMediaAlbum(ctx context.Context, chatID int64, upload MediaA
 	}
 	album := make(telebot.Album, 0, len(upload.Items))
 	for index, item := range upload.Items {
-		if item.SizeBytes < 0 || item.SizeBytes > telegramDocLimit || strings.TrimSpace(item.Path) == "" {
+		if item.SizeBytes <= 0 || item.SizeBytes > telegramDocLimit || strings.TrimSpace(item.Path) == "" {
 			return fmt.Errorf("telegram: invalid media album item %d", index)
 		}
 		info, err := os.Stat(item.Path)
@@ -267,13 +271,31 @@ func (c *Client) SendMediaAlbum(ctx context.Context, chatID int64, upload MediaA
 			caption = upload.Caption
 		}
 		if item.Video {
-			album = append(album, &telebot.Video{File: telebot.FromDisk(item.Path), Caption: caption, FileName: filename})
+			album = append(album, &telebot.Video{File: telebot.FromDisk(item.Path), Caption: caption, FileName: filename, MIME: item.ContentType})
 			continue
+		}
+		if item.SizeBytes > telegramPhotoLimit {
+			return c.sendMediaItems(ctx, chatID, upload.Items, upload.Caption)
 		}
 		album = append(album, &telebot.Photo{File: telebot.FromDisk(item.Path), Caption: caption})
 	}
-	_, err := c.bot.SendAlbum(c.chat(chatID), album, telebot.ModeHTML)
-	return err
+	if _, err := c.bot.SendAlbum(c.chat(chatID), album, telebot.ModeHTML); err == nil {
+		return nil
+	}
+	return c.sendMediaItems(ctx, chatID, upload.Items, upload.Caption)
+}
+
+func (c *Client) sendMediaItems(ctx context.Context, chatID int64, items []MediaAlbumItem, caption string) error {
+	for index, item := range items {
+		itemCaption := ""
+		if index == 0 {
+			itemCaption = caption
+		}
+		if err := c.SendMedia(ctx, chatID, MediaUpload{DocumentUpload: item.DocumentUpload, Caption: itemCaption, Video: item.Video}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // SendDocument uploads one already-downloaded regular artifact.

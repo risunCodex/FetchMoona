@@ -63,6 +63,17 @@ func TestBuildMediaCaptionDropsAuthor(t *testing.T) {
 }
 
 // TestLocalizedMp3Copy guards the new copy added for the MP3 callback flow.
+func TestBuildMediaCaptionHonorsTelegramUTF16Limit(t *testing.T) {
+	result := &downloader.Result{Platform: "instagram", Title: strings.Repeat("🙂", 1_000)}
+	caption := buildMediaCaption(result)
+	if !strings.HasPrefix(caption, "<expandable_blockquote>") || !strings.HasSuffix(caption, "</expandable_blockquote>") {
+		t.Fatalf("caption lost Instagram markup: %q", caption)
+	}
+	if strings.Count(caption, "🙂") != telegramCaptionTextLimit/2 {
+		t.Fatalf("emoji count = %d, want %d", strings.Count(caption, "🙂"), telegramCaptionTextLimit/2)
+	}
+}
+
 func TestLocalizedMp3Copy(t *testing.T) {
 	keys := []copyKey{copyConverting, copyConvertFailed, copyMenuConvert, copyNoAudio}
 	for _, key := range keys {

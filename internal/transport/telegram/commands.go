@@ -306,7 +306,7 @@ func (d *CommandDispatcher) download(ctx context.Context, actor Actor, rawURL st
 	}
 	var deliveredItem *downloader.MediaItem
 	for index, item := range candidates {
-		if item.FileSize > telegramDocumentLimit {
+		if item.FileSize > telegramDocLimit {
 			continue
 		}
 		tooLarge, delivered := d.downloadItem(ctx, actor, principal, result, item, statusID)
@@ -374,7 +374,7 @@ func (d *CommandDispatcher) downloadGalleryBatch(ctx context.Context, actor Acto
 		}
 		paths = append(paths, artifact.Path)
 		info, err := os.Lstat(artifact.Path)
-		if err != nil || !info.Mode().IsRegular() || info.Size() > telegramDocumentLimit {
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > telegramDocLimit {
 			return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyFileTooLarge))
 		}
 		contentType := downloader.MIMEFromExt(filepath.Ext(artifact.Path), "application/octet-stream")
@@ -430,12 +430,12 @@ func (d *CommandDispatcher) downloadItem(ctx context.Context, actor Actor, princ
 		return false, false
 	}
 	info, err := os.Lstat(artifact.Path)
-	if err != nil || !info.Mode().IsRegular() {
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
 		cleanupArtifact(artifact.Path)
 		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyDownloadFailed))
 		return false, false
 	}
-	if info.Size() > telegramDocumentLimit {
+	if info.Size() > telegramDocLimit {
 		cleanupArtifact(artifact.Path)
 		return true, false
 	}
@@ -470,19 +470,37 @@ func (d *CommandDispatcher) downloadItem(ctx context.Context, actor Actor, princ
 	return false, true
 }
 
+const telegramCaptionTextLimit = 900
+
 // buildMediaCaption returns the caption shown under the delivered media.
-// Author/profile text is intentionally dropped — only the post title remains.
+// Author/profile text is intentionally dropped — only the post title stays.
 // Instagram captions use <expandable_blockquote> so a long caption is collapsed
 // by default instead of pushing the inline keyboard out of view.
 func buildMediaCaption(result *downloader.Result) string {
-	title := html.EscapeString(strings.TrimSpace(result.Title))
+	title := truncateTelegramCaptionText(strings.TrimSpace(result.Title))
 	if title == "" {
 		return ""
 	}
+	title = html.EscapeString(title)
 	if strings.EqualFold(strings.TrimSpace(result.Platform), "instagram") {
 		return fmt.Sprintf("<expandable_blockquote>%s</expandable_blockquote>", title)
 	}
 	return title
+}
+
+func truncateTelegramCaptionText(text string) string {
+	units := 0
+	for index, r := range text {
+		runeUnits := 1
+		if r > 0xFFFF {
+			runeUnits = 2
+		}
+		if units+runeUnits > telegramCaptionTextLimit {
+			return strings.TrimSpace(text[:index])
+		}
+		units += runeUnits
+	}
+	return text
 }
 
 // mediaKeyboard returns the rows for the inline keyboard attached to a
@@ -519,7 +537,7 @@ func (d *CommandDispatcher) alternativeQualityButton(result *downloader.Result, 
 		altLabel = "𝗛𝗗"
 	}
 	for _, alt := range result.Media {
-		if alt.Quality != item.Quality && alt.URL != "" && alt.FileSize <= telegramDocumentLimit {
+		if alt.Quality != item.Quality && alt.URL != "" && alt.FileSize <= telegramDocLimit {
 			return altLabel, alt.URL
 		}
 	}
@@ -621,12 +639,12 @@ func (d *CommandDispatcher) convertAndSendMp3(ctx context.Context, actor Actor, 
 		return false, false
 	}
 	info, err := os.Lstat(artifact.Path)
-	if err != nil || !info.Mode().IsRegular() {
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
 		cleanupArtifact(artifact.Path)
 		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyConvertFailed))
 		return false, false
 	}
-	if info.Size() > telegramDocumentLimit {
+	if info.Size() > telegramDocLimit {
 		cleanupArtifact(artifact.Path)
 		return true, false
 	}

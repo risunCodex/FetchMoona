@@ -386,7 +386,4 @@ type ResultLike struct {
 	Platform string
 }
 
-const (
-	telegramDocumentLimit  = int64(50 * 1024 * 1024)
-	telegramAlbumItemLimit = 10
-)
+const telegramAlbumItemLimit = 10

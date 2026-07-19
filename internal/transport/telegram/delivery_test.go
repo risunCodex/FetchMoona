@@ -1,14 +1,75 @@
 package telegram
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"gopkg.in/telebot.v4"
 )
 
 // TestLocalizedEveryUserFacingKeyHasDistinctLocales ensures both supported
 // locales produce unique, non-empty text for every key shown to the user, so
 // the bot never silently falls back to a single language.
+func TestSendMediaFallsBackToDocumentAfterVideoRejection(t *testing.T) {
+	var methods []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		methods = append(methods, filepath.Base(r.URL.Path))
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/sendVideo") {
+			_, _ = w.Write([]byte(`{"ok":false,"error_code":400,"description":"Bad Request: VIDEO_CONTENT_TYPE_INVALID"}`))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/sendDocument") {
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"message_id": 1, "date": 0, "chat": map[string]any{"id": 1, "type": "private"}}})
+			return
+		}
+		t.Fatalf("unexpected Telegram method: %s", r.URL.Path)
+	}))
+	defer server.Close()
+
+	file := filepath.Join(t.TempDir(), "video.mp4")
+	if err := os.WriteFile(file, []byte("video"), 0o600); err != nil {
+		t.Fatalf("write artifact: %v", err)
+	}
+	bot, err := telebot.NewBot(telebot.Settings{Token: "token", URL: server.URL, Client: server.Client(), Offline: true})
+	if err != nil {
+		t.Fatalf("NewBot() error = %v", err)
+	}
+	client := &Client{bot: bot}
+	if err := client.SendMedia(context.Background(), 1, MediaUpload{DocumentUpload: DocumentUpload{Path: file, Filename: "video.mp4", ContentType: "video/mp4", SizeBytes: 5}, Video: true}); err != nil {
+		t.Fatalf("SendMedia() error = %v", err)
+	}
+	if strings.Join(methods, ",") != "sendVideo,sendDocument" {
+		t.Fatalf("methods = %v, want [sendVideo sendDocument]", methods)
+	}
+}
+
+func TestSendMediaRejectsEmptyArtifact(t *testing.T) {
+	client := &Client{}
+	err := client.SendMedia(context.Background(), 1, MediaUpload{DocumentUpload: DocumentUpload{Path: "artifact.mp4", SizeBytes: 0}})
+	if err == nil {
+		t.Fatal("SendMedia() accepted a zero-byte artifact")
+	}
+}
+
+func TestSendMediaAlbumRejectsEmptyArtifact(t *testing.T) {
+	client := &Client{}
+	err := client.SendMediaAlbum(context.Background(), 1, MediaAlbumUpload{Items: []MediaAlbumItem{
+		{DocumentUpload: DocumentUpload{Path: "first.jpg", SizeBytes: 1}},
+		{DocumentUpload: DocumentUpload{Path: "empty.jpg", SizeBytes: 0}},
+	}})
+	if err == nil {
+		t.Fatal("SendMediaAlbum() accepted a zero-byte artifact")
+	}
+}
+
 func TestLocalizedEveryUserFacingKeyHasDistinctLocales(t *testing.T) {
 	keys := []copyKey{
 		copyStart,
