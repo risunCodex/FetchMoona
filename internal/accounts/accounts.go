@@ -279,8 +279,8 @@ type IssueTelegramLinkCodeInput struct {
 
 // IssuedTelegramLinkCode is the one-time code and its expiry returned to the caller.
 type IssuedTelegramLinkCode struct {
-	Code      string
-	ExpiresAt time.Time
+	Code      string    `json:"code"`
+	ExpiresAt time.Time `json:"expiresAt"`
 }
 
 // ConsumeTelegramLinkCodeInput carries the raw code and Telegram metadata for linking.
