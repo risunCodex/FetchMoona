@@ -381,13 +381,17 @@ func (d *CommandDispatcher) downloadGalleryBatch(ctx context.Context, actor Acto
 		if !strings.HasPrefix(contentType, "image/") && !strings.HasPrefix(contentType, "video/") {
 			return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyNoFormats))
 		}
-		uploads = append(uploads, MediaAlbumItem{DocumentUpload: DocumentUpload{Filename: downloader.SafeFilename(filepath.Base(artifact.Path)), ContentType: contentType, SizeBytes: info.Size(), Path: artifact.Path}, Video: strings.HasPrefix(contentType, "video/")})
+		kind := MediaKindPhoto
+		if strings.HasPrefix(contentType, "video/") {
+			kind = MediaKindVideo
+		}
+		uploads = append(uploads, MediaAlbumItem{DocumentUpload: DocumentUpload{Filename: downloader.SafeFilename(filepath.Base(artifact.Path)), ContentType: contentType, SizeBytes: info.Size(), Path: artifact.Path}, Kind: kind})
 	}
 
 	if len(uploads) == 1 {
-		return d.messenger.SendMedia(ctx, actor.ChatID, MediaUpload{DocumentUpload: uploads[0].DocumentUpload, Caption: buildMediaCaption(result), Video: uploads[0].Video})
+		return d.messenger.SendMedia(ctx, actor.ChatID, MediaUpload{DocumentUpload: uploads[0].DocumentUpload, Caption: buildMediaCaption(result), Kind: uploads[0].Kind})
 	}
-	_ = d.messenger.SendChatAction(ctx, actor.ChatID, ChatActionUploadPhoto)
+	_ = d.messenger.SendChatAction(ctx, actor.ChatID, galleryUploadAction(uploads))
 	if err := d.messenger.SendMediaAlbum(ctx, actor.ChatID, MediaAlbumUpload{Items: uploads, Caption: buildMediaCaption(result)}); err != nil {
 		return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copySendFileFailed))
 	}
@@ -447,9 +451,10 @@ func (d *CommandDispatcher) downloadItem(ctx context.Context, actor Actor, princ
 	}
 	caption := buildMediaCaption(result)
 
-	// Show sending status and presence before uploading to Telegram
+	// Show sending status and presence before uploading to Telegram.
 	_ = d.messenger.EditMessage(ctx, actor.ChatID, statusID, localized(actor.Locale, copyDownloading))
-	_ = d.messenger.SendChatAction(ctx, actor.ChatID, ChatActionUploadDocument)
+	kind := mediaKindForContentType(upload.ContentType)
+	_ = d.messenger.SendChatAction(ctx, actor.ChatID, uploadActionForMediaKind(kind))
 
 	// Build inline keyboard:
 	//   Row 1: [🎧 Convert to MP3]            (callback)
@@ -458,7 +463,7 @@ func (d *CommandDispatcher) downloadItem(ctx context.Context, actor Actor, princ
 	err = d.messenger.SendMedia(ctx, actor.ChatID, MediaUpload{
 		DocumentUpload: upload,
 		Caption:        caption,
-		Video:          strings.HasPrefix(upload.ContentType, "video/"),
+		Kind:           kind,
 		KeyboardRows:   keyboard,
 	})
 	cleanupArtifact(artifact.Path)
@@ -659,7 +664,7 @@ func (d *CommandDispatcher) convertAndSendMp3(ctx context.Context, actor Actor, 
 	if err := d.messenger.SendMedia(ctx, actor.ChatID, MediaUpload{
 		DocumentUpload: upload,
 		Caption:        caption,
-		Video:          false,
+		Kind:           MediaKindAudio,
 		Buttons: []URLButton{
 			{Text: localized(actor.Locale, copyOriginURL), URL: result.SourceURL},
 		},
@@ -671,6 +676,38 @@ func (d *CommandDispatcher) convertAndSendMp3(ctx context.Context, actor Actor, 
 	cleanupArtifact(artifact.Path)
 	_ = d.messenger.DeleteMessage(ctx, actor.ChatID, statusID)
 	return false, true
+}
+
+func mediaKindForContentType(contentType string) MediaKind {
+	if strings.HasPrefix(contentType, "video/") {
+		return MediaKindVideo
+	}
+	if strings.HasPrefix(contentType, "image/") {
+		return MediaKindPhoto
+	}
+	return MediaKindAudio
+}
+
+func uploadActionForMediaKind(kind MediaKind) string {
+	switch kind {
+	case MediaKindVideo:
+		return ChatActionUploadVideo
+	case MediaKindPhoto:
+		return ChatActionUploadPhoto
+	case MediaKindAudio:
+		return ChatActionUploadVoice
+	default:
+		return ChatActionTyping
+	}
+}
+
+func galleryUploadAction(items []MediaAlbumItem) string {
+	for _, item := range items {
+		if item.Kind == MediaKindVideo {
+			return ChatActionUploadVideo
+		}
+	}
+	return ChatActionUploadPhoto
 }
 
 func automaticQualityCandidates(media []downloader.MediaItem) []downloader.MediaItem {

@@ -67,11 +67,19 @@ type DocumentUpload struct {
 	Path        string
 }
 
+type MediaKind string
+
+const (
+	MediaKindPhoto MediaKind = "photo"
+	MediaKindVideo MediaKind = "video"
+	MediaKindAudio MediaKind = "audio"
+)
+
 // MediaUpload carries one bounded artifact plus its user-visible attribution.
 type MediaUpload struct {
 	DocumentUpload
 	Caption string
-	Video   bool
+	Kind    MediaKind
 	Buttons []URLButton
 
 	// CallbackButtons are rendered in the same inline keyboard as Buttons,
@@ -88,7 +96,7 @@ type MediaUpload struct {
 // Telegram albums accept two through ten items and only photo/video media.
 type MediaAlbumItem struct {
 	DocumentUpload
-	Video bool
+	Kind MediaKind
 }
 
 // MediaAlbumUpload carries a gallery. Its caption is attached to the first
@@ -142,7 +150,6 @@ type Messenger interface {
 	EditMessage(ctx context.Context, chatID, messageID int64, text string) error
 	DeleteMessage(ctx context.Context, chatID, messageID int64) error
 	SendChatAction(ctx context.Context, chatID int64, action string) error
-	SendDocument(ctx context.Context, chatID int64, upload DocumentUpload) error
 	SendMedia(ctx context.Context, chatID int64, upload MediaUpload) error
 	SendMediaAlbum(ctx context.Context, chatID int64, upload MediaAlbumUpload) error
 	SendFallbackButton(ctx context.Context, chatID int64, text, callbackData string) error

@@ -2,7 +2,6 @@ package telegram
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,17 +16,13 @@ import (
 // TestLocalizedEveryUserFacingKeyHasDistinctLocales ensures both supported
 // locales produce unique, non-empty text for every key shown to the user, so
 // the bot never silently falls back to a single language.
-func TestSendMediaFallsBackToDocumentAfterVideoRejection(t *testing.T) {
+func TestSendMediaKeepsVideoTypeAfterRejection(t *testing.T) {
 	var methods []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		methods = append(methods, filepath.Base(r.URL.Path))
 		w.Header().Set("Content-Type", "application/json")
 		if strings.HasSuffix(r.URL.Path, "/sendVideo") {
 			_, _ = w.Write([]byte(`{"ok":false,"error_code":400,"description":"Bad Request: VIDEO_CONTENT_TYPE_INVALID"}`))
-			return
-		}
-		if strings.HasSuffix(r.URL.Path, "/sendDocument") {
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"message_id": 1, "date": 0, "chat": map[string]any{"id": 1, "type": "private"}}})
 			return
 		}
 		t.Fatalf("unexpected Telegram method: %s", r.URL.Path)
@@ -43,11 +38,32 @@ func TestSendMediaFallsBackToDocumentAfterVideoRejection(t *testing.T) {
 		t.Fatalf("NewBot() error = %v", err)
 	}
 	client := &Client{bot: bot}
-	if err := client.SendMedia(context.Background(), 1, MediaUpload{DocumentUpload: DocumentUpload{Path: file, Filename: "video.mp4", ContentType: "video/mp4", SizeBytes: 5}, Video: true}); err != nil {
-		t.Fatalf("SendMedia() error = %v", err)
+	err = client.SendMedia(context.Background(), 1, MediaUpload{DocumentUpload: DocumentUpload{Path: file, Filename: "video.mp4", ContentType: "video/mp4", SizeBytes: 5}, Kind: MediaKindVideo})
+	if err == nil {
+		t.Fatal("SendMedia() accepted a rejected video upload")
 	}
-	if strings.Join(methods, ",") != "sendVideo,sendDocument" {
-		t.Fatalf("methods = %v, want [sendVideo sendDocument]", methods)
+	if strings.Join(methods, ",") != "sendVideo" {
+		t.Fatalf("methods = %v, want [sendVideo]", methods)
+	}
+}
+
+func TestUploadActionMatchesMediaKind(t *testing.T) {
+	cases := map[MediaKind]string{
+		MediaKindVideo: ChatActionUploadVideo,
+		MediaKindPhoto: ChatActionUploadPhoto,
+		MediaKindAudio: ChatActionUploadVoice,
+	}
+	for kind, want := range cases {
+		if got := uploadActionForMediaKind(kind); got != want {
+			t.Errorf("uploadActionForMediaKind(%q) = %q, want %q", kind, got, want)
+		}
+	}
+}
+
+func TestGalleryUploadActionPrefersVideo(t *testing.T) {
+	items := []MediaAlbumItem{{Kind: MediaKindPhoto}, {Kind: MediaKindVideo}}
+	if got := galleryUploadAction(items); got != ChatActionUploadVideo {
+		t.Fatalf("galleryUploadAction() = %q, want %q", got, ChatActionUploadVideo)
 	}
 }
 

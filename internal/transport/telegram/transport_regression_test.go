@@ -49,11 +49,10 @@ func (*commandSyncFake) SendMessage(context.Context, int64, string) error { retu
 func (*commandSyncFake) SendMessageID(context.Context, int64, string) (int64, error) {
 	return 0, nil
 }
-func (*commandSyncFake) EditMessage(context.Context, int64, int64, string) error   { return nil }
-func (*commandSyncFake) DeleteMessage(context.Context, int64, int64) error         { return nil }
-func (*commandSyncFake) SendChatAction(context.Context, int64, string) error       { return nil }
-func (*commandSyncFake) SendDocument(context.Context, int64, DocumentUpload) error { return nil }
-func (*commandSyncFake) SendMedia(context.Context, int64, MediaUpload) error       { return nil }
+func (*commandSyncFake) EditMessage(context.Context, int64, int64, string) error { return nil }
+func (*commandSyncFake) DeleteMessage(context.Context, int64, int64) error       { return nil }
+func (*commandSyncFake) SendChatAction(context.Context, int64, string) error     { return nil }
+func (*commandSyncFake) SendMedia(context.Context, int64, MediaUpload) error     { return nil }
 func (*commandSyncFake) SendMediaAlbum(context.Context, int64, MediaAlbumUpload) error {
 	return nil
 }

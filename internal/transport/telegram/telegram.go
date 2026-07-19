@@ -208,8 +208,8 @@ func (c *Client) SendChatAction(ctx context.Context, chatID int64, action string
 	return c.bot.Notify(c.chat(chatID), ca)
 }
 
-// SendMedia uploads a video when Telegram can render it inline, otherwise a
-// generic document. The inline keyboard is converted into telebot markup.
+// SendMedia uploads an artifact using its intended Telegram media type. The
+// inline keyboard is converted into telebot markup.
 func (c *Client) SendMedia(ctx context.Context, chatID int64, upload MediaUpload) error {
 	if upload.SizeBytes <= 0 || upload.SizeBytes > telegramDocLimit || strings.TrimSpace(upload.Path) == "" {
 		return fmt.Errorf("telegram: invalid media upload")
@@ -226,24 +226,16 @@ func (c *Client) SendMedia(ctx context.Context, chatID int64, upload MediaUpload
 		ParseMode:   telebot.ModeHTML,
 		ReplyMarkup: buildReplyMarkup(upload.KeyboardRows, upload.Buttons, upload.CallbackButtons),
 	}
-	if upload.Video {
-		video := &telebot.Video{
-			File:     telebot.FromDisk(upload.Path),
-			Caption:  upload.Caption,
-			FileName: filename,
-			MIME:     upload.ContentType,
-		}
-		if _, err := c.bot.Send(c.chat(chatID), video, options); err == nil {
-			return nil
-		}
+	switch upload.Kind {
+	case MediaKindVideo:
+		_, err = c.bot.Send(c.chat(chatID), &telebot.Video{File: telebot.FromDisk(upload.Path), Caption: upload.Caption, FileName: filename, MIME: upload.ContentType}, options)
+	case MediaKindPhoto:
+		_, err = c.bot.Send(c.chat(chatID), &telebot.Photo{File: telebot.FromDisk(upload.Path), Caption: upload.Caption}, options)
+	case MediaKindAudio:
+		_, err = c.bot.Send(c.chat(chatID), &telebot.Audio{File: telebot.FromDisk(upload.Path), Caption: upload.Caption, FileName: filename, MIME: upload.ContentType}, options)
+	default:
+		return fmt.Errorf("telegram: unsupported media kind %q", upload.Kind)
 	}
-	doc := &telebot.Document{
-		File:     telebot.FromDisk(upload.Path),
-		Caption:  upload.Caption,
-		FileName: filename,
-		MIME:     upload.ContentType,
-	}
-	_, err = c.bot.Send(c.chat(chatID), doc, options)
 	return err
 }
 
@@ -270,37 +262,20 @@ func (c *Client) SendMediaAlbum(ctx context.Context, chatID int64, upload MediaA
 		if index == 0 {
 			caption = upload.Caption
 		}
-		if item.Video {
+		switch item.Kind {
+		case MediaKindVideo:
 			album = append(album, &telebot.Video{File: telebot.FromDisk(item.Path), Caption: caption, FileName: filename, MIME: item.ContentType})
-			continue
-		}
-		if item.SizeBytes > telegramPhotoLimit {
-			return c.sendMediaItems(ctx, chatID, upload.Items, upload.Caption)
-		}
-		album = append(album, &telebot.Photo{File: telebot.FromDisk(item.Path), Caption: caption})
-	}
-	if _, err := c.bot.SendAlbum(c.chat(chatID), album, telebot.ModeHTML); err == nil {
-		return nil
-	}
-	return c.sendMediaItems(ctx, chatID, upload.Items, upload.Caption)
-}
-
-func (c *Client) sendMediaItems(ctx context.Context, chatID int64, items []MediaAlbumItem, caption string) error {
-	for index, item := range items {
-		itemCaption := ""
-		if index == 0 {
-			itemCaption = caption
-		}
-		if err := c.SendMedia(ctx, chatID, MediaUpload{DocumentUpload: item.DocumentUpload, Caption: itemCaption, Video: item.Video}); err != nil {
-			return err
+		case MediaKindPhoto:
+			if item.SizeBytes > telegramPhotoLimit {
+				return fmt.Errorf("telegram: photo album item %d exceeds %d-byte limit", index, telegramPhotoLimit)
+			}
+			album = append(album, &telebot.Photo{File: telebot.FromDisk(item.Path), Caption: caption})
+		default:
+			return fmt.Errorf("telegram: album item %d has unsupported media kind %q", index, item.Kind)
 		}
 	}
-	return nil
-}
-
-// SendDocument uploads one already-downloaded regular artifact.
-func (c *Client) SendDocument(ctx context.Context, chatID int64, upload DocumentUpload) error {
-	return c.SendMedia(ctx, chatID, MediaUpload{DocumentUpload: upload})
+	_, err := c.bot.SendAlbum(c.chat(chatID), album, telebot.ModeHTML)
+	return err
 }
 
 // SendFallbackButton posts a one-row inline keyboard with one callback button.
