@@ -43,7 +43,8 @@ func (s *Store) ConsumeTelegramCallback(ctx context.Context, token string, teleg
 	}
 	var owner int64
 	var state string
-	if err := s.pool.QueryRow(ctx, `SELECT telegram_id, state FROM telegram_callback_actions WHERE token = $1`, token).Scan(&owner, &state); errors.Is(err, pgx.ErrNoRows) {
+	var expiresAt time.Time
+	if err := s.pool.QueryRow(ctx, `SELECT telegram_id, state, expires_at FROM telegram_callback_actions WHERE token = $1`, token).Scan(&owner, &state, &expiresAt); errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrTelegramCallbackNotFound
 	} else if err != nil {
 		return nil, fmt.Errorf("accounts: inspect Telegram callback: %w", err)
@@ -51,10 +52,32 @@ func (s *Store) ConsumeTelegramCallback(ctx context.Context, token string, teleg
 	if owner != telegramID {
 		return nil, ErrTelegramCallbackOwner
 	}
+	if !time.Now().Before(expiresAt) {
+		_, _ = s.pool.Exec(ctx, `DELETE FROM telegram_callback_actions WHERE token = $1`, token)
+		return nil, ErrTelegramCallbackNotFound
+	}
 	if state == "processing" {
 		return nil, ErrTelegramCallbackProcessing
 	}
 	return nil, ErrTelegramCallbackNotFound
+}
+
+// PurgeTelegramCallbacks removes expired capabilities and abandoned processing
+// rows so a crashed worker cannot leave tokens stuck forever.
+func (s *Store) PurgeTelegramCallbacks(ctx context.Context, processingGrace time.Duration) (int64, error) {
+	if processingGrace <= 0 {
+		processingGrace = 15 * time.Minute
+	}
+	tag, err := s.pool.Exec(ctx, `
+		DELETE FROM telegram_callback_actions
+		WHERE expires_at <= now()
+		   OR (state = 'processing' AND COALESCE(consumed_at, created_at) <= now() - make_interval(secs => $1))`,
+		int(processingGrace.Seconds()),
+	)
+	if err != nil {
+		return 0, fmt.Errorf("accounts: purge Telegram callbacks: %w", err)
+	}
+	return tag.RowsAffected(), nil
 }
 
 // UpsertTelegramIdentity records the stable numeric Telegram identity and

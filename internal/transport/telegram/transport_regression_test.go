@@ -322,6 +322,10 @@ func TestGalleryResultsUseEveryMediaItem(t *testing.T) {
 	if !isGalleryResult(providerLabeledPost) {
 		t.Fatal("multi-image post must use the media-group path even without carousel metadata")
 	}
+	unknownExtension := &downloader.Result{ContentType: "post", Media: []downloader.MediaItem{{URL: "https://img.example/1.jpg", Ext: "jpg"}, {URL: "https://img.example/2", Ext: ""}}}
+	if isGalleryResult(unknownExtension) {
+		t.Fatal("gallery classification must reject media without confirmed image type")
+	}
 	mixedVisualPost := &downloader.Result{ContentType: "post", Media: []downloader.MediaItem{{URL: "https://img.example/1.jpg", Ext: "jpg"}, {URL: "https://video.example/2.mp4", Ext: "mp4"}}}
 	if isGalleryResult(mixedVisualPost) {
 		t.Fatal("mixed image/video post must not use the image-gallery path")

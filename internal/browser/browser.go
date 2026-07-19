@@ -92,51 +92,12 @@ var blockedHostnames = []string{"localhost", "metadata.google.internal", "metada
 // ValidateURL checks if a URL is safe to request (not SSRF).
 // Returns nil if safe, error describing why it's blocked otherwise.
 func ValidateURL(rawURL string) error {
-	// 1. Parse URL
-	parsed, err := url.Parse(rawURL)
+	hostname, err := validateURLStructure(rawURL)
 	if err != nil {
-		return fmt.Errorf("ssrf: invalid URL: %w", err)
+		return err
 	}
 
-	// 2. Check scheme is http or https
-	scheme := strings.ToLower(parsed.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return fmt.Errorf("ssrf: blocked scheme %q (only http/https allowed)", parsed.Scheme)
-	}
-
-	// 3. Check hostname is not blocked
-	hostname := strings.ToLower(parsed.Hostname())
-	if hostname == "" {
-		return fmt.Errorf("ssrf: URL has no hostname, cannot validate target")
-	}
-
-	// Check exact blocked hostnames
-	for _, blocked := range blockedHostnames {
-		if hostname == blocked {
-			return fmt.Errorf("ssrf: blocked hostname %q", hostname)
-		}
-	}
-
-	// Check *.localhost
-	if hostname == "localhost" || strings.HasSuffix(hostname, ".localhost") {
-		return fmt.Errorf("ssrf: blocked hostname %q (localhost)", hostname)
-	}
-
-	// Check blocked suffixes
-	for _, suffix := range blockedHostSuffixes {
-		if strings.HasSuffix(hostname, suffix) {
-			return fmt.Errorf("ssrf: blocked hostname %q (suffix %s)", hostname, suffix)
-		}
-	}
-
-	// 4. Check if hostname is an IP literal
-	if ip := net.ParseIP(hostname); ip != nil {
-		if isPrivateIP(ip) {
-			return fmt.Errorf("ssrf: blocked IP literal %s", hostname)
-		}
-	}
-
-	// 5. Resolve hostname to IPs, check each resolved IP
+	// Resolve hostname to IPs, check each resolved IP.
 	ips, err := lookupHost(hostname)
 	if err != nil {
 		return fmt.Errorf("ssrf: DNS resolution failed for %q: %w", hostname, err)
@@ -152,11 +113,63 @@ func ValidateURL(rawURL string) error {
 		}
 	}
 
-	// 6. Check for metadata IP (169.254.169.254)
-	// Already covered by 169.254.0.0/16 CIDR, but explicit check for clarity
-	// is handled in isPrivateIP.
-
 	return nil
+}
+
+// ValidateURLStructure applies scheme/host/IP-literal SSRF checks without DNS.
+// Use this for already-trusted cached metadata; full ValidateURL remains the
+// gate for newly submitted remote fetches.
+func ValidateURLStructure(rawURL string) error {
+	_, err := validateURLStructure(rawURL)
+	return err
+}
+
+func validateURLStructure(rawURL string) (string, error) {
+	// 1. Parse URL
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return "", fmt.Errorf("ssrf: invalid URL: %w", err)
+	}
+
+	// 2. Check scheme is http or https
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("ssrf: blocked scheme %q (only http/https allowed)", parsed.Scheme)
+	}
+
+	// 3. Check hostname is not blocked
+	hostname := strings.ToLower(parsed.Hostname())
+	if hostname == "" {
+		return "", fmt.Errorf("ssrf: URL has no hostname, cannot validate target")
+	}
+
+	// Check exact blocked hostnames
+	for _, blocked := range blockedHostnames {
+		if hostname == blocked {
+			return "", fmt.Errorf("ssrf: blocked hostname %q", hostname)
+		}
+	}
+
+	// Check *.localhost
+	if hostname == "localhost" || strings.HasSuffix(hostname, ".localhost") {
+		return "", fmt.Errorf("ssrf: blocked hostname %q (localhost)", hostname)
+	}
+
+	// Check blocked suffixes
+	for _, suffix := range blockedHostSuffixes {
+		if strings.HasSuffix(hostname, suffix) {
+			return "", fmt.Errorf("ssrf: blocked hostname %q (suffix %s)", hostname, suffix)
+		}
+	}
+
+	// 4. Check if hostname is an IP literal
+	if ip := net.ParseIP(hostname); ip != nil {
+		if isPrivateIP(ip) {
+			return "", fmt.Errorf("ssrf: blocked IP literal %s", hostname)
+		}
+	}
+
+	return hostname, nil
 }
 
 // isPrivateIP checks if an IP is in a blocked range.

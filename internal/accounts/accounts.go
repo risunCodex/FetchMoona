@@ -528,6 +528,14 @@ func (s *Store) Close() {
 	}
 }
 
+// Ping verifies the store can reach PostgreSQL without exposing the pool type.
+func (s *Store) Ping(ctx context.Context) error {
+	if s == nil || s.pool == nil {
+		return fmt.Errorf("accounts: store is not configured")
+	}
+	return s.pool.Ping(ctx)
+}
+
 // GetUser returns a user by ID.
 func (s *Store) GetUser(ctx context.Context, userID string) (User, error) {
 	if !validUUID(userID) {

@@ -9,6 +9,7 @@ import (
 
 	"fetchmoona/internal/browser"
 	"fetchmoona/internal/downloader/engine"
+	"golang.org/x/sync/singleflight"
 )
 
 // Principal is the authenticated, transport-neutral caller identity.
@@ -50,6 +51,7 @@ type Service struct {
 	engine   Engine
 	browser  *browser.Client
 	circuit  *CircuitBreaker
+	extracts singleflight.Group
 }
 
 func NewService(cfg ServiceConfig) (*Service, error) {
@@ -78,41 +80,51 @@ func (s *Service) Extract(ctx context.Context, principal Principal, request Extr
 		return nil, Upstream("platform temporarily unavailable", err)
 	}
 	key := CacheKey(request.URL, request.Cookie)
-	if s.cache != nil {
-		if data := s.cache.Get(key); data != nil {
-			var result Result
-			if json.Unmarshal(data, &result) == nil && len(result.Media) > 0 {
-				if strings.TrimSpace(result.SourceURL) == "" {
-					result.SourceURL = strings.TrimSpace(request.URL)
-				}
-				// A cache hit is already-resolved metadata. Returning it must not
-				// re-contact the source URL or consume an extract quota unit.
-				s.circuit.RecordSuccess(platform)
-				return &result, nil
+	if result := s.cachedExtractResult(key, request.URL); result != nil {
+		// A cache hit is already-resolved metadata. Returning it must not
+		// re-contact the source URL or consume an extract quota unit.
+		result.CacheHit = true
+		s.circuit.RecordSuccess(platform)
+		return result, nil
+	}
+	resultCh := s.extracts.DoChan(key, func() (any, error) {
+		// Another request may have populated the cache while this request was
+		// waiting to become the single extraction owner.
+		if cached := s.cachedExtractResult(key, request.URL); cached != nil {
+			cached.CacheHit = true
+			s.circuit.RecordSuccess(platform)
+			return cached, nil
+		}
+		result, err := s.registry.Extract(ctx, request.URL)
+		if err != nil {
+			s.circuit.RecordFailure(platform)
+			return nil, err
+		}
+		if result == nil || len(result.Media) == 0 {
+			s.circuit.RecordFailure(platform)
+			return nil, NoMedia()
+		}
+		if err := s.authorize(ctx, principal, "extract"); err != nil {
+			return nil, err
+		}
+		s.enrichMedia(ctx, result)
+		s.circuit.RecordSuccess(platform)
+		if s.cache != nil {
+			if data, marshalErr := json.Marshal(result); marshalErr == nil {
+				s.cache.Set(key, data)
 			}
-			s.cache.Evict(key)
 		}
-	}
-	result, err := s.registry.Extract(ctx, request.URL)
-	if err != nil {
-		s.circuit.RecordFailure(platform)
-		return nil, err
-	}
-	if result == nil || len(result.Media) == 0 {
-		s.circuit.RecordFailure(platform)
-		return nil, NoMedia()
-	}
-	if err := s.authorize(ctx, principal, "extract"); err != nil {
-		return nil, err
-	}
-	s.enrichMedia(ctx, result)
-	s.circuit.RecordSuccess(platform)
-	if s.cache != nil {
-		if data, marshalErr := json.Marshal(result); marshalErr == nil {
-			s.cache.Set(key, data)
+		return result, nil
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case extraction := <-resultCh:
+		if extraction.Err != nil {
+			return nil, extraction.Err
 		}
+		return extraction.Val.(*Result), nil
 	}
-	return result, nil
 }
 
 // DownloadRequest describes an asynchronous media transfer.
@@ -154,6 +166,47 @@ type ConvertRequest struct {
 // Task identifies an asynchronous engine operation.
 type Task struct {
 	TaskID string `json:"task_id"`
+}
+
+func (s *Service) cachedExtractResult(key, requestURL string) *Result {
+	if s.cache == nil {
+		return nil
+	}
+	data := s.cache.Get(key)
+	if data == nil {
+		return nil
+	}
+	var result Result
+	if json.Unmarshal(data, &result) != nil || len(result.Media) == 0 {
+		s.cache.Evict(key)
+		return nil
+	}
+	if strings.TrimSpace(result.SourceURL) == "" {
+		result.SourceURL = strings.TrimSpace(requestURL)
+	}
+	// Cache revalidation uses structural SSRF checks only. Full DNS revalidation
+	// still happens when media is actually downloaded. DNS on every cache hit
+	// would turn temporary resolver failures into false cache misses.
+	if validateCachedRemoteURL(result.SourceURL) != nil {
+		s.cache.Evict(key)
+		return nil
+	}
+	for _, item := range result.Media {
+		if validateCachedRemoteURL(item.URL) != nil || (strings.TrimSpace(item.AudioURL) != "" && validateCachedRemoteURL(item.AudioURL) != nil) {
+			s.cache.Evict(key)
+			return nil
+		}
+	}
+	return &result
+}
+
+// InvalidateExtractCache removes a stale extract record after a downstream
+// media fetch rejects an expired or otherwise unusable CDN URL. The next
+// request is then a normal cache miss and re-resolves the source exactly once.
+func (s *Service) InvalidateExtractCache(request ExtractRequest) {
+	if s.cache != nil {
+		s.cache.Evict(CacheKey(request.URL, request.Cookie))
+	}
 }
 
 func (s *Service) Download(ctx context.Context, principal Principal, request DownloadRequest) (Task, error) {
@@ -300,6 +353,16 @@ func validateRemoteURL(rawURL string) error {
 		return BadRequest("URL is required")
 	}
 	if err := browser.ValidateURL(rawURL); err != nil {
+		return BadRequest("invalid or blocked URL")
+	}
+	return nil
+}
+
+func validateCachedRemoteURL(rawURL string) error {
+	if strings.TrimSpace(rawURL) == "" {
+		return BadRequest("URL is required")
+	}
+	if err := browser.ValidateURLStructure(rawURL); err != nil {
 		return BadRequest("invalid or blocked URL")
 	}
 	return nil

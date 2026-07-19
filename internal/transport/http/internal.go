@@ -2,12 +2,12 @@ package http
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fetchmoona/internal/accounts"
 	"fetchmoona/internal/browser"
 	"fetchmoona/internal/downloader/engine"
+	"fetchmoona/internal/providers/ytdlp"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -112,11 +112,10 @@ type ReadinessReport struct {
 // field is optional; nil means the dependency is not required and the
 // component is always reported as "up".
 type ReadinessDeps struct {
-	// PostgreSQL connection pool. Required when AccountsEnabled is true.
-	Postgres *sql.DB
+	// PostgresPinger verifies the account store can reach PostgreSQL.
+	PostgresPinger func(ctx context.Context) error
 
-	// Redis client for shared ephemeral state. Required in production.
-	// Accepts a simple ping check via Do/Close.
+	// RedisPinger verifies shared Redis state when configured.
 	RedisPinger func(ctx context.Context) error
 
 	// DownloadDir is the configured storage path verified for writability.
@@ -129,6 +128,15 @@ type ReadinessDeps struct {
 	// the component is down; the concrete value is populated from the
 	// extractor registry at startup.
 	ExtractorCount int32
+
+	// RequireFFmpeg marks ffmpeg as a hard readiness dependency for merge
+	// and audio conversion paths. When false, missing ffmpeg is reported as
+	// degraded instead of failing readiness.
+	RequireFFmpeg bool
+
+	// RequireYTDLP marks yt-dlp as a hard readiness dependency for the
+	// universal fallback extractor. When false, missing yt-dlp is degraded.
+	RequireYTDLP bool
 
 	// BotMode indicates whether the Telegram bot runtime is configured.
 	BotMode string
@@ -189,12 +197,13 @@ func (h *healthService) readyHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *healthService) buildReadiness(ctx context.Context) ReadinessReport {
-	components := make(map[string]ComponentStatus, 8)
+	components := make(map[string]ComponentStatus, 12)
 
 	h.checkPostgres(ctx, components)
 	h.checkRedis(ctx, components)
 	h.checkStorage(components)
 	h.checkExtractors(components)
+	h.checkExecutables(components)
 
 	// Bot-mode components are only checked when the bot runtime is configured.
 	if h.deps.BotMode != "" {
@@ -203,7 +212,7 @@ func (h *healthService) buildReadiness(ctx context.Context) ReadinessReport {
 
 	ok := true
 	for _, c := range components {
-		if c.Status != "up" {
+		if c.Status == "down" {
 			ok = false
 			break
 		}
@@ -213,11 +222,11 @@ func (h *healthService) buildReadiness(ctx context.Context) ReadinessReport {
 }
 
 func (h *healthService) checkPostgres(ctx context.Context, components map[string]ComponentStatus) {
-	if h.deps.Postgres == nil {
+	if h.deps.PostgresPinger == nil {
 		components["postgres"] = ComponentStatus{Status: "up"}
 		return
 	}
-	if err := h.deps.Postgres.PingContext(ctx); err != nil {
+	if err := h.deps.PostgresPinger(ctx); err != nil {
 		h.log.Warn("readiness: postgres ping failed", slog.String("error", err.Error()))
 		components["postgres"] = ComponentStatus{Status: "down"}
 		return
@@ -267,6 +276,23 @@ func (h *healthService) checkExtractors(components map[string]ComponentStatus) {
 		return
 	}
 	components["extractors"] = ComponentStatus{Status: "up"}
+}
+
+func (h *healthService) checkExecutables(components map[string]ComponentStatus) {
+	if engine.Available() {
+		components["ffmpeg"] = ComponentStatus{Status: "up"}
+	} else if h.deps.RequireFFmpeg {
+		components["ffmpeg"] = ComponentStatus{Status: "down"}
+	} else {
+		components["ffmpeg"] = ComponentStatus{Status: "degraded"}
+	}
+	if ytdlp.Available() {
+		components["ytdlp"] = ComponentStatus{Status: "up"}
+	} else if h.deps.RequireYTDLP {
+		components["ytdlp"] = ComponentStatus{Status: "down"}
+	} else {
+		components["ytdlp"] = ComponentStatus{Status: "degraded"}
+	}
 }
 
 func (h *healthService) checkBotComponents(components map[string]ComponentStatus) {

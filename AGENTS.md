@@ -79,7 +79,8 @@ Use snake_case for multi-word Go filenames. Keep ownership strong; do not add
 - HMAC nonce replay state is currently in-process; it is not Redis-backed.
 - Cookie administration is loopback-only unless `INTERNAL_API_KEY` is set.
 - Validate every remote URL and redirect hop under SSRF policy, including audio
-  URLs. Keep ffmpeg inputs protocol-safe and workspace-owned.
+  URLs, cached media URLs, and conversion sources. Keep ffmpeg inputs
+  protocol-safe and workspace-owned.
 - Never expose upstream URLs, bodies, credentials, raw errors, source paths,
   cookies, HMAC/JWT material, passwords, or API keys in public responses/logs.
 
@@ -164,10 +165,15 @@ Telegram runs in the unified binary.
   SD/lowest-resolution media. `/dl` does not exist.
 - Preserve Bot API media semantics: video → `sendVideo`, image → `sendPhoto`,
   audio/MP3 → `sendAudio`, and an all-image multi-item result → photo media
-  group. For multi-item results, inspect actual image media extensions rather
-  than trusting provider `ContentType` alone; video and mixed image/video
-  results are never galleries. Never silently downgrade a failed media upload
-  to a document.
+  group. Identify downloaded artifacts with `IdentifyMediaFile` (magic bytes
+  first, declared extension fallback). Gallery classification uses confirmed
+  image identity only; video and mixed image/video results are never galleries.
+  Never silently downgrade a failed media upload to a document.
+- Concurrent extract requests for the same cache key share one upstream
+  extraction and one quota charge through singleflight. Cached media URLs are
+  revalidated against SSRF policy on hit. If a cache-hit delivery later fails
+  because a signed CDN URL expired, evict that extract key and let the next
+  request re-extract normally.
 - MP3 callback buttons appear only for extractor-declared video. Persisted
   callbacks atomically become `processing`, conversion runs off the webhook
   request path, and a dedicated `AudioURL` is preferred over a video-only URL.

@@ -37,6 +37,9 @@ type Result struct {
 	Duration   float64     `json:"duration,omitempty"`
 	Media      []MediaItem `json:"media"`
 	Engagement Engagement  `json:"stats,omitempty"`
+	// CacheHit is transport-local state. It is never serialized or returned by
+	// extract APIs, but lets downstream delivery evict stale signed CDN URLs.
+	CacheHit bool `json:"-"`
 }
 
 // MediaItem represents a single downloadable media file

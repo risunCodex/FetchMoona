@@ -350,7 +350,7 @@ func isGalleryResult(result *downloader.Result) bool {
 		return false
 	}
 	for _, item := range result.Media {
-		if !strings.HasPrefix(downloader.MIMEFromExt(item.Ext, ""), "image/") {
+		if downloader.IdentifyMediaExtension(item.Ext).Category != downloader.Image {
 			return false
 		}
 	}
@@ -388,6 +388,7 @@ func (d *CommandDispatcher) downloadGalleryBatch(ctx context.Context, actor Acto
 		}
 		artifact, err := d.downloader.DownloadAndWait(ctx, principal, downloader.DownloadRequest{URL: item.URL, AudioURL: item.AudioURL, SourceURL: result.SourceURL, Filename: filename, Author: result.Author, Title: result.Title, Platform: result.Platform, PostID: result.PostID, Ext: item.Ext})
 		if err != nil {
+			d.invalidateExpiredExtractCache(result, err)
 			return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyDownloadFailed))
 		}
 		paths = append(paths, artifact.Path)
@@ -395,22 +396,25 @@ func (d *CommandDispatcher) downloadGalleryBatch(ctx context.Context, actor Acto
 		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > telegramDocLimit {
 			return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyFileTooLarge))
 		}
-		contentType := downloader.MIMEFromExt(filepath.Ext(artifact.Path), "application/octet-stream")
-		if !strings.HasPrefix(contentType, "image/") && !strings.HasPrefix(contentType, "video/") {
+		identity, err := downloader.IdentifyMediaFile(artifact.Path, item.Ext)
+		if err != nil || identity.Category != downloader.Image {
+			d.logMediaIdentificationFailure("gallery", result, item, artifact.Path, identity, err)
 			return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyNoFormats))
 		}
-		kind := MediaKindPhoto
-		if strings.HasPrefix(contentType, "video/") {
-			kind = MediaKindVideo
-		}
-		uploads = append(uploads, MediaAlbumItem{DocumentUpload: DocumentUpload{Filename: downloader.SafeFilename(filepath.Base(artifact.Path)), ContentType: contentType, SizeBytes: info.Size(), Path: artifact.Path}, Kind: kind})
+		uploads = append(uploads, MediaAlbumItem{DocumentUpload: DocumentUpload{Filename: downloader.SafeFilename(filepath.Base(artifact.Path)), ContentType: identity.MIME, SizeBytes: info.Size(), Path: artifact.Path}, Kind: MediaKindPhoto})
 	}
 
 	if len(uploads) == 1 {
-		return d.messenger.SendMedia(ctx, actor.ChatID, MediaUpload{DocumentUpload: uploads[0].DocumentUpload, Caption: buildMediaCaption(result, actor.HideQuote), Kind: uploads[0].Kind})
+		upload := MediaUpload{DocumentUpload: uploads[0].DocumentUpload, Caption: buildMediaCaption(result, actor.HideQuote), Kind: uploads[0].Kind}
+		if err := d.messenger.SendMedia(ctx, actor.ChatID, upload); err != nil {
+			d.logMediaDeliveryFailure("gallery_single", result, items[0], upload.DocumentUpload, upload.Kind, err)
+			return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copySendFileFailed))
+		}
+		return nil
 	}
 	_ = d.messenger.SendChatAction(ctx, actor.ChatID, galleryUploadAction(uploads))
 	if err := d.messenger.SendMediaAlbum(ctx, actor.ChatID, MediaAlbumUpload{Items: uploads, Caption: buildMediaCaption(result, actor.HideQuote)}); err != nil {
+		slog.Warn("telegram media delivery failed", "mode", "gallery", "platform", result.Platform, "media_count", len(uploads), "error", err)
 		return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copySendFileFailed))
 	}
 	return nil
@@ -448,6 +452,7 @@ func (d *CommandDispatcher) downloadItem(ctx context.Context, actor Actor, princ
 		Ext:       item.Ext,
 	})
 	if err != nil {
+		d.invalidateExpiredExtractCache(result, err)
 		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyDownloadFailed))
 		return false, false
 	}
@@ -461,9 +466,16 @@ func (d *CommandDispatcher) downloadItem(ctx context.Context, actor Actor, princ
 		cleanupArtifact(artifact.Path)
 		return true, false
 	}
+	identity, err := downloader.IdentifyMediaFile(artifact.Path, item.Ext)
+	if err != nil || identity.Category == downloader.Unknown {
+		d.logMediaIdentificationFailure("single", result, item, artifact.Path, identity, err)
+		cleanupArtifact(artifact.Path)
+		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyNoFormats))
+		return false, false
+	}
 	upload := DocumentUpload{
 		Filename:    downloader.SafeFilename(filepath.Base(artifact.Path)),
-		ContentType: downloader.MIMEFromExt(filepath.Ext(artifact.Path), "application/octet-stream"),
+		ContentType: identity.MIME,
 		SizeBytes:   info.Size(),
 		Path:        artifact.Path,
 	}
@@ -471,7 +483,7 @@ func (d *CommandDispatcher) downloadItem(ctx context.Context, actor Actor, princ
 
 	// Show sending status and presence before uploading to Telegram.
 	_ = d.messenger.EditMessage(ctx, actor.ChatID, statusID, localized(actor.Locale, copyDownloading))
-	kind := mediaKindForContentType(upload.ContentType)
+	kind := mediaKindForCategory(identity.Category)
 	_ = d.messenger.SendChatAction(ctx, actor.ChatID, uploadActionForMediaKind(kind))
 
 	// Build inline keyboard:
@@ -486,6 +498,7 @@ func (d *CommandDispatcher) downloadItem(ctx context.Context, actor Actor, princ
 	})
 	cleanupArtifact(artifact.Path)
 	if err != nil {
+		d.logMediaDeliveryFailure("single", result, item, upload, kind, err)
 		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copySendFileFailed))
 		return false, false
 	}
@@ -647,11 +660,14 @@ func (d *CommandDispatcher) convertAndSendMp3(ctx context.Context, actor Actor, 
 		Filename:  filename,
 	})
 	if err != nil {
+		d.logConversionFailure("start", result, item, err)
 		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyConvertFailed))
 		return false, false
 	}
 	artifact, err := waitForTask(ctx, d.downloader, task.TaskID)
 	if err != nil {
+		d.invalidateExpiredExtractCache(result, err)
+		d.logConversionFailure("task", result, item, err)
 		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyConvertFailed))
 		return false, false
 	}
@@ -682,6 +698,7 @@ func (d *CommandDispatcher) convertAndSendMp3(ctx context.Context, actor Actor, 
 		},
 	}); err != nil {
 		cleanupArtifact(artifact.Path)
+		d.logMediaDeliveryFailure("mp3", result, item, upload, MediaKindAudio, err)
 		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copySendFileFailed))
 		return false, false
 	}
@@ -700,14 +717,80 @@ func mp3SourceURL(item downloader.MediaItem) string {
 	return item.URL
 }
 
-func mediaKindForContentType(contentType string) MediaKind {
-	if strings.HasPrefix(contentType, "video/") {
+func mediaKindForCategory(category downloader.Category) MediaKind {
+	switch category {
+	case downloader.Image:
+		return MediaKindPhoto
+	case downloader.Audio:
+		return MediaKindAudio
+	default:
 		return MediaKindVideo
 	}
-	if strings.HasPrefix(contentType, "image/") {
-		return MediaKindPhoto
+}
+
+func (d *CommandDispatcher) logMediaIdentificationFailure(mode string, result *downloader.Result, item downloader.MediaItem, path string, identity downloader.MediaIdentity, err error) {
+	_ = path // Local paths must never be emitted in application logs.
+	platform := ""
+	if result != nil {
+		platform = result.Platform
 	}
-	return MediaKindAudio
+	slog.Warn("telegram media identification failed", "mode", mode, "platform", platform, "declared_ext", item.Ext, "identified_mime", identity.MIME, "identified_category", identity.Category.String(), "error", err)
+}
+
+func (d *CommandDispatcher) logMediaDeliveryFailure(mode string, result *downloader.Result, item downloader.MediaItem, upload DocumentUpload, kind MediaKind, err error) {
+	platform := ""
+	if result != nil {
+		platform = result.Platform
+	}
+	slog.Warn("telegram media delivery failed", "mode", mode, "platform", platform, "declared_ext", item.Ext, "identified_mime", upload.ContentType, "media_kind", kind, "size_bytes", upload.SizeBytes, "error_class", mediaErrorClass(err), "error", err)
+}
+
+func (d *CommandDispatcher) logConversionFailure(stage string, result *downloader.Result, item downloader.MediaItem, err error) {
+	platform := ""
+	if result != nil {
+		platform = result.Platform
+	}
+	slog.Warn("telegram mp3 conversion failed", "stage", stage, "platform", platform, "declared_ext", item.Ext, "has_audio_url", strings.TrimSpace(item.AudioURL) != "", "error_class", mediaErrorClass(err), "error", err)
+}
+
+func (d *CommandDispatcher) invalidateExpiredExtractCache(result *downloader.Result, err error) {
+	if result == nil || !result.CacheHit || !isExpiredMediaError(err) {
+		return
+	}
+	d.downloader.InvalidateExtractCache(downloader.ExtractRequest{URL: result.SourceURL})
+	slog.Info("telegram extract cache invalidated", "platform", result.Platform, "reason", mediaErrorClass(err))
+}
+
+func isExpiredMediaError(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	for _, token := range []string{"403", "401", "410", "expired", "forbidden", "access denied", "signature", "token"} {
+		if strings.Contains(message, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func mediaErrorClass(err error) string {
+	if err == nil {
+		return ""
+	}
+	message := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(message, "ffmpeg"):
+		return "ffmpeg_failure"
+	case isExpiredMediaError(err):
+		return "upstream_expired"
+	case strings.Contains(message, "timeout"):
+		return "timeout"
+	case strings.Contains(message, "invalid or blocked url"), strings.Contains(message, "ssrf"):
+		return "ssrf_blocked"
+	default:
+		return "media_failure"
+	}
 }
 
 func uploadActionForMediaKind(kind MediaKind) string {

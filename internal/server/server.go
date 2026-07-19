@@ -191,7 +191,17 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return fail(err)
 	}
-	s := &Server{cfg: cfg, log: log, store: store, client: client, pool: cookiePool, engine: eng, service: service, readiness: &httptransport.ReadinessDeps{DownloadDir: cfg.DownloadDir, MinDiskSpaceGB: cfg.MinDiskSpaceGB, ExtractorCount: 8}}
+	readiness := &httptransport.ReadinessDeps{
+		PostgresPinger: store.Ping,
+		DownloadDir:    cfg.DownloadDir,
+		MinDiskSpaceGB: cfg.MinDiskSpaceGB,
+		ExtractorCount: int32(registry.Len()),
+		// ffmpeg and yt-dlp are optional at process start so native providers can
+		// still serve traffic, but readiness reports them as degraded when absent.
+		RequireFFmpeg: false,
+		RequireYTDLP:  false,
+	}
+	s := &Server{cfg: cfg, log: log, store: store, client: client, pool: cookiePool, engine: eng, service: service, readiness: readiness}
 	var webhook http.Handler
 	if cfg.TelegramBotToken != "" {
 		runtime, closers, err := s.newTelegram(startupCtx)
@@ -207,7 +217,12 @@ func New(cfg Config) (*Server, error) {
 		}
 		s.readiness.BotMode = cfg.Environment
 		s.readiness.BotPostgresReady.Store(true)
-		s.readiness.BotRedisReady.Store(true)
+		if cfg.Environment == telegramtransport.EnvironmentProduction {
+			s.readiness.BotRedisReady.Store(true)
+		} else {
+			// Development guest quota is process-local and does not require Redis.
+			s.readiness.BotRedisReady.Store(true)
+		}
 	}
 	httpRuntime, err := httptransport.New(httptransport.Config{AllowedOrigin: cfg.AllowedOrigin, HMACSecret: cfg.HMACSecret, HMACMaxAge: cfg.HMACMaxAge, TelemetryPepper: cfg.AccountTelemetryPepper, RateLimitRPM: cfg.RateLimitRPM, BodySizeLimitMB: cfg.BodySizeLimitMB, TelegramMaxBodyBytes: cfg.TelegramMaxBodyBytes}, log, service, store, cookiePool, version, webhook, s.readiness)
 	if err != nil {
