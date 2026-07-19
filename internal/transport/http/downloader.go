@@ -166,7 +166,8 @@ func respondServiceError(r *http.Request, w http.ResponseWriter, err error) {
 		return
 	}
 	status, code, message := http.StatusInternalServerError, "internal_error", "The media service could not complete this request. Please try again later."
-	if e, ok := err.(*downloader.ExtractError); ok {
+	var e *downloader.ExtractError
+	if errors.As(err, &e) {
 		code = string(e.Kind)
 		switch e.Kind {
 		case downloader.KindBadRequest:

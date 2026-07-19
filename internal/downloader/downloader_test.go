@@ -28,6 +28,18 @@ func (e extractionTestExtractor) Extract(context.Context, string) (*Result, erro
 	return e.result, e.err
 }
 
+func TestRegistryFallsBackAfterNativeExtractorFailure(t *testing.T) {
+	native := extractionTestExtractor{err: errors.New("native provider rejected page")}
+	fallback := extractionTestExtractor{result: &Result{Platform: "fallback", Media: []MediaItem{{URL: "https://cdn.example/media.mp4", Ext: "mp4"}}}}
+	result, err := NewRegistry(time.Second, native, fallback).Extract(context.Background(), "https://example.com/post")
+	if err != nil {
+		t.Fatalf("Extract() error = %v", err)
+	}
+	if result.Platform != "fallback" {
+		t.Fatalf("result platform = %q, want fallback", result.Platform)
+	}
+}
+
 func TestExtractChargesOnlyAfterDownloadableMediaIsResolved(t *testing.T) {
 	cases := []struct {
 		name       string

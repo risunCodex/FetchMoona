@@ -23,20 +23,20 @@ const (
 
 // Result holds extracted media metadata from a platform
 type Result struct {
-	Platform       string      `json:"platform"`
-	ContentType    string      `json:"type"`
-	ExtractProfile string      `json:"extract_profile"`
+	Platform       string `json:"platform"`
+	ContentType    string `json:"type"`
+	ExtractProfile string `json:"extract_profile"`
 	// SourceURL is the page URL the resolver extracted (e.g. facebook share link).
 	// Download/probe use it as outbound CDN Referer — no per-CDN host map.
-	SourceURL      string      `json:"source_url,omitempty"`
-	PostID         string      `json:"post_id,omitempty"`
-	AuthorID       string      `json:"author_id,omitempty"`
-	Title          string      `json:"title,omitempty"`
-	Author         string      `json:"author,omitempty"`
-	Thumbnail      string      `json:"thumbnail,omitempty"`
-	Duration       float64     `json:"duration,omitempty"`
-	Media          []MediaItem `json:"media"`
-	Engagement     Engagement  `json:"stats,omitempty"`
+	SourceURL  string      `json:"source_url,omitempty"`
+	PostID     string      `json:"post_id,omitempty"`
+	AuthorID   string      `json:"author_id,omitempty"`
+	Title      string      `json:"title,omitempty"`
+	Author     string      `json:"author,omitempty"`
+	Thumbnail  string      `json:"thumbnail,omitempty"`
+	Duration   float64     `json:"duration,omitempty"`
+	Media      []MediaItem `json:"media"`
+	Engagement Engagement  `json:"stats,omitempty"`
 }
 
 // MediaItem represents a single downloadable media file
@@ -167,20 +167,51 @@ func (r *Registry) Detect(url string) (Extractor, bool) {
 	return nil, false
 }
 
-// Extract detects the platform and runs extraction with timeout
+// Extract runs every matching extractor in registration order. Native providers get
+// first choice; a later universal provider can recover valid URLs they cannot parse.
 func (r *Registry) Extract(ctx context.Context, url string) (*Result, error) {
-	ext, ok := r.Detect(url)
-	if !ok {
-		return nil, Unsupported(url)
-	}
-
-	// Apply timeout
 	ctx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
 
+	var firstErr error
+	matched := false
+	for _, ext := range r.extractors {
+		if !ext.CanHandle(url) {
+			continue
+		}
+		matched = true
+		result, err := runExtractor(ctx, ext, url)
+		if err == nil && result != nil {
+			if result.ExtractProfile == "" {
+				result.ExtractProfile = ProfileNative
+			}
+			if strings.TrimSpace(result.SourceURL) == "" {
+				result.SourceURL = strings.TrimSpace(url)
+			}
+			return result, nil
+		}
+		if err == nil {
+			err = NoMedia()
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+		if ctx.Err() != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return nil, Timeout("extraction timed out")
+			}
+			return nil, ctx.Err()
+		}
+	}
+	if !matched {
+		return nil, Unsupported(url)
+	}
+	return nil, firstErr
+}
+
+func runExtractor(ctx context.Context, ext Extractor, url string) (*Result, error) {
 	resultCh := make(chan *Result, 1)
 	errCh := make(chan error, 1)
-
 	go func() {
 		defer func() {
 			if rec := recover(); rec != nil {
@@ -194,24 +225,12 @@ func (r *Registry) Extract(ctx context.Context, url string) (*Result, error) {
 		}
 		resultCh <- result
 	}()
-
 	select {
 	case result := <-resultCh:
-		// Set extract profile if not already set by the extractor.
-		if result.ExtractProfile == "" {
-			result.ExtractProfile = ProfileNative
-		}
-		// Bind the page URL that was resolved so CDN fetches can passthrough it as Referer.
-		if strings.TrimSpace(result.SourceURL) == "" {
-			result.SourceURL = strings.TrimSpace(url)
-		}
 		return result, nil
 	case err := <-errCh:
 		return nil, err
 	case <-ctx.Done():
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return nil, Timeout("extraction timed out")
-		}
 		return nil, ctx.Err()
 	}
 }

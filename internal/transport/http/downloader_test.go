@@ -3,6 +3,7 @@ package http
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -30,6 +31,20 @@ func TestRespondServiceErrorDoesNotExposeExtractorDetails(t *testing.T) {
 	}
 	if strings.Contains(response.Message, "source.example") || strings.Contains(response.Message, "https://") {
 		t.Fatalf("message leaked upstream URL: %q", response.Message)
+	}
+}
+
+func TestRespondServiceErrorUnwrapsExtractorError(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	wrapped := fmt.Errorf("provider extraction failed: %w", downloader.Upstream("provider rejected request", errors.New("upstream response")))
+	respondServiceError(httptest.NewRequest(http.MethodPost, "/v1/extract", nil), recorder, wrapped)
+
+	var response Response
+	if err := json.NewDecoder(recorder.Result().Body).Decode(&response); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if recorder.Code != http.StatusBadGateway || response.Error != string(downloader.KindUpstream) {
+		t.Fatalf("response = %#v, status = %d", response, recorder.Code)
 	}
 }
 
