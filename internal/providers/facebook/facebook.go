@@ -80,10 +80,12 @@ func (e *Extractor) Extract(ctx context.Context, rawURL string) (*downloader.Res
 // fetch performs a single page fetch with browser-like headers, returning the
 // body and the final URL after redirects.
 func canonicalSourceURL(finalURL, originalURL string) string {
+	candidate := strings.TrimSpace(originalURL)
 	if strings.HasPrefix(finalURL, "https://") {
-		return finalURL
+		candidate = finalURL
 	}
-	return originalURL
+	// Drop tracking/share nesting so Origin buttons do not show nested URLs.
+	return downloader.CleanOriginURL(candidate)
 }
 
 func (e *Extractor) fetch(ctx context.Context, rawURL, rawCookie string) (string, string, error) {

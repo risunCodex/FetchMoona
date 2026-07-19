@@ -1,10 +1,13 @@
 package downloader
 
 import (
+	"context"
 	"crypto/sha1"
 	"encoding/json"
 	"fmt"
 	"html"
+	"io"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -12,9 +15,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"context"
 	"fetchmoona/internal/browser"
-	"io"
 )
 
 // UnescapeJSON decodes a captured JSON string value (handles \uXXXX, \/, \", \n, surrogate pairs).
@@ -957,6 +958,47 @@ func ProbeOptsForSource(sourceURL string) []ProbeOption {
 		opts = append(opts, WithHeader(k, v))
 	}
 	return opts
+}
+
+// trackingOriginQueryKeys are share/tracking parameters that nest or pollute
+// Origin URLs without identifying the post itself.
+var trackingOriginQueryKeys = map[string]struct{}{
+	"rdid": {}, "share_url": {}, "fbclid": {}, "mibextid": {},
+	"sfnsn": {}, "ref": {}, "refsrc": {}, "_rdr": {}, "refid": {},
+	"utm_source": {}, "utm_medium": {}, "utm_campaign": {}, "utm_content": {}, "utm_term": {},
+}
+
+// CleanOriginURL removes tracking query/fragment noise from page URLs that are
+// shown to users (Origin buttons, MP3 callbacks). Meaningful query keys such as
+// Facebook photo fbid remain intact.
+func CleanOriginURL(raw string) string {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return strings.TrimSpace(raw)
+	}
+	query := parsed.Query()
+	changed := false
+	for key := range query {
+		if _, drop := trackingOriginQueryKeys[strings.ToLower(key)]; drop {
+			query.Del(key)
+			changed = true
+		}
+	}
+	if parsed.Fragment != "" {
+		parsed.Fragment = ""
+		changed = true
+	}
+	if !changed {
+		return parsed.String()
+	}
+	encoded := query.Encode()
+	parsed.RawQuery = encoded
+	// Prefer no trailing '?' when every query key was tracking noise.
+	cleaned := parsed.String()
+	if encoded == "" {
+		cleaned = strings.TrimSuffix(cleaned, "?")
+	}
+	return cleaned
 }
 
 // normalizeSourceURL filters client-supplied page context used as CDN Referer.

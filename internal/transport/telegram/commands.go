@@ -534,15 +534,17 @@ func truncateTelegramCaptionText(text string) string {
 }
 
 // mediaKeyboard returns the rows for the inline keyboard attached to a
-// delivered media message. The first row always holds the MP3 callback
-// button; the second row pairs the alternative-quality URL with the
-// Origin URL.
+// delivered media message. The first row holds the MP3 callback when the
+// delivered media is video; the second row pairs the alternative-quality URL
+// with the Origin URL.
 func (d *CommandDispatcher) mediaKeyboard(ctx context.Context, actor Actor, result *downloader.Result, item downloader.MediaItem) [][]InlineButton {
 	rows := make([][]InlineButton, 0, 2)
+	originURL := originPageURL(result)
 
-	// Row 1: MP3 conversion is meaningful only for extracted video.
-	if strings.EqualFold(strings.TrimSpace(result.ContentType), "video") {
-		if token, err := d.callbacks.Issue(ctx, actor.TelegramUserID, CallbackAction{Mp3: &Mp3Action{URL: result.SourceURL}}); err == nil && token != "" {
+	// Row 1: MP3 conversion is meaningful for video media, even when providers
+	// label the extract as "post"/"reel" instead of "video".
+	if supportsMP3Conversion(result, item) {
+		if token, err := d.callbacks.Issue(ctx, actor.TelegramUserID, CallbackAction{Mp3: &Mp3Action{URL: originURL}}); err == nil && token != "" {
 			rows = append(rows, []InlineButton{
 				{Text: localized(actor.Locale, copyMenuConvert), CallbackData: mp3CallbackPrefix + token},
 			})
@@ -550,15 +552,42 @@ func (d *CommandDispatcher) mediaKeyboard(ctx context.Context, actor Actor, resu
 	}
 
 	// Row 2: alternative-quality URL + Origin URL, side by side
-	if strings.HasPrefix(result.SourceURL, "http://") || strings.HasPrefix(result.SourceURL, "https://") {
+	if strings.HasPrefix(originURL, "http://") || strings.HasPrefix(originURL, "https://") {
 		altLabel, altURL := d.alternativeQualityButton(result, item)
 		row := []InlineButton{
 			{Text: altLabel, URL: altURL},
-			{Text: localized(actor.Locale, copyOriginURL), URL: result.SourceURL},
+			{Text: localized(actor.Locale, copyOriginURL), URL: originURL},
 		}
 		rows = append(rows, row)
 	}
 	return rows
+}
+
+// supportsMP3Conversion reports whether the delivered media can yield audio.
+// Prefer the concrete media item over provider ContentType, which is often
+// "post" for Facebook reels/videos.
+func supportsMP3Conversion(result *downloader.Result, item downloader.MediaItem) bool {
+	if downloader.IdentifyMediaExtension(item.Ext).Category == downloader.Video {
+		return true
+	}
+	if downloader.IsVideoFormat(downloader.ExtFromURL(item.URL)) {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(result.ContentType)) {
+	case "video", "reel":
+		return true
+	default:
+		return false
+	}
+}
+
+// originPageURL returns the clean page URL shown on Origin buttons and stored
+// in MP3 callbacks. Tracking/share nesting must not appear in chat UI.
+func originPageURL(result *downloader.Result) string {
+	if result == nil {
+		return ""
+	}
+	return downloader.CleanOriginURL(result.SourceURL)
 }
 
 func (d *CommandDispatcher) alternativeQualityButton(result *downloader.Result, item downloader.MediaItem) (string, string) {
@@ -694,7 +723,7 @@ func (d *CommandDispatcher) convertAndSendMp3(ctx context.Context, actor Actor, 
 		Caption:        caption,
 		Kind:           MediaKindAudio,
 		Buttons: []URLButton{
-			{Text: localized(actor.Locale, copyOriginURL), URL: result.SourceURL},
+			{Text: localized(actor.Locale, copyOriginURL), URL: originPageURL(result)},
 		},
 	}); err != nil {
 		cleanupArtifact(artifact.Path)

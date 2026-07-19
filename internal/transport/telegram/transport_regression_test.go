@@ -292,20 +292,56 @@ func TestMediaKeyboardOmitsMP3ForNonVideoContent(t *testing.T) {
 		t.Fatalf("NewDevelopmentCallbackStore() error = %v", err)
 	}
 	dispatcher := &CommandDispatcher{callbacks: store}
-	for _, contentType := range []string{"image", "carousel", "post", "audio"} {
-		t.Run(contentType, func(t *testing.T) {
+	cases := []struct {
+		name        string
+		contentType string
+		item        downloader.MediaItem
+	}{
+		{name: "image", contentType: "image", item: downloader.MediaItem{Ext: "jpg", URL: "https://img.example/1.jpg"}},
+		{name: "carousel", contentType: "carousel", item: downloader.MediaItem{Ext: "webp", URL: "https://img.example/1.webp"}},
+		{name: "image-labeled-post", contentType: "post", item: downloader.MediaItem{Ext: "jpg", URL: "https://img.example/1.jpg"}},
+		{name: "audio", contentType: "audio", item: downloader.MediaItem{Ext: "mp3", URL: "https://audio.example/1.mp3"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			rows := dispatcher.mediaKeyboard(context.Background(), Actor{TelegramUserID: 42, Locale: LocaleEnglish}, &downloader.Result{
-				ContentType: contentType,
+				ContentType: tc.contentType,
 				SourceURL:   "https://example.com/post",
-			}, downloader.MediaItem{})
+			}, tc.item)
 			for _, row := range rows {
 				for _, button := range row {
 					if strings.HasPrefix(button.CallbackData, mp3CallbackPrefix) {
-						t.Fatalf("%s keyboard must not expose an MP3 callback: %#v", contentType, rows)
+						t.Fatalf("%s keyboard must not expose an MP3 callback: %#v", tc.name, rows)
 					}
 				}
 			}
 		})
+	}
+}
+
+func TestMediaKeyboardShowsMP3ForVideoEvenWhenContentTypeIsPost(t *testing.T) {
+	store, err := NewDevelopmentCallbackStore(EnvironmentDevelopment, time.Minute)
+	if err != nil {
+		t.Fatalf("NewDevelopmentCallbackStore() error = %v", err)
+	}
+	dispatcher := &CommandDispatcher{callbacks: store}
+	rows := dispatcher.mediaKeyboard(context.Background(), Actor{TelegramUserID: 42, Locale: LocaleEnglish}, &downloader.Result{
+		ContentType: "post",
+		SourceURL:   "https://www.facebook.com/reel/1365347314980067/?rdid=abc&share_url=https%3A%2F%2Fwww.facebook.com%2Fshare%2Fr%2Fxyz%2F",
+		Media:       []downloader.MediaItem{{Quality: "hd", URL: "https://video.example/hd.mp4", Ext: "mp4"}},
+	}, downloader.MediaItem{Quality: "hd", URL: "https://video.example/hd.mp4", Ext: "mp4"})
+	if len(rows) < 1 || len(rows[0]) != 1 || !strings.HasPrefix(rows[0][0].CallbackData, mp3CallbackPrefix) {
+		t.Fatalf("video post keyboard = %#v, want MP3 callback row", rows)
+	}
+	if len(rows) < 2 || len(rows[1]) < 2 {
+		t.Fatalf("keyboard = %#v, want origin row", rows)
+	}
+	origin := rows[1][len(rows[1])-1].URL
+	if strings.Contains(origin, "share_url=") || strings.Contains(origin, "rdid=") {
+		t.Fatalf("origin URL still has tracking nesting: %q", origin)
+	}
+	if origin != "https://www.facebook.com/reel/1365347314980067/" {
+		t.Fatalf("origin URL = %q, want cleaned reel URL", origin)
 	}
 }
 
