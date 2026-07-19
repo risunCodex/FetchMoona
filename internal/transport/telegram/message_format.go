@@ -5,10 +5,9 @@ import (
 	"strings"
 )
 
-// formatTelegramMessage turns trusted bot copy into Telegram HTML. It quotes
-// the entire message and translates complete **bold** pairs after escaping the
-// source, so localized copy and URL/command examples remain literal text.
-// Media captions own their HTML contract and intentionally do not use this.
+// formatTelegramMessage turns a final extraction description into Telegram
+// HTML. It quotes the whole description and translates complete **bold** pairs
+// after escaping source text, so user-supplied titles cannot inject markup.
 func formatTelegramMessage(text string) string {
 	if text == "" {
 		return ""

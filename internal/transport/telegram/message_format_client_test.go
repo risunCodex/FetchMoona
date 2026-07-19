@@ -10,27 +10,27 @@ import (
 	"gopkg.in/telebot.v4"
 )
 
-func TestSendMessageUsesQuotedHTMLFormatting(t *testing.T) {
+func TestSendMessageKeepsStatusTextPlain(t *testing.T) {
 	form := captureTelegramRequest(t, func(client *Client) error {
 		return client.SendMessage(context.Background(), 7, "**Done** <safe>")
 	})
-	if got, want := form["text"], "<blockquote><b>Done</b> &lt;safe&gt;</blockquote>"; got != want {
+	if got, want := form["text"], "**Done** <safe>"; got != want {
 		t.Fatalf("message text = %q, want %q", got, want)
 	}
-	if got, want := form["parse_mode"], string(telebot.ModeHTML); got != want {
-		t.Fatalf("parse_mode = %q, want %q", got, want)
+	if got := form["parse_mode"]; got != "" {
+		t.Fatalf("parse_mode = %q, want no parse mode", got)
 	}
 }
 
-func TestSendMenuButtonsUsesQuotedHTMLFormatting(t *testing.T) {
+func TestSendMenuButtonsKeepsMenuTextPlain(t *testing.T) {
 	form := captureTelegramRequest(t, func(client *Client) error {
 		return client.SendMenuButtons(context.Background(), 7, "Choose **quality**", []CallbackButton{{Text: "HD", CallbackData: "quality:token"}})
 	})
-	if got, want := form["text"], "<blockquote>Choose <b>quality</b></blockquote>"; got != want {
+	if got, want := form["text"], "Choose **quality**"; got != want {
 		t.Fatalf("message text = %q, want %q", got, want)
 	}
-	if got, want := form["parse_mode"], string(telebot.ModeHTML); got != want {
-		t.Fatalf("parse_mode = %q, want %q", got, want)
+	if got := form["parse_mode"]; got != "" {
+		t.Fatalf("parse_mode = %q, want no parse mode", got)
 	}
 }
 

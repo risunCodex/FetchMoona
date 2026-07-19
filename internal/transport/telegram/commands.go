@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"html"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -477,20 +476,14 @@ func (d *CommandDispatcher) downloadItem(ctx context.Context, actor Actor, princ
 
 const telegramCaptionTextLimit = 900
 
-// buildMediaCaption returns the caption shown under the delivered media.
-// Author/profile text is intentionally dropped — only the post title stays.
-// Instagram captions use <expandable_blockquote> so a long caption is collapsed
-// by default instead of pushing the inline keyboard out of view.
+// buildMediaCaption returns the caption shown under delivered extraction
+// results. Author/profile text is intentionally dropped; the description is
+// a Telegram blockquote and complete **bold** pairs render as bold HTML.
 func buildMediaCaption(result *downloader.Result) string {
-	title := truncateTelegramCaptionText(strings.TrimSpace(result.Title))
-	if title == "" {
+	if result == nil {
 		return ""
 	}
-	title = html.EscapeString(title)
-	if strings.EqualFold(strings.TrimSpace(result.Platform), "instagram") {
-		return fmt.Sprintf("<expandable_blockquote>%s</expandable_blockquote>", title)
-	}
-	return title
+	return formatTelegramMessage(truncateTelegramCaptionText(strings.TrimSpace(result.Title)))
 }
 
 func truncateTelegramCaptionText(text string) string {

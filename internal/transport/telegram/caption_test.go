@@ -7,10 +7,9 @@ import (
 	"fetchmoona/internal/downloader"
 )
 
-// TestBuildMediaCaptionDropsAuthor guards the redesign requirement: media
-// captions must NOT include the user/profile name. Only the post title stays,
-// and Instagram captions get wrapped in expandable_blockquote so long text
-// collapses by default.
+// TestBuildMediaCaptionDropsAuthor guards the result-delivery contract: media
+// captions must NOT include the user/profile name. The final result caption is
+// a Telegram blockquote, and complete **bold** pairs render as bold HTML.
 func TestBuildMediaCaptionDropsAuthor(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -19,24 +18,24 @@ func TestBuildMediaCaptionDropsAuthor(t *testing.T) {
 		excludes []string
 	}{
 		{
-			name: "instagram uses expandable blockquote",
+			name: "instagram result uses blockquote and bold",
 			result: &downloader.Result{
 				Platform: "instagram",
 				Author:   "@arianagrande",
-				Title:    "Here is the caption that you want it",
+				Title:    "Here is **the caption** that you want it",
 			},
-			contains: []string{"<expandable_blockquote>", "Here is the caption that you want it"},
-			excludes: []string{"@arianagrande", "Ariana", "<b>"},
+			contains: []string{"<blockquote>", "<b>the caption</b>", "</blockquote>"},
+			excludes: []string{"@arianagrande", "Ariana", "<expandable_blockquote>"},
 		},
 		{
-			name: "youtube keeps plain title without author",
+			name: "youtube result uses blockquote without author",
 			result: &downloader.Result{
 				Platform: "youtube",
 				Author:   "ChannelName",
 				Title:    "How to do X",
 			},
-			contains: []string{"How to do X"},
-			excludes: []string{"ChannelName", "<b>", "<expandable_blockquote>"},
+			contains: []string{"<blockquote>How to do X</blockquote>"},
+			excludes: []string{"ChannelName", "<expandable_blockquote>"},
 		},
 		{
 			name:     "empty title returns empty caption",
@@ -66,8 +65,8 @@ func TestBuildMediaCaptionDropsAuthor(t *testing.T) {
 func TestBuildMediaCaptionHonorsTelegramUTF16Limit(t *testing.T) {
 	result := &downloader.Result{Platform: "instagram", Title: strings.Repeat("🙂", 1_000)}
 	caption := buildMediaCaption(result)
-	if !strings.HasPrefix(caption, "<expandable_blockquote>") || !strings.HasSuffix(caption, "</expandable_blockquote>") {
-		t.Fatalf("caption lost Instagram markup: %q", caption)
+	if !strings.HasPrefix(caption, "<blockquote>") || !strings.HasSuffix(caption, "</blockquote>") {
+		t.Fatalf("caption lost result blockquote markup: %q", caption)
 	}
 	if strings.Count(caption, "🙂") != telegramCaptionTextLimit/2 {
 		t.Fatalf("emoji count = %d, want %d", strings.Count(caption, "🙂"), telegramCaptionTextLimit/2)
