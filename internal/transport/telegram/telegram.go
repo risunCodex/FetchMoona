@@ -144,28 +144,28 @@ func (c *Client) Bot() *telebot.Bot { return c.bot }
 
 func (c *Client) chat(chatID int64) telebot.Recipient { return telebot.ChatID(chatID) }
 
-// SendMessage posts a plain text message.
+// SendMessage posts bot copy as a quoted Telegram HTML message.
 func (c *Client) SendMessage(ctx context.Context, chatID int64, text string) error {
-	_, err := c.bot.Send(c.chat(chatID), text)
+	_, err := c.bot.Send(c.chat(chatID), formatTelegramMessage(text), telebot.ModeHTML)
 	return err
 }
 
-// SendMessageID posts a text message and returns its assigned ID.
+// SendMessageID posts a quoted Telegram HTML message and returns its assigned ID.
 func (c *Client) SendMessageID(ctx context.Context, chatID int64, text string) (int64, error) {
-	msg, err := c.bot.Send(c.chat(chatID), text)
+	msg, err := c.bot.Send(c.chat(chatID), formatTelegramMessage(text), telebot.ModeHTML)
 	if err != nil {
 		return 0, err
 	}
 	return int64(msg.ID), nil
 }
 
-// EditMessage updates an existing message in place.
+// EditMessage updates an existing message with quoted Telegram HTML.
 func (c *Client) EditMessage(ctx context.Context, chatID, messageID int64, text string) error {
 	if messageID <= 0 {
 		return nil
 	}
 	msg := &telebot.Message{ID: int(messageID), Chat: &telebot.Chat{ID: chatID}}
-	_, err := c.bot.Edit(msg, text)
+	_, err := c.bot.Edit(msg, formatTelegramMessage(text), telebot.ModeHTML)
 	return err
 }
 
@@ -284,13 +284,14 @@ func (c *Client) SendFallbackButton(ctx context.Context, chatID int64, text, cal
 		return fmt.Errorf("telegram: callback data exceeds Telegram's 64-byte limit")
 	}
 	options := &telebot.SendOptions{
+		ParseMode: telebot.ModeHTML,
 		ReplyMarkup: &telebot.ReplyMarkup{
 			InlineKeyboard: [][]telebot.InlineButton{{
 				{Text: "Continue", Data: callbackData},
 			}},
 		},
 	}
-	_, err := c.bot.Send(c.chat(chatID), text, options)
+	_, err := c.bot.Send(c.chat(chatID), formatTelegramMessage(text), options)
 	return err
 }
 
@@ -307,9 +308,10 @@ func (c *Client) SendMenuButtons(ctx context.Context, chatID int64, text string,
 		row = append(row, telebot.InlineButton{Text: button.Text, Data: button.CallbackData})
 	}
 	options := &telebot.SendOptions{
+		ParseMode:   telebot.ModeHTML,
 		ReplyMarkup: &telebot.ReplyMarkup{InlineKeyboard: [][]telebot.InlineButton{row}},
 	}
-	_, err := c.bot.Send(c.chat(chatID), text, options)
+	_, err := c.bot.Send(c.chat(chatID), formatTelegramMessage(text), options)
 	return err
 }
 
@@ -332,9 +334,10 @@ func (c *Client) SendQualityButtons(ctx context.Context, chatID int64, text stri
 		row = append(row, telebot.InlineButton{Text: extra.Text, URL: extra.URL})
 	}
 	options := &telebot.SendOptions{
+		ParseMode:   telebot.ModeHTML,
 		ReplyMarkup: &telebot.ReplyMarkup{InlineKeyboard: [][]telebot.InlineButton{row}},
 	}
-	_, err := c.bot.Send(c.chat(chatID), text, options)
+	_, err := c.bot.Send(c.chat(chatID), formatTelegramMessage(text), options)
 	return err
 }
 
