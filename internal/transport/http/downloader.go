@@ -165,21 +165,23 @@ func respondServiceError(r *http.Request, w http.ResponseWriter, err error) {
 		respondErr(r, w, http.StatusInsufficientStorage, "disk_check_failed", "Unable to verify available disk space.")
 		return
 	}
-	status, code := http.StatusInternalServerError, "internal_error"
+	status, code, message := http.StatusInternalServerError, "internal_error", "The media service could not complete this request. Please try again later."
 	if e, ok := err.(*downloader.ExtractError); ok {
 		code = string(e.Kind)
 		switch e.Kind {
 		case downloader.KindBadRequest:
-			status = http.StatusBadRequest
-		case downloader.KindUnsupported, downloader.KindNoMedia:
-			status = http.StatusUnprocessableEntity
+			status, message = http.StatusBadRequest, "The media URL is invalid. Check it and try again."
+		case downloader.KindUnsupported:
+			status, message = http.StatusUnprocessableEntity, "This media URL is not supported."
+		case downloader.KindNoMedia:
+			status, message = http.StatusUnprocessableEntity, "No downloadable media was found at this URL."
 		case downloader.KindAuthRequired:
-			status = http.StatusUnauthorized
+			status, message = http.StatusUnauthorized, "This media requires authentication and cannot be downloaded."
 		case downloader.KindTimeout:
-			status = http.StatusGatewayTimeout
+			status, message = http.StatusGatewayTimeout, "The media source took too long to respond. Please try again."
 		default:
-			status = http.StatusBadGateway
+			status, message = http.StatusBadGateway, "The media source could not be processed. Please try again later."
 		}
 	}
-	respondErr(r, w, status, code, err.Error())
+	respondErr(r, w, status, code, message)
 }

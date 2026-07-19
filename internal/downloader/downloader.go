@@ -69,9 +69,6 @@ func (s *Service) Extract(ctx context.Context, principal Principal, request Extr
 	if err := validateRemoteURL(request.URL); err != nil {
 		return nil, err
 	}
-	if err := s.authorize(ctx, principal, "extract"); err != nil {
-		return nil, err
-	}
 	extractor, ok := s.registry.Detect(request.URL)
 	if !ok {
 		return nil, Unsupported(request.URL)
@@ -88,6 +85,9 @@ func (s *Service) Extract(ctx context.Context, principal Principal, request Extr
 				if strings.TrimSpace(result.SourceURL) == "" {
 					result.SourceURL = strings.TrimSpace(request.URL)
 				}
+				if err := s.authorize(ctx, principal, "extract"); err != nil {
+					return nil, err
+				}
 				s.circuit.RecordSuccess(platform)
 				return &result, nil
 			}
@@ -97,6 +97,13 @@ func (s *Service) Extract(ctx context.Context, principal Principal, request Extr
 	result, err := s.registry.Extract(ctx, request.URL)
 	if err != nil {
 		s.circuit.RecordFailure(platform)
+		return nil, err
+	}
+	if result == nil || len(result.Media) == 0 {
+		s.circuit.RecordFailure(platform)
+		return nil, NoMedia()
+	}
+	if err := s.authorize(ctx, principal, "extract"); err != nil {
 		return nil, err
 	}
 	s.enrichMedia(ctx, result)

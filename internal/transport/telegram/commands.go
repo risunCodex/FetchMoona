@@ -261,12 +261,12 @@ func (d *CommandDispatcher) download(ctx context.Context, actor Actor, rawURL st
 	statusID, _ := d.messenger.SendMessageID(ctx, actor.ChatID, localized(actor.Locale, copyExtracting))
 	_ = d.messenger.EditMessage(ctx, actor.ChatID, statusID, progressText(localized(actor.Locale, copyExtractingSource), 2, 8))
 
-	account, quota, err := d.accounts.ReserveLink(ctx, actor)
-	if errors.Is(err, ErrQuotaExceeded) {
-		return d.editOrSend(ctx, actor, statusID, quotaExceededMessage(actor.Locale, quota.ResetAt))
-	}
+	account, quota, err := d.accounts.Status(ctx, actor)
 	if err != nil {
 		return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyServerBusy))
+	}
+	if quota.Remaining == 0 {
+		return d.editOrSend(ctx, actor, statusID, quotaExceededMessage(actor.Locale, quota.ResetAt))
 	}
 
 	principal := downloaderPrincipal(account, actor)
@@ -277,6 +277,14 @@ func (d *CommandDispatcher) download(ctx context.Context, actor Actor, rawURL st
 	if result == nil || len(result.Media) == 0 {
 		return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyNoFormats))
 	}
+	account, quota, err = d.accounts.ReserveLink(ctx, actor)
+	if errors.Is(err, ErrQuotaExceeded) {
+		return d.editOrSend(ctx, actor, statusID, quotaExceededMessage(actor.Locale, quota.ResetAt))
+	}
+	if err != nil {
+		return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyServerBusy))
+	}
+	principal = downloaderPrincipal(account, actor)
 	if strings.TrimSpace(result.SourceURL) == "" {
 		result.SourceURL = rawURL
 	}

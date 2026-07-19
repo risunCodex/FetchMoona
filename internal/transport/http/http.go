@@ -887,7 +887,7 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 	root.HandleFunc("GET /health/live", health.liveHandler)
 	root.HandleFunc("GET /health/ready", health.readyHandler)
 	root.HandleFunc("GET /v1/openapi.json", openAPIHandler)
-	root.Handle("POST /v1/extract", billing.PublicBill("extract", validateBillableExtract)(TimedHandler(media.extract)))
+	root.Handle("POST /v1/extract", billing.PublicIdentity()(TimedHandler(media.extract)))
 	root.Handle("POST /v1/download", billing.PublicIdentity()(TimedHandler(media.download)))
 	root.Handle("GET /v1/download/{id}", billing.PublicIdentity()(TimedHandler(media.status)))
 	root.Handle("DELETE /v1/download/{id}", billing.PublicIdentity()(TimedHandler(media.cancel)))

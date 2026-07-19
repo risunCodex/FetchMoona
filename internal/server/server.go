@@ -220,13 +220,16 @@ func New(cfg Config) (*Server, error) {
 
 type storeAccountAccess struct{ store *accounts.Store }
 
-// Authorize is the downloader billing gate for browser media.
-// Telegram and public API-key routes bill in their transport middleware, so they no-op here.
-// Anonymous browser callers are charged against the guest web pool by hashed client IP.
+// Authorize charges only after a downloader operation has completed its
+// validation and extraction work. Telegram owns its separate bot quota path;
+// browser and public API requests share this canonical post-success charge.
 func (a storeAccountAccess) Authorize(ctx context.Context, p downloader.Principal, operation string) error {
-	switch p.Channel {
-	case "telegram", "api":
+	if p.Channel == "telegram" {
 		return nil
+	}
+	channel := accounts.ChannelWeb
+	if p.Channel == "api" {
+		channel = accounts.ChannelAPI
 	}
 	if strings.TrimSpace(p.AccountID) == "" {
 		ip := strings.TrimSpace(p.ClientIP)
@@ -234,15 +237,15 @@ func (a storeAccountAccess) Authorize(ctx context.Context, p downloader.Principa
 			return fmt.Errorf("downloader: guest identity is required")
 		}
 		_, err := a.store.ConsumeGuest(ctx, accounts.GuestConsumeInput{
-			Channel:      accounts.ChannelWeb,
-			IdentityHash: accounts.HashCredential("web:" + ip),
+			Channel:      channel,
+			IdentityHash: accounts.HashCredential(string(channel) + ":" + ip),
 			Operation:    operation,
 		})
 		return err
 	}
 	_, err := a.store.Consume(ctx, accounts.ConsumeInput{
 		UserID:    p.AccountID,
-		Channel:   accounts.ChannelWeb,
+		Channel:   channel,
 		Operation: operation,
 		Cost:      1,
 	})
