@@ -52,7 +52,8 @@ func (*hideQuoteMessengerFake) SendMediaAlbum(context.Context, int64, MediaAlbum
 func (*hideQuoteMessengerFake) SendFallbackButton(context.Context, int64, string, string) error {
 	return nil
 }
-func (*hideQuoteMessengerFake) SendMenuButtons(context.Context, int64, string, []CallbackButton) error {
+func (f *hideQuoteMessengerFake) SendMenuButtons(_ context.Context, _ int64, text string, _ []CallbackButton) error {
+	f.messages = append(f.messages, text)
 	return nil
 }
 func (*hideQuoteMessengerFake) SendQualityButtons(context.Context, int64, string, []CallbackButton, ...URLButton) error {
@@ -88,20 +89,6 @@ func TestShowDescCommandOptsIntoVisibleCaptions(t *testing.T) {
 	}
 }
 
-func TestHideQuoteAliasStillTogglesPreference(t *testing.T) {
-	accounts := &hideQuoteAccountsFake{hideQuote: true}
-	messenger := &hideQuoteMessengerFake{}
-	dispatcher := &CommandDispatcher{accounts: accounts, messenger: messenger}
-	update := Update{UpdateID: 2, Message: &Message{Chat: Chat{ID: 42}, From: &User{ID: 42, LanguageCode: "en"}, Text: "/hidequote"}}
-
-	if err := dispatcher.DispatchTelegramUpdate(context.Background(), update); err != nil {
-		t.Fatalf("/hidequote alias error = %v", err)
-	}
-	if accounts.hideQuote || len(accounts.setTo) != 1 || accounts.setTo[0] {
-		t.Fatalf("/hidequote alias preference = %#v, want captions shown", accounts.setTo)
-	}
-}
-
 func TestCommandMenusIncludeShowDesc(t *testing.T) {
 	for _, locale := range []Locale{LocaleIndonesian, LocaleEnglish} {
 		found := false
@@ -116,6 +103,22 @@ func TestCommandMenusIncludeShowDesc(t *testing.T) {
 		if !found {
 			t.Fatalf("%s command menu lacks /showdesc", locale)
 		}
+	}
+}
+
+func TestHideQuoteCommandIsRejected(t *testing.T) {
+	accounts := &hideQuoteAccountsFake{hideQuote: true}
+	messenger := &hideQuoteMessengerFake{}
+	dispatcher := &CommandDispatcher{accounts: accounts, messenger: messenger}
+	update := Update{UpdateID: 2, Message: &Message{Chat: Chat{ID: 42}, From: &User{ID: 42, LanguageCode: "en"}, Text: "/hidequote"}}
+	if err := dispatcher.DispatchTelegramUpdate(context.Background(), update); err != nil {
+		t.Fatalf("/hidequote error = %v", err)
+	}
+	if len(accounts.setTo) != 0 {
+		t.Fatalf("/hidequote must not toggle preference: %#v", accounts.setTo)
+	}
+	if len(messenger.messages) != 1 || messenger.messages[0] != localized(LocaleEnglish, copyDefaultInvalid) {
+		t.Fatalf("/hidequote response = %#v, want unknown-command menu reply", messenger.messages)
 	}
 }
 

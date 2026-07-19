@@ -159,8 +159,7 @@ Telegram runs in the unified binary.
 - Registered public commands: `/start`, `/help`, `/status`, `/link`, `/unlink`,
   `/sd <URL>`, `/showdesc`. Final result captions are hidden by default.
   `/showdesc` persists a per-Telegram-user opt-in that shows captions; invoke
-  it again to hide them. `/hidequote` remains a compatibility alias.
-  `/admin` is only included in numeric `TELEGRAM_ADMIN_IDS` menus
+  it again to hide them. `/admin` is only included in numeric `TELEGRAM_ADMIN_IDS` menus
   and server-authorized on every invocation.
 - Direct URLs select best quality; `/sd` selects lowest available
   SD/lowest-resolution media. `/dl` does not exist.

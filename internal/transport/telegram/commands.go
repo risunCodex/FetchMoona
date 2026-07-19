@@ -80,8 +80,7 @@ func (d *CommandDispatcher) dispatchMessage(ctx context.Context, message Message
 		return d.linkAccount(ctx, actor, argument)
 	case "/unlink":
 		return d.unlinkAccount(ctx, actor)
-	case "/showdesc", "/hidequote":
-		// /hidequote remains as a compatibility alias for /showdesc.
+	case "/showdesc":
 		return d.toggleHideQuote(ctx, actor)
 	case "/sd":
 		actor.MessageID = message.MessageID

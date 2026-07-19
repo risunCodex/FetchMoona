@@ -72,8 +72,7 @@ available SD/lowest-resolution media.
 
 Result captions are hidden by default. `/showdesc` is a persistent
 Telegram-user opt-in that shows descriptions under video, photo, gallery, and
-MP3 deliveries. Send it again to hide them. `/hidequote` remains a
-compatibility alias for the same toggle.
+MP3 deliveries. Send it again to hide them.
 
 See [AGENTS.md](AGENTS.md) for the engineering contract and
 [`docs/bot-breakdown.md`](docs/bot-breakdown.md) for full bot flow details.
