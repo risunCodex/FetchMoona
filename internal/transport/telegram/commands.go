@@ -349,23 +349,13 @@ func isGalleryResult(result *downloader.Result) bool {
 	if result == nil || len(result.Media) < 2 {
 		return false
 	}
-	contentType := strings.ToLower(strings.TrimSpace(result.ContentType))
-	if contentType == "video" {
-		// Video extractors commonly return multiple quality variants, which are
-		// alternatives for one asset rather than gallery slides.
-		return false
-	}
-	if contentType == "image" || contentType == "carousel" {
-		return true
-	}
 	for _, item := range result.Media {
-		contentType := downloader.MIMEFromExt(item.Ext, "")
-		if !strings.HasPrefix(contentType, "image/") && !strings.HasPrefix(contentType, "video/") {
+		if !strings.HasPrefix(downloader.MIMEFromExt(item.Ext, ""), "image/") {
 			return false
 		}
 	}
-	// Some native providers label multi-asset posts as "post" instead of
-	// "carousel". The media set is authoritative when it is entirely visual.
+	// Some native providers label multi-image posts as "post" instead of
+	// "carousel", so the complete media set is authoritative.
 	return true
 }
 

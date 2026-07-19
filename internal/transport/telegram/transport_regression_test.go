@@ -310,29 +310,25 @@ func TestMediaKeyboardOmitsMP3ForNonVideoContent(t *testing.T) {
 }
 
 func TestGalleryResultsUseEveryMediaItem(t *testing.T) {
-	gallery := &downloader.Result{ContentType: "carousel", Media: []downloader.MediaItem{{URL: "https://img.example/1.jpg"}, {URL: "https://img.example/2.jpg"}}}
+	gallery := &downloader.Result{ContentType: "carousel", Media: []downloader.MediaItem{{URL: "https://img.example/1.jpg", Ext: "jpg"}, {URL: "https://img.example/2.jpg", Ext: "jpg"}}}
 	if !isGalleryResult(gallery) {
-		t.Fatal("carousel with multiple items must use the media-group path")
+		t.Fatal("carousel with multiple images must use the media-group path")
 	}
-	imageGallery := &downloader.Result{ContentType: " IMAGE ", Media: []downloader.MediaItem{{URL: "https://img.example/1.jpg"}, {URL: "https://img.example/2.jpg"}}}
+	imageGallery := &downloader.Result{ContentType: " IMAGE ", Media: []downloader.MediaItem{{URL: "https://img.example/1.jpg", Ext: "jpg"}, {URL: "https://img.example/2.jpg", Ext: "jpg"}}}
 	if !isGalleryResult(imageGallery) {
 		t.Fatal("image gallery must use the media-group path")
-	}
-	videoVariants := &downloader.Result{ContentType: "video", Media: []downloader.MediaItem{{Quality: "1080p"}, {Quality: "480p"}}}
-	if isGalleryResult(videoVariants) {
-		t.Fatal("video quality variants must not be treated as a gallery")
 	}
 	providerLabeledPost := &downloader.Result{ContentType: "post", Media: []downloader.MediaItem{{URL: "https://img.example/1.jpg", Ext: "jpg"}, {URL: "https://img.example/2.webp", Ext: "webp"}}}
 	if !isGalleryResult(providerLabeledPost) {
 		t.Fatal("multi-image post must use the media-group path even without carousel metadata")
 	}
 	mixedVisualPost := &downloader.Result{ContentType: "post", Media: []downloader.MediaItem{{URL: "https://img.example/1.jpg", Ext: "jpg"}, {URL: "https://video.example/2.mp4", Ext: "mp4"}}}
-	if !isGalleryResult(mixedVisualPost) {
-		t.Fatal("multi-image/video post must use the media-group path")
+	if isGalleryResult(mixedVisualPost) {
+		t.Fatal("mixed image/video post must not use the image-gallery path")
 	}
-	nonVisualPost := &downloader.Result{ContentType: "post", Media: []downloader.MediaItem{{URL: "https://img.example/1.jpg", Ext: "jpg"}, {URL: "https://audio.example/2.mp3", Ext: "mp3"}}}
-	if isGalleryResult(nonVisualPost) {
-		t.Fatal("post containing audio must not be treated as a Telegram media group")
+	videoPost := &downloader.Result{ContentType: "post", Media: []downloader.MediaItem{{URL: "https://video.example/1.mp4", Ext: "mp4"}, {URL: "https://video.example/2.mp4", Ext: "mp4"}}}
+	if isGalleryResult(videoPost) {
+		t.Fatal("multi-video post must not use the image-gallery path")
 	}
 }
 

@@ -163,11 +163,11 @@ Telegram runs in the unified binary.
 - Direct URLs select best quality; `/sd` selects lowest available
   SD/lowest-resolution media. `/dl` does not exist.
 - Preserve Bot API media semantics: video → `sendVideo`, image → `sendPhoto`,
-  audio/MP3 → `sendAudio`, galleries → photo/video media groups. For multi-item
-  results, inspect actual visual media extensions rather than trusting provider
-  `ContentType` alone; however, a `video` result with multiple entries is a set
-  of quality variants, never a gallery. Never silently
-  downgrade a failed media upload to a document.
+  audio/MP3 → `sendAudio`, and an all-image multi-item result → photo media
+  group. For multi-item results, inspect actual image media extensions rather
+  than trusting provider `ContentType` alone; video and mixed image/video
+  results are never galleries. Never silently downgrade a failed media upload
+  to a document.
 - MP3 callback buttons appear only for extractor-declared video. Persisted
   callbacks atomically become `processing`, conversion runs off the webhook
   request path, and a dedicated `AudioURL` is preferred over a video-only URL.
