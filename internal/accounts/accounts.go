@@ -246,6 +246,7 @@ type TelegramIdentity struct {
 	ChatID           int64
 	UsernameSnapshot string
 	Language         string
+	HideQuote        bool
 	Status           TelegramIdentityStatus
 	LinkedAt         *time.Time
 	UnlinkedAt       *time.Time
@@ -898,6 +899,7 @@ CREATE TABLE IF NOT EXISTS telegram_identities (
     chat_id           BIGINT NOT NULL,
     username_snapshot TEXT,
     language          TEXT NOT NULL DEFAULT 'id' CHECK (language IN ('id', 'en')),
+    hide_quote        BOOLEAN NOT NULL DEFAULT FALSE,
     status            TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'banned')),
     linked_at         TIMESTAMPTZ,
     unlinked_at       TIMESTAMPTZ,
@@ -999,6 +1001,7 @@ CREATE INDEX IF NOT EXISTS runtime_tasks_status_idx
 -- CREATE TABLE IF NOT EXISTS is a no-op on old usage_events, so indexes that need
 -- api_key_id MUST run only after the additive ALTER TABLE below.
 ALTER TABLE usage_events ADD COLUMN IF NOT EXISTS api_key_id UUID REFERENCES user_api_keys(id) ON DELETE SET NULL;
+ALTER TABLE telegram_identities ADD COLUMN IF NOT EXISTS hide_quote BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE INDEX IF NOT EXISTS usage_events_key_time_idx ON usage_events(api_key_id, occurred_at DESC);
 
 -- ── 10: Runtime events (user_id via task) ─────────────────────────────

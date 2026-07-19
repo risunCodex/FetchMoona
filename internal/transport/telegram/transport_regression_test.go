@@ -322,6 +322,18 @@ func TestGalleryResultsUseEveryMediaItem(t *testing.T) {
 	if isGalleryResult(videoVariants) {
 		t.Fatal("video quality variants must not be treated as a gallery")
 	}
+	providerLabeledPost := &downloader.Result{ContentType: "post", Media: []downloader.MediaItem{{URL: "https://img.example/1.jpg", Ext: "jpg"}, {URL: "https://img.example/2.webp", Ext: "webp"}}}
+	if !isGalleryResult(providerLabeledPost) {
+		t.Fatal("multi-image post must use the media-group path even without carousel metadata")
+	}
+	mixedVisualPost := &downloader.Result{ContentType: "post", Media: []downloader.MediaItem{{URL: "https://img.example/1.jpg", Ext: "jpg"}, {URL: "https://video.example/2.mp4", Ext: "mp4"}}}
+	if !isGalleryResult(mixedVisualPost) {
+		t.Fatal("multi-image/video post must use the media-group path")
+	}
+	nonVisualPost := &downloader.Result{ContentType: "post", Media: []downloader.MediaItem{{URL: "https://img.example/1.jpg", Ext: "jpg"}, {URL: "https://audio.example/2.mp3", Ext: "mp3"}}}
+	if isGalleryResult(nonVisualPost) {
+		t.Fatal("post containing audio must not be treated as a Telegram media group")
+	}
 }
 
 func TestBuildReplyMarkupEmitsCallbackDataAndMediaGrid(t *testing.T) {

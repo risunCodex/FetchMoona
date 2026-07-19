@@ -2,6 +2,7 @@ package downloader
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -37,6 +38,40 @@ func TestRegistryFallsBackAfterNativeExtractorFailure(t *testing.T) {
 	}
 	if result.Platform != "fallback" {
 		t.Fatalf("result platform = %q, want fallback", result.Platform)
+	}
+}
+
+func TestExtractCacheHitSkipsSourceAndQuota(t *testing.T) {
+	cache, err := NewCache(time.Minute, 1)
+	if err != nil {
+		t.Fatalf("NewCache() error = %v", err)
+	}
+	request := ExtractRequest{URL: "https://example.com/post"}
+	cached := Result{SourceURL: request.URL, Media: []MediaItem{{URL: "https://cdn.example/media.mp4", Ext: "mp4"}}}
+	data, err := json.Marshal(cached)
+	if err != nil {
+		t.Fatalf("marshal cached result: %v", err)
+	}
+	cache.Set(CacheKey(request.URL, request.Cookie), data)
+
+	access := &extractionTestAccountAccess{}
+	service, err := NewService(ServiceConfig{
+		Accounts: access,
+		Cache:    cache,
+		Registry: NewRegistry(time.Second, extractionTestExtractor{err: errors.New("source must not be contacted")}),
+	})
+	if err != nil {
+		t.Fatalf("NewService() error = %v", err)
+	}
+	result, err := service.Extract(context.Background(), Principal{Channel: "web", ClientIP: "127.0.0.1"}, request)
+	if err != nil {
+		t.Fatalf("Extract() error = %v", err)
+	}
+	if result == nil || len(result.Media) != 1 || result.Media[0].URL != cached.Media[0].URL {
+		t.Fatalf("Extract() result = %#v, want cached result", result)
+	}
+	if access.calls != 0 {
+		t.Fatalf("Authorize() calls = %d, want 0 for cache hit", access.calls)
 	}
 }
 

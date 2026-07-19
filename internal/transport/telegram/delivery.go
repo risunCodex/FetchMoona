@@ -64,6 +64,8 @@ const (
 	copyConvertFailed
 	copyMenuConvert
 	copyNoAudio
+	copyHideQuoteEnabled
+	copyHideQuoteDisabled
 )
 
 func localized(locale Locale, key copyKey) string {
@@ -76,9 +78,9 @@ func localized(locale Locale, key copyKey) string {
 		return "👋 Welcome to DownAria Bot!\n\n🤖 I can help download media from YouTube, Instagram, TikTok, Facebook, Twitter/X, and more.\n\n📤 Send a URL to start downloading.\n📖 Type /help to see every command."
 	case copyHelp:
 		if id {
-			return "📖 Bantuan DownAria\n\n🎯 Perintah utama:\n/start — mulai bot\n/help — tampilkan bantuan\n/status — cek akun dan kuota\n/link <kode> — hubungkan akun DownAria\n/unlink — lepas tautan akun\n/sd <URL> — unduh kualitas rendah otomatis\n\n💡 Cara pakai:\nKirim URL media langsung untuk kualitas terbaik, atau gunakan /sd <URL> untuk kualitas rendah."
+			return "📖 Bantuan DownAria\n\n🎯 Perintah utama:\n/start — mulai bot\n/help — tampilkan bantuan\n/status — cek akun dan kuota\n/link <kode> — hubungkan akun DownAria\n/unlink — lepas tautan akun\n/sd <URL> — unduh kualitas rendah otomatis\n/hidequote — sembunyikan/tampilkan deskripsi hasil\n\n💡 Cara pakai:\nKirim URL media langsung untuk kualitas terbaik, atau gunakan /sd <URL> untuk kualitas rendah."
 		}
-		return "📖 DownAria Help\n\n🎯 Main commands:\n/start — start the bot\n/help — show this help\n/status — check your account and quota\n/link <code> — link your DownAria account\n/unlink — unlink your account\n/sd <URL> — automatically download low quality\n\n💡 How to use:\nSend a media URL directly for the best quality, or use /sd <URL> for low quality."
+		return "📖 DownAria Help\n\n🎯 Main commands:\n/start — start the bot\n/help — show this help\n/status — check your account and quota\n/link <code> — link your DownAria account\n/unlink — unlink your account\n/sd <URL> — automatically download low quality\n/hidequote — hide/show result descriptions\n\n💡 How to use:\nSend a media URL directly for the best quality, or use /sd <URL> for low quality."
 	case copyUnknown:
 		if id {
 			return "🤔 Pesan atau perintah ini belum dikenali.\n\n📤 Kirim URL media untuk langsung download, atau pilih menu di bawah."
@@ -251,6 +253,16 @@ func localized(locale Locale, key copyKey) string {
 			return "❌ Media ini tidak memiliki trek audio untuk dikonversi."
 		}
 		return "❌ This media has no audio track to convert."
+	case copyHideQuoteEnabled:
+		if id {
+			return "✅ Deskripsi hasil disembunyikan. Kirim /hidequote lagi untuk menampilkannya kembali."
+		}
+		return "✅ Result descriptions are hidden. Send /hidequote again to show them."
+	case copyHideQuoteDisabled:
+		if id {
+			return "✅ Deskripsi hasil ditampilkan kembali."
+		}
+		return "✅ Result descriptions are shown again."
 	default:
 		return ""
 	}

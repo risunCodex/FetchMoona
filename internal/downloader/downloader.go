@@ -81,13 +81,12 @@ func (s *Service) Extract(ctx context.Context, principal Principal, request Extr
 	if s.cache != nil {
 		if data := s.cache.Get(key); data != nil {
 			var result Result
-			if json.Unmarshal(data, &result) == nil && s.cachedMediaUsable(ctx, &result) {
+			if json.Unmarshal(data, &result) == nil && len(result.Media) > 0 {
 				if strings.TrimSpace(result.SourceURL) == "" {
 					result.SourceURL = strings.TrimSpace(request.URL)
 				}
-				if err := s.authorize(ctx, principal, "extract"); err != nil {
-					return nil, err
-				}
+				// A cache hit is already-resolved metadata. Returning it must not
+				// re-contact the source URL or consume an extract quota unit.
 				s.circuit.RecordSuccess(platform)
 				return &result, nil
 			}
@@ -267,31 +266,6 @@ func (s *Service) ResolvePath(baseName string) string {
 		return ""
 	}
 	return s.engine.ResolvePath(baseName)
-}
-
-func (s *Service) cachedMediaUsable(ctx context.Context, result *Result) bool {
-	if s.browser == nil || len(result.Media) == 0 {
-		return false
-	}
-	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	probeOpts := ProbeOptsForSource(result.SourceURL)
-	for _, item := range result.Media {
-		if item.URL == "" {
-			return false
-		}
-		probe, err := Probe(probeCtx, s.browser, item.URL, probeOpts...)
-		if err != nil || (probe.StatusCode != 200 && probe.StatusCode != 206) {
-			return false
-		}
-		if item.AudioURL != "" {
-			probe, err = Probe(probeCtx, s.browser, item.AudioURL, probeOpts...)
-			if err != nil || (probe.StatusCode != 200 && probe.StatusCode != 206) {
-				return false
-			}
-		}
-	}
-	return true
 }
 
 func (s *Service) enrichMedia(ctx context.Context, result *Result) {

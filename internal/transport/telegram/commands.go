@@ -65,7 +65,7 @@ func (d *CommandDispatcher) DispatchTelegramUpdate(ctx context.Context, update U
 
 func (d *CommandDispatcher) dispatchMessage(ctx context.Context, message Message) error {
 	actor := actorFrom(message.Chat.ID, *message.From)
-	actor = d.resolveActorLocale(ctx, actor)
+	actor = d.resolveActorPreferences(ctx, actor)
 	command, argument := parseCommand(message.Text)
 	switch command {
 	case "/start":
@@ -80,6 +80,8 @@ func (d *CommandDispatcher) dispatchMessage(ctx context.Context, message Message
 		return d.linkAccount(ctx, actor, argument)
 	case "/unlink":
 		return d.unlinkAccount(ctx, actor)
+	case "/hidequote":
+		return d.toggleHideQuote(ctx, actor)
 	case "/sd":
 		actor.MessageID = message.MessageID
 		return d.download(ctx, actor, argument, true)
@@ -97,7 +99,7 @@ func (d *CommandDispatcher) dispatchCallback(ctx context.Context, callback Callb
 		return d.messenger.AnswerCallback(ctx, callback.ID, localized(localeFor(callback.From.LanguageCode), copyCallbackInvalid))
 	}
 	actor := actorFrom(callback.Message.Chat.ID, callback.From)
-	actor = d.resolveActorLocale(ctx, actor)
+	actor = d.resolveActorPreferences(ctx, actor)
 
 	switch callback.Data {
 	case menuLanguageIDCallback:
@@ -176,12 +178,27 @@ func (d *CommandDispatcher) dispatchCallback(ctx context.Context, callback Callb
 	return nil
 }
 
-func (d *CommandDispatcher) resolveActorLocale(ctx context.Context, actor Actor) Actor {
+func (d *CommandDispatcher) resolveActorPreferences(ctx context.Context, actor Actor) Actor {
 	locale, err := d.accounts.ResolveLocale(ctx, actor)
 	if err == nil {
 		actor.Locale = locale
 	}
+	hideQuote, err := d.accounts.ResolveHideQuote(ctx, actor)
+	if err == nil {
+		actor.HideQuote = hideQuote
+	}
 	return actor
+}
+
+func (d *CommandDispatcher) toggleHideQuote(ctx context.Context, actor Actor) error {
+	hide := !actor.HideQuote
+	if err := d.accounts.SetHideQuote(ctx, actor, hide); err != nil {
+		return d.messenger.SendMessage(ctx, actor.ChatID, localized(actor.Locale, copyStatusUnavailable))
+	}
+	if hide {
+		return d.messenger.SendMessage(ctx, actor.ChatID, localized(actor.Locale, copyHideQuoteEnabled))
+	}
+	return d.messenger.SendMessage(ctx, actor.ChatID, localized(actor.Locale, copyHideQuoteDisabled))
 }
 
 func (d *CommandDispatcher) setLocale(ctx context.Context, callbackID string, actor Actor, locale Locale) error {
@@ -332,12 +349,24 @@ func isGalleryResult(result *downloader.Result) bool {
 	if result == nil || len(result.Media) < 2 {
 		return false
 	}
-	switch strings.ToLower(strings.TrimSpace(result.ContentType)) {
-	case "image", "carousel":
-		return true
-	default:
+	contentType := strings.ToLower(strings.TrimSpace(result.ContentType))
+	if contentType == "video" {
+		// Video extractors commonly return multiple quality variants, which are
+		// alternatives for one asset rather than gallery slides.
 		return false
 	}
+	if contentType == "image" || contentType == "carousel" {
+		return true
+	}
+	for _, item := range result.Media {
+		contentType := downloader.MIMEFromExt(item.Ext, "")
+		if !strings.HasPrefix(contentType, "image/") && !strings.HasPrefix(contentType, "video/") {
+			return false
+		}
+	}
+	// Some native providers label multi-asset posts as "post" instead of
+	// "carousel". The media set is authoritative when it is entirely visual.
+	return true
 }
 
 func (d *CommandDispatcher) downloadGallery(ctx context.Context, actor Actor, principal downloader.Principal, result *downloader.Result, statusID int64) error {
@@ -388,10 +417,10 @@ func (d *CommandDispatcher) downloadGalleryBatch(ctx context.Context, actor Acto
 	}
 
 	if len(uploads) == 1 {
-		return d.messenger.SendMedia(ctx, actor.ChatID, MediaUpload{DocumentUpload: uploads[0].DocumentUpload, Caption: buildMediaCaption(result), Kind: uploads[0].Kind})
+		return d.messenger.SendMedia(ctx, actor.ChatID, MediaUpload{DocumentUpload: uploads[0].DocumentUpload, Caption: buildMediaCaption(result, actor.HideQuote), Kind: uploads[0].Kind})
 	}
 	_ = d.messenger.SendChatAction(ctx, actor.ChatID, galleryUploadAction(uploads))
-	if err := d.messenger.SendMediaAlbum(ctx, actor.ChatID, MediaAlbumUpload{Items: uploads, Caption: buildMediaCaption(result)}); err != nil {
+	if err := d.messenger.SendMediaAlbum(ctx, actor.ChatID, MediaAlbumUpload{Items: uploads, Caption: buildMediaCaption(result, actor.HideQuote)}); err != nil {
 		return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copySendFileFailed))
 	}
 	return nil
@@ -448,7 +477,7 @@ func (d *CommandDispatcher) downloadItem(ctx context.Context, actor Actor, princ
 		SizeBytes:   info.Size(),
 		Path:        artifact.Path,
 	}
-	caption := buildMediaCaption(result)
+	caption := buildMediaCaption(result, actor.HideQuote)
 
 	// Show sending status and presence before uploading to Telegram.
 	_ = d.messenger.EditMessage(ctx, actor.ChatID, statusID, localized(actor.Locale, copyDownloading))
@@ -479,8 +508,8 @@ const telegramCaptionTextLimit = 900
 // buildMediaCaption returns the caption shown under delivered extraction
 // results. Author/profile text is intentionally dropped; the description is
 // a Telegram blockquote and complete **bold** pairs render as bold HTML.
-func buildMediaCaption(result *downloader.Result) string {
-	if result == nil {
+func buildMediaCaption(result *downloader.Result, hideQuote bool) string {
+	if result == nil || hideQuote {
 		return ""
 	}
 	return formatTelegramMessage(truncateTelegramCaptionText(strings.TrimSpace(result.Title)))
@@ -621,7 +650,7 @@ func (d *CommandDispatcher) convertAndSendMp3(ctx context.Context, actor Actor, 
 		Ext:      "mp3",
 	})
 	task, err := d.downloader.Convert(ctx, principal, downloader.ConvertRequest{
-		URL:       item.URL,
+		URL:       mp3SourceURL(item),
 		SourceURL: result.SourceURL,
 		Format:    "mp3",
 		AudioOnly: true,
@@ -653,7 +682,7 @@ func (d *CommandDispatcher) convertAndSendMp3(ctx context.Context, actor Actor, 
 		SizeBytes:   info.Size(),
 		Path:        artifact.Path,
 	}
-	caption := buildMediaCaption(result)
+	caption := buildMediaCaption(result, actor.HideQuote)
 	if err := d.messenger.SendMedia(ctx, actor.ChatID, MediaUpload{
 		DocumentUpload: upload,
 		Caption:        caption,
@@ -669,6 +698,16 @@ func (d *CommandDispatcher) convertAndSendMp3(ctx context.Context, actor Actor, 
 	cleanupArtifact(artifact.Path)
 	_ = d.messenger.DeleteMessage(ctx, actor.ChatID, statusID)
 	return false, true
+}
+
+// mp3SourceURL prefers the extractor's dedicated audio stream. Split video
+// formats carry a video-only URL plus AudioURL; converting the video URL would
+// make ffmpeg fail because it has no audio stream.
+func mp3SourceURL(item downloader.MediaItem) string {
+	if audioURL := strings.TrimSpace(item.AudioURL); audioURL != "" {
+		return audioURL
+	}
+	return item.URL
 }
 
 func mediaKindForContentType(contentType string) MediaKind {

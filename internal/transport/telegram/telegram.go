@@ -379,8 +379,8 @@ func (c *Client) SetCommands(ctx context.Context, languageCode string, commands 
 	return c.bot.SetCommands(cmds, languageCode)
 }
 
-// SetUserCommands pins a command menu to one private-chat member. The stable
-// numeric user ID is used for both private chat and member scope.
+// SetUserCommands pins a command menu to one private chat. The Bot API rejects
+// chat_member scope for private chats, whose chat ID equals the user's ID.
 func (c *Client) SetUserCommands(ctx context.Context, userID int64, languageCode string, commands []BotCommand) error {
 	if userID <= 0 {
 		return fmt.Errorf("telegram: command user ID must be positive")
@@ -389,7 +389,7 @@ func (c *Client) SetUserCommands(ctx context.Context, userID int64, languageCode
 	for _, cmd := range commands {
 		cmds = append(cmds, telebot.Command{Text: cmd.Command, Description: cmd.Description})
 	}
-	return c.bot.SetCommands(cmds, telebot.CommandScope{Type: telebot.CommandScopeChatMember, ChatID: userID, UserID: userID}, languageCode)
+	return c.bot.SetCommands(cmds, telebot.CommandScope{Type: telebot.CommandScopeChat, ChatID: userID}, languageCode)
 }
 
 // SetChatCommands pins a custom menu to a single chat.
@@ -814,6 +814,7 @@ func commandsForLocale(locale Locale) []BotCommand {
 			{Command: "link", Description: "Hubungkan akun (naikkan kuota ke 50)"},
 			{Command: "unlink", Description: "Lepas akun & kembali ke kuota tamu"},
 			{Command: "sd", Description: "Unduh kualitas rendah otomatis"},
+			{Command: "hidequote", Description: "Sembunyikan/tampilkan deskripsi hasil"},
 		},
 		LocaleEnglish: {
 			{Command: "start", Description: "Start DownAria Bot"},
@@ -822,6 +823,7 @@ func commandsForLocale(locale Locale) []BotCommand {
 			{Command: "link", Description: "Link account (boost quota to 50)"},
 			{Command: "unlink", Description: "Unlink account & return to guest quota"},
 			{Command: "sd", Description: "Automatically download low quality"},
+			{Command: "hidequote", Description: "Hide/show result descriptions"},
 		},
 	}
 	return menus[locale]

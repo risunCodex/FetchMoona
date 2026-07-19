@@ -26,6 +26,7 @@ type Actor struct {
 	TelegramUserID int64
 	ChatID         int64
 	Locale         Locale
+	HideQuote      bool
 	MessageID      int64 // original user message ID, set for reply quoting
 }
 
@@ -47,7 +48,9 @@ type Quota struct {
 // persistence, idempotency, and distributed concurrency.
 type AccountQuota interface {
 	ResolveLocale(ctx context.Context, actor Actor) (Locale, error)
+	ResolveHideQuote(ctx context.Context, actor Actor) (bool, error)
 	SetLocale(ctx context.Context, actor Actor, locale Locale) error
+	SetHideQuote(ctx context.Context, actor Actor, hide bool) error
 	ReserveLink(ctx context.Context, actor Actor) (Account, Quota, error)
 	Status(ctx context.Context, actor Actor) (Account, Quota, error)
 	// LinkIdentity atomically consumes a one-time link code and binds the
@@ -168,6 +171,7 @@ type accountStore interface {
 	ConsumeTelegram(context.Context, accounts.TelegramConsumeInput) (accounts.ConsumeResult, error)
 	ConsumeTelegramLinkCode(context.Context, accounts.ConsumeTelegramLinkCodeInput) (accounts.TelegramIdentity, error)
 	ResolveTelegramIdentity(context.Context, int64) (accounts.TelegramIdentity, error)
+	SetTelegramHideQuote(context.Context, int64, bool) (accounts.TelegramIdentity, error)
 	GetDailyUsage(context.Context, string) (accounts.DailyUsage, error)
 	UnlinkTelegram(context.Context, string, accounts.AuditEvent) error
 	IssueTelegramCallback(context.Context, string, int64, json.RawMessage, time.Time) error
@@ -259,6 +263,36 @@ func (a *AccountQuotaAdapter) ResolveLocale(ctx context.Context, actor Actor) (L
 		return actor.Locale, fmt.Errorf("telegram: create locale preference: %w", err)
 	}
 	return localeFor(identity.Language), nil
+}
+
+func (a *AccountQuotaAdapter) ResolveHideQuote(ctx context.Context, actor Actor) (bool, error) {
+	if err := validateActor(actor); err != nil {
+		return false, err
+	}
+	if a.store == nil {
+		return false, nil
+	}
+	identity, err := a.store.ResolveTelegramIdentity(ctx, actor.TelegramUserID)
+	if err == nil {
+		return identity.HideQuote, nil
+	}
+	if errors.Is(err, accounts.ErrTelegramIdentityNotFound) {
+		return false, nil
+	}
+	return false, fmt.Errorf("telegram: resolve caption preference: %w", err)
+}
+
+func (a *AccountQuotaAdapter) SetHideQuote(ctx context.Context, actor Actor, hide bool) error {
+	if err := validateActor(actor); err != nil {
+		return err
+	}
+	if a.store == nil {
+		return nil
+	}
+	if _, err := a.store.SetTelegramHideQuote(ctx, actor.TelegramUserID, hide); err != nil {
+		return fmt.Errorf("telegram: persist caption preference: %w", err)
+	}
+	return nil
 }
 
 func (a *AccountQuotaAdapter) SetLocale(ctx context.Context, actor Actor, locale Locale) error {

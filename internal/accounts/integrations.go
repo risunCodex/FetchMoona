@@ -72,7 +72,7 @@ func (s *Store) UpsertTelegramIdentity(ctx context.Context, input TelegramIdenti
 			username_snapshot = EXCLUDED.username_snapshot,
 			language = EXCLUDED.language
 		RETURNING telegram_id, COALESCE(user_id::text, ''), chat_id,
-			COALESCE(username_snapshot, ''), language, status, linked_at, unlinked_at,
+			COALESCE(username_snapshot, ''), language, hide_quote, status, linked_at, unlinked_at,
 			created_at, updated_at`,
 		input.TelegramID, input.ChatID, input.UsernameSnapshot, input.Language))
 	if err != nil {
@@ -85,7 +85,7 @@ func (s *Store) UpsertTelegramIdentity(ctx context.Context, input TelegramIdenti
 func (s *Store) ResolveTelegramIdentity(ctx context.Context, telegramID int64) (TelegramIdentity, error) {
 	identity, err := scanTelegramIdentity(s.pool.QueryRow(ctx, `
 		SELECT telegram_id, COALESCE(user_id::text, ''), chat_id,
-		       COALESCE(username_snapshot, ''), language, status, linked_at, unlinked_at,
+		       COALESCE(username_snapshot, ''), language, hide_quote, status, linked_at, unlinked_at,
 		       created_at, updated_at
 		FROM telegram_identities WHERE telegram_id = $1`, telegramID))
 	if err == pgx.ErrNoRows {
@@ -93,6 +93,23 @@ func (s *Store) ResolveTelegramIdentity(ctx context.Context, telegramID int64) (
 	}
 	if err != nil {
 		return TelegramIdentity{}, fmt.Errorf("accounts: resolve Telegram identity: %w", err)
+	}
+	return identity, nil
+}
+
+// SetTelegramHideQuote persists whether final Telegram media captions are hidden.
+func (s *Store) SetTelegramHideQuote(ctx context.Context, telegramID int64, hide bool) (TelegramIdentity, error) {
+	identity, err := scanTelegramIdentity(s.pool.QueryRow(ctx, `
+		UPDATE telegram_identities SET hide_quote = $2
+		WHERE telegram_id = $1
+		RETURNING telegram_id, COALESCE(user_id::text, ''), chat_id,
+			COALESCE(username_snapshot, ''), language, hide_quote, status, linked_at, unlinked_at,
+			created_at, updated_at`, telegramID, hide))
+	if err == pgx.ErrNoRows {
+		return TelegramIdentity{}, ErrTelegramIdentityNotFound
+	}
+	if err != nil {
+		return TelegramIdentity{}, fmt.Errorf("accounts: set Telegram caption preference: %w", err)
 	}
 	return identity, nil
 }
@@ -122,7 +139,7 @@ func (s *Store) ConsumeTelegram(ctx context.Context, input TelegramConsumeInput)
 
 	identity, err := scanTelegramIdentity(tx.QueryRow(ctx, `
 		SELECT telegram_id, COALESCE(user_id::text, ''), chat_id,
-		       COALESCE(username_snapshot, ''), language, status, linked_at, unlinked_at,
+		       COALESCE(username_snapshot, ''), language, hide_quote, status, linked_at, unlinked_at,
 		       created_at, updated_at
 		FROM telegram_identities WHERE telegram_id = $1 FOR UPDATE`, input.TelegramID))
 	if err == pgx.ErrNoRows {
@@ -252,7 +269,7 @@ func (s *Store) ConsumeTelegramLinkCode(ctx context.Context, input ConsumeTelegr
 
 	current, err := scanTelegramIdentity(tx.QueryRow(ctx, `
 		SELECT telegram_id, COALESCE(user_id::text, ''), chat_id,
-		       COALESCE(username_snapshot, ''), language, status, linked_at, unlinked_at,
+		       COALESCE(username_snapshot, ''), language, hide_quote, status, linked_at, unlinked_at,
 		       created_at, updated_at
 		FROM telegram_identities WHERE telegram_id = $1 FOR UPDATE`, identityInput.TelegramID))
 	if err == pgx.ErrNoRows {
@@ -295,7 +312,7 @@ func (s *Store) ConsumeTelegramLinkCode(ctx context.Context, input ConsumeTelegr
 		   OR telegram_identities.unlinked_at IS NOT NULL
 		   OR telegram_identities.user_id = EXCLUDED.user_id
 		RETURNING telegram_id, COALESCE(user_id::text, ''), chat_id,
-			COALESCE(username_snapshot, ''), language, status, linked_at, unlinked_at,
+			COALESCE(username_snapshot, ''), language, hide_quote, status, linked_at, unlinked_at,
 			created_at, updated_at`,
 		identityInput.TelegramID, lockedAccountID, identityInput.ChatID, identityInput.UsernameSnapshot,
 		identityInput.Language, now))
@@ -328,7 +345,7 @@ func (s *Store) GetTelegramIdentityForUser(ctx context.Context, userID string) (
 	}
 	identity, err := scanTelegramIdentity(s.pool.QueryRow(ctx, `
 		SELECT telegram_id, COALESCE(user_id::text, ''), chat_id,
-		       COALESCE(username_snapshot, ''), language, status, linked_at, unlinked_at,
+		       COALESCE(username_snapshot, ''), language, hide_quote, status, linked_at, unlinked_at,
 		       created_at, updated_at
 		FROM telegram_identities
 		WHERE user_id = $1 AND unlinked_at IS NULL`, userID))
@@ -404,6 +421,7 @@ func scanTelegramIdentity(row scanner) (TelegramIdentity, error) {
 		&identity.ChatID,
 		&identity.UsernameSnapshot,
 		&identity.Language,
+		&identity.HideQuote,
 		&identity.Status,
 		&identity.LinkedAt,
 		&identity.UnlinkedAt,

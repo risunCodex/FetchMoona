@@ -46,7 +46,7 @@ func TestBuildMediaCaptionDropsAuthor(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			out := buildMediaCaption(tc.result)
+			out := buildMediaCaption(tc.result, false)
 			for _, want := range tc.contains {
 				if !strings.Contains(out, want) {
 					t.Errorf("caption missing %q: %q", want, out)
@@ -64,7 +64,7 @@ func TestBuildMediaCaptionDropsAuthor(t *testing.T) {
 // TestLocalizedMp3Copy guards the new copy added for the MP3 callback flow.
 func TestBuildMediaCaptionHonorsTelegramUTF16Limit(t *testing.T) {
 	result := &downloader.Result{Platform: "instagram", Title: strings.Repeat("🙂", 1_000)}
-	caption := buildMediaCaption(result)
+	caption := buildMediaCaption(result, false)
 	if !strings.HasPrefix(caption, "<blockquote>") || !strings.HasSuffix(caption, "</blockquote>") {
 		t.Fatalf("caption lost result blockquote markup: %q", caption)
 	}
@@ -73,8 +73,15 @@ func TestBuildMediaCaptionHonorsTelegramUTF16Limit(t *testing.T) {
 	}
 }
 
+func TestBuildMediaCaptionCanBeHidden(t *testing.T) {
+	result := &downloader.Result{Title: "**Hidden** title"}
+	if got := buildMediaCaption(result, true); got != "" {
+		t.Fatalf("buildMediaCaption(..., true) = %q, want empty caption", got)
+	}
+}
+
 func TestLocalizedMp3Copy(t *testing.T) {
-	keys := []copyKey{copyConverting, copyConvertFailed, copyMenuConvert, copyNoAudio}
+	keys := []copyKey{copyConverting, copyConvertFailed, copyMenuConvert, copyNoAudio, copyHideQuoteEnabled, copyHideQuoteDisabled}
 	for _, key := range keys {
 		id := localized(LocaleIndonesian, key)
 		en := localized(LocaleEnglish, key)
