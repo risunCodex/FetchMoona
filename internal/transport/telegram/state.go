@@ -267,19 +267,20 @@ func (a *AccountQuotaAdapter) ResolveLocale(ctx context.Context, actor Actor) (L
 
 func (a *AccountQuotaAdapter) ResolveHideQuote(ctx context.Context, actor Actor) (bool, error) {
 	if err := validateActor(actor); err != nil {
-		return false, err
+		// Default is hidden captions until the user explicitly opts in.
+		return true, err
 	}
 	if a.store == nil {
-		return false, nil
+		return true, nil
 	}
 	identity, err := a.store.ResolveTelegramIdentity(ctx, actor.TelegramUserID)
 	if err == nil {
 		return identity.HideQuote, nil
 	}
 	if errors.Is(err, accounts.ErrTelegramIdentityNotFound) {
-		return false, nil
+		return true, nil
 	}
-	return false, fmt.Errorf("telegram: resolve caption preference: %w", err)
+	return true, fmt.Errorf("telegram: resolve caption preference: %w", err)
 }
 
 func (a *AccountQuotaAdapter) SetHideQuote(ctx context.Context, actor Actor, hide bool) error {
@@ -290,7 +291,19 @@ func (a *AccountQuotaAdapter) SetHideQuote(ctx context.Context, actor Actor, hid
 		return nil
 	}
 	if _, err := a.store.SetTelegramHideQuote(ctx, actor.TelegramUserID, hide); err != nil {
-		return fmt.Errorf("telegram: persist caption preference: %w", err)
+		if !errors.Is(err, accounts.ErrTelegramIdentityNotFound) {
+			return fmt.Errorf("telegram: persist caption preference: %w", err)
+		}
+		if _, upsertErr := a.store.UpsertTelegramIdentity(ctx, accounts.TelegramIdentityInput{
+			TelegramID: actor.TelegramUserID,
+			ChatID:     actor.ChatID,
+			Language:   accountLanguage(actor.Locale),
+		}); upsertErr != nil {
+			return fmt.Errorf("telegram: create caption preference: %w", upsertErr)
+		}
+		if _, err := a.store.SetTelegramHideQuote(ctx, actor.TelegramUserID, hide); err != nil {
+			return fmt.Errorf("telegram: persist caption preference: %w", err)
+		}
 	}
 	return nil
 }

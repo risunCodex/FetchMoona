@@ -60,44 +60,69 @@ func (*hideQuoteMessengerFake) SendQualityButtons(context.Context, int64, string
 }
 func (*hideQuoteMessengerFake) AnswerCallback(context.Context, string, string) error { return nil }
 
-func TestHideQuoteCommandTogglesPersistentPreference(t *testing.T) {
-	accounts := &hideQuoteAccountsFake{}
+func TestShowDescCommandOptsIntoVisibleCaptions(t *testing.T) {
+	// Default is hidden captions.
+	accounts := &hideQuoteAccountsFake{hideQuote: true}
 	messenger := &hideQuoteMessengerFake{}
 	dispatcher := &CommandDispatcher{accounts: accounts, messenger: messenger}
-	update := Update{UpdateID: 1, Message: &Message{Chat: Chat{ID: 42}, From: &User{ID: 42, LanguageCode: "en"}, Text: "/hidequote"}}
+	update := Update{UpdateID: 1, Message: &Message{Chat: Chat{ID: 42}, From: &User{ID: 42, LanguageCode: "en"}, Text: "/showdesc"}}
 
 	if err := dispatcher.DispatchTelegramUpdate(context.Background(), update); err != nil {
-		t.Fatalf("first /hidequote error = %v", err)
+		t.Fatalf("first /showdesc error = %v", err)
 	}
-	if !accounts.hideQuote || len(accounts.setTo) != 1 || !accounts.setTo[0] {
-		t.Fatalf("first /hidequote preference = %#v, want enabled", accounts.setTo)
+	if accounts.hideQuote || len(accounts.setTo) != 1 || accounts.setTo[0] {
+		t.Fatalf("first /showdesc preference = %#v, want captions shown", accounts.setTo)
 	}
-	if len(messenger.messages) != 1 || messenger.messages[0] != localized(LocaleEnglish, copyHideQuoteEnabled) {
-		t.Fatalf("first /hidequote response = %#v, want enabled confirmation", messenger.messages)
+	if len(messenger.messages) != 1 || messenger.messages[0] != localized(LocaleEnglish, copyHideQuoteDisabled) {
+		t.Fatalf("first /showdesc response = %#v, want shown confirmation", messenger.messages)
 	}
 
 	if err := dispatcher.DispatchTelegramUpdate(context.Background(), update); err != nil {
-		t.Fatalf("second /hidequote error = %v", err)
+		t.Fatalf("second /showdesc error = %v", err)
 	}
-	if accounts.hideQuote || len(accounts.setTo) != 2 || accounts.setTo[1] {
-		t.Fatalf("second /hidequote preference = %#v, want disabled", accounts.setTo)
+	if !accounts.hideQuote || len(accounts.setTo) != 2 || !accounts.setTo[1] {
+		t.Fatalf("second /showdesc preference = %#v, want captions hidden", accounts.setTo)
 	}
-	if got := messenger.messages[1]; got != localized(LocaleEnglish, copyHideQuoteDisabled) {
-		t.Fatalf("second /hidequote response = %q, want disabled confirmation", got)
+	if got := messenger.messages[1]; got != localized(LocaleEnglish, copyHideQuoteEnabled) {
+		t.Fatalf("second /showdesc response = %q, want hidden confirmation", got)
 	}
 }
 
-func TestCommandMenusIncludeHideQuote(t *testing.T) {
+func TestHideQuoteAliasStillTogglesPreference(t *testing.T) {
+	accounts := &hideQuoteAccountsFake{hideQuote: true}
+	messenger := &hideQuoteMessengerFake{}
+	dispatcher := &CommandDispatcher{accounts: accounts, messenger: messenger}
+	update := Update{UpdateID: 2, Message: &Message{Chat: Chat{ID: 42}, From: &User{ID: 42, LanguageCode: "en"}, Text: "/hidequote"}}
+
+	if err := dispatcher.DispatchTelegramUpdate(context.Background(), update); err != nil {
+		t.Fatalf("/hidequote alias error = %v", err)
+	}
+	if accounts.hideQuote || len(accounts.setTo) != 1 || accounts.setTo[0] {
+		t.Fatalf("/hidequote alias preference = %#v, want captions shown", accounts.setTo)
+	}
+}
+
+func TestCommandMenusIncludeShowDesc(t *testing.T) {
 	for _, locale := range []Locale{LocaleIndonesian, LocaleEnglish} {
 		found := false
 		for _, command := range commandsForLocale(locale) {
-			if command.Command == "hidequote" {
+			if command.Command == "showdesc" {
 				found = true
+			}
+			if command.Command == "hidequote" {
+				t.Fatalf("%s command menu still exposes /hidequote", locale)
 			}
 		}
 		if !found {
-			t.Fatalf("%s command menu lacks /hidequote", locale)
+			t.Fatalf("%s command menu lacks /showdesc", locale)
 		}
+	}
+}
+
+func TestActorDefaultsToHiddenCaptions(t *testing.T) {
+	actor := actorFrom(7, User{ID: 7, LanguageCode: "id"})
+	if !actor.HideQuote {
+		t.Fatal("actorFrom() must default HideQuote to true")
 	}
 }
 

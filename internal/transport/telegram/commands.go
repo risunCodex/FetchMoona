@@ -80,7 +80,8 @@ func (d *CommandDispatcher) dispatchMessage(ctx context.Context, message Message
 		return d.linkAccount(ctx, actor, argument)
 	case "/unlink":
 		return d.unlinkAccount(ctx, actor)
-	case "/hidequote":
+	case "/showdesc", "/hidequote":
+		// /hidequote remains as a compatibility alias for /showdesc.
 		return d.toggleHideQuote(ctx, actor)
 	case "/sd":
 		actor.MessageID = message.MessageID
@@ -191,6 +192,7 @@ func (d *CommandDispatcher) resolveActorPreferences(ctx context.Context, actor A
 }
 
 func (d *CommandDispatcher) toggleHideQuote(ctx context.Context, actor Actor) error {
+	// Captions are hidden by default. /showdesc opts the user into descriptions.
 	hide := !actor.HideQuote
 	if err := d.accounts.SetHideQuote(ctx, actor, hide); err != nil {
 		return d.messenger.SendMessage(ctx, actor.ChatID, localized(actor.Locale, copyStatusUnavailable))
@@ -938,7 +940,8 @@ func cleanupArtifact(path string) {
 }
 
 func actorFrom(chatID int64, user User) Actor {
-	return Actor{TelegramUserID: user.ID, ChatID: chatID, Locale: localeFor(user.LanguageCode)}
+	// Captions stay hidden until a stored preference or /showdesc opts in.
+	return Actor{TelegramUserID: user.ID, ChatID: chatID, Locale: localeFor(user.LanguageCode), HideQuote: true}
 }
 
 func parseCommand(text string) (command, argument string) {

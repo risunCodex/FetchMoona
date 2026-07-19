@@ -814,7 +814,7 @@ func commandsForLocale(locale Locale) []BotCommand {
 			{Command: "link", Description: "Hubungkan akun (naikkan kuota ke 50)"},
 			{Command: "unlink", Description: "Lepas akun & kembali ke kuota tamu"},
 			{Command: "sd", Description: "Unduh kualitas rendah otomatis"},
-			{Command: "hidequote", Description: "Sembunyikan/tampilkan deskripsi hasil"},
+			{Command: "showdesc", Description: "Tampilkan deskripsi hasil (default: off)"},
 		},
 		LocaleEnglish: {
 			{Command: "start", Description: "Start DownAria Bot"},
@@ -823,7 +823,7 @@ func commandsForLocale(locale Locale) []BotCommand {
 			{Command: "link", Description: "Link account (boost quota to 50)"},
 			{Command: "unlink", Description: "Unlink account & return to guest quota"},
 			{Command: "sd", Description: "Automatically download low quality"},
-			{Command: "hidequote", Description: "Hide/show result descriptions"},
+			{Command: "showdesc", Description: "Show result descriptions (default: off)"},
 		},
 	}
 	return menus[locale]

@@ -67,12 +67,13 @@ available SD/lowest-resolution media.
 | `/status` | Account and quota status |
 | `/link <code>`, `/unlink` | Manage DownAria account link |
 | `/sd <URL>` | Request lower-quality media |
-| `/hidequote` | Toggle final result descriptions/captions |
+| `/showdesc` | Show/hide final result descriptions (default: hidden) |
 | `/admin` | Allowlisted operator status only |
 
-`/hidequote` is a persistent Telegram-user preference. When enabled, video,
-photo, gallery, and MP3 results are delivered without their final caption.
-Send it again to restore captions.
+Result captions are hidden by default. `/showdesc` is a persistent
+Telegram-user opt-in that shows descriptions under video, photo, gallery, and
+MP3 deliveries. Send it again to hide them. `/hidequote` remains a
+compatibility alias for the same toggle.
 
 See [AGENTS.md](AGENTS.md) for the engineering contract and
 [`docs/bot-breakdown.md`](docs/bot-breakdown.md) for full bot flow details.

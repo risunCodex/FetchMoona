@@ -157,8 +157,9 @@ Telegram runs in the unified binary.
   command menus. Admin private chats use `chat` scope, never `chat_member`
   scope; Telegram rejects the latter for private chats.
 - Registered public commands: `/start`, `/help`, `/status`, `/link`, `/unlink`,
-  `/sd <URL>`, `/hidequote`. `/hidequote` persists a per-Telegram-user toggle
-  that suppresses final result captions only; invoke it again to restore them.
+  `/sd <URL>`, `/showdesc`. Final result captions are hidden by default.
+  `/showdesc` persists a per-Telegram-user opt-in that shows captions; invoke
+  it again to hide them. `/hidequote` remains a compatibility alias.
   `/admin` is only included in numeric `TELEGRAM_ADMIN_IDS` menus
   and server-authorized on every invocation.
 - Direct URLs select best quality; `/sd` selects lowest available
