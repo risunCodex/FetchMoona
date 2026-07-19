@@ -92,7 +92,7 @@ func (s *Store) UpsertTelegramIdentity(ctx context.Context, input TelegramIdenti
 		VALUES ($1, $2, NULLIF($3, ''), $4)
 		ON CONFLICT (telegram_id) DO UPDATE SET
 			chat_id = EXCLUDED.chat_id,
-			username_snapshot = EXCLUDED.username_snapshot,
+			username_snapshot = COALESCE(NULLIF(EXCLUDED.username_snapshot, ''), telegram_identities.username_snapshot),
 			language = EXCLUDED.language
 		RETURNING telegram_id, COALESCE(user_id::text, ''), chat_id,
 			COALESCE(username_snapshot, ''), language, hide_quote, status, linked_at, unlinked_at,
@@ -327,7 +327,7 @@ func (s *Store) ConsumeTelegramLinkCode(ctx context.Context, input ConsumeTelegr
 		ON CONFLICT (telegram_id) DO UPDATE SET
 			user_id = EXCLUDED.user_id,
 			chat_id = EXCLUDED.chat_id,
-			username_snapshot = EXCLUDED.username_snapshot,
+			username_snapshot = COALESCE(NULLIF(EXCLUDED.username_snapshot, ''), telegram_identities.username_snapshot),
 			language = EXCLUDED.language,
 			linked_at = EXCLUDED.linked_at,
 			unlinked_at = NULL

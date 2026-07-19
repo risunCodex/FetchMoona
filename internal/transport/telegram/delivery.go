@@ -90,9 +90,9 @@ func localized(locale Locale, key copyKey) string {
 		return localized(locale, copyUnknown)
 	case copyLinkUsage:
 		if id {
-			return "🔗 Hubungkan Akun\n\n1. Buka downaria.web.id → Console\n2. Masuk ke Telegram\n3. Salin kode tautan\n4. Kirim /link <kode> di sini\n\n📈 Setelah terhubung, kuota Telegram free menjadi 50 download per sesi."
+			return "🔗 Hubungkan Akun\n\n1. Buka downaria.web.id → Console\n2. Masuk ke Telegram\n3. Salin kode tautan\n4. Tempel kode di sini (atau /link <kode>)\n\n📈 Setelah terhubung, kuota Telegram free menjadi 50 download per sesi."
 		}
-		return "🔗 Link Your Account\n\n1. Open downaria.web.id → Console\n2. Go to Telegram\n3. Copy your link code\n4. Send /link <code> here\n\n📈 Once linked, the free Telegram quota becomes 50 downloads per window."
+		return "🔗 Link Your Account\n\n1. Open downaria.web.id → Console\n2. Go to Telegram\n3. Copy your link code\n4. Paste the code here (or /link <code>)\n\n📈 Once linked, the free Telegram quota becomes 50 downloads per window."
 	case copyStatusUnavailable:
 		if id {
 			return "❌ Status Belum Tersedia\n\nMaaf, status akun belum bisa diakses saat ini.\n⏰ Coba lagi beberapa saat lagi ya."

@@ -129,5 +129,15 @@ func TestActorDefaultsToHiddenCaptions(t *testing.T) {
 	}
 }
 
+func TestActorFromCapturesUsername(t *testing.T) {
+	actor := actorFrom(9, User{ID: 9, Username: "sounta", LanguageCode: "en"})
+	if actor.Username != "sounta" {
+		t.Fatalf("Username = %q, want sounta", actor.Username)
+	}
+	if actor.TelegramUserID != 9 || actor.ChatID != 9 {
+		t.Fatalf("ids = %d/%d, want 9/9", actor.TelegramUserID, actor.ChatID)
+	}
+}
+
 var _ AccountQuota = (*hideQuoteAccountsFake)(nil)
 var _ Messenger = (*hideQuoteMessengerFake)(nil)

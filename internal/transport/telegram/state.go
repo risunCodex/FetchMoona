@@ -25,6 +25,7 @@ var (
 type Actor struct {
 	TelegramUserID int64
 	ChatID         int64
+	Username       string // mutable @handle snapshot from Telegram User
 	Locale         Locale
 	HideQuote      bool
 	MessageID      int64 // original user message ID, set for reply quoting
@@ -254,11 +255,7 @@ func (a *AccountQuotaAdapter) ResolveLocale(ctx context.Context, actor Actor) (L
 	if !errors.Is(err, accounts.ErrTelegramIdentityNotFound) {
 		return actor.Locale, fmt.Errorf("telegram: resolve locale: %w", err)
 	}
-	identity, err = a.store.UpsertTelegramIdentity(ctx, accounts.TelegramIdentityInput{
-		TelegramID: actor.TelegramUserID,
-		ChatID:     actor.ChatID,
-		Language:   accountLanguage(actor.Locale),
-	})
+	identity, err = a.store.UpsertTelegramIdentity(ctx, telegramIdentityInput(actor))
 	if err != nil {
 		return actor.Locale, fmt.Errorf("telegram: create locale preference: %w", err)
 	}
@@ -294,11 +291,7 @@ func (a *AccountQuotaAdapter) SetHideQuote(ctx context.Context, actor Actor, hid
 		if !errors.Is(err, accounts.ErrTelegramIdentityNotFound) {
 			return fmt.Errorf("telegram: persist caption preference: %w", err)
 		}
-		if _, upsertErr := a.store.UpsertTelegramIdentity(ctx, accounts.TelegramIdentityInput{
-			TelegramID: actor.TelegramUserID,
-			ChatID:     actor.ChatID,
-			Language:   accountLanguage(actor.Locale),
-		}); upsertErr != nil {
+		if _, upsertErr := a.store.UpsertTelegramIdentity(ctx, telegramIdentityInput(actor)); upsertErr != nil {
 			return fmt.Errorf("telegram: create caption preference: %w", upsertErr)
 		}
 		if _, err := a.store.SetTelegramHideQuote(ctx, actor.TelegramUserID, hide); err != nil {
@@ -318,11 +311,9 @@ func (a *AccountQuotaAdapter) SetLocale(ctx context.Context, actor Actor, locale
 	if a.store == nil {
 		return nil
 	}
-	_, err := a.store.UpsertTelegramIdentity(ctx, accounts.TelegramIdentityInput{
-		TelegramID: actor.TelegramUserID,
-		ChatID:     actor.ChatID,
-		Language:   accountLanguage(locale),
-	})
+	input := telegramIdentityInput(actor)
+	input.Language = accountLanguage(locale)
+	_, err := a.store.UpsertTelegramIdentity(ctx, input)
 	if err != nil {
 		return fmt.Errorf("telegram: persist locale: %w", err)
 	}
@@ -340,11 +331,7 @@ func (a *AccountQuotaAdapter) ReserveLink(ctx context.Context, actor Actor) (Acc
 		return a.reserveGuest(ctx, actor.TelegramUserID)
 	}
 
-	identity, err := a.store.UpsertTelegramIdentity(ctx, accounts.TelegramIdentityInput{
-		TelegramID: actor.TelegramUserID,
-		ChatID:     actor.ChatID,
-		Language:   accountLanguage(actor.Locale),
-	})
+	identity, err := a.store.UpsertTelegramIdentity(ctx, telegramIdentityInput(actor))
 	if err != nil {
 		return Account{}, Quota{}, fmt.Errorf("telegram: record account identity: %w", err)
 	}
@@ -382,12 +369,8 @@ func (a *AccountQuotaAdapter) LinkIdentity(ctx context.Context, actor Actor, cod
 		return Account{}, fmt.Errorf("telegram: account linking requires a canonical account store")
 	}
 	identity, err := a.store.ConsumeTelegramLinkCode(ctx, accounts.ConsumeTelegramLinkCodeInput{
-		Code: code,
-		TelegramIdentity: accounts.TelegramIdentityInput{
-			TelegramID: actor.TelegramUserID,
-			ChatID:     actor.ChatID,
-			Language:   accountLanguage(actor.Locale),
-		},
+		Code:             code,
+		TelegramIdentity: telegramIdentityInput(actor),
 	})
 	if err != nil {
 		return Account{}, mapLinkError(err)
@@ -433,11 +416,7 @@ func (a *AccountQuotaAdapter) Status(ctx context.Context, actor Actor) (Account,
 		return a.statusGuest(ctx, actor.TelegramUserID)
 	}
 
-	identity, err := a.store.UpsertTelegramIdentity(ctx, accounts.TelegramIdentityInput{
-		TelegramID: actor.TelegramUserID,
-		ChatID:     actor.ChatID,
-		Language:   accountLanguage(actor.Locale),
-	})
+	identity, err := a.store.UpsertTelegramIdentity(ctx, telegramIdentityInput(actor))
 	if err != nil {
 		return Account{}, Quota{}, fmt.Errorf("telegram: record account identity: %w", err)
 	}
@@ -505,6 +484,15 @@ func mapAccountError(err error) error {
 		return ErrQuotaExceeded
 	}
 	return fmt.Errorf("%w: %v", ErrAccountUnavailable, err)
+}
+
+func telegramIdentityInput(actor Actor) accounts.TelegramIdentityInput {
+	return accounts.TelegramIdentityInput{
+		TelegramID:       actor.TelegramUserID,
+		ChatID:           actor.ChatID,
+		UsernameSnapshot: strings.TrimSpace(actor.Username),
+		Language:         accountLanguage(actor.Locale),
+	}
 }
 
 func mapLinkError(err error) error {

@@ -28,6 +28,9 @@ const (
 
 var urlRegex = regexp.MustCompile(`https?://[^\s<>"']+`)
 
+// linkCodeRegex matches Console-issued one-time codes: DA-XXXXXXXX-XXXXXXXX-XXXXXXXX-XXXXXXXX
+var linkCodeRegex = regexp.MustCompile(`(?i)^DA-[0-9A-F]{8}(?:-[0-9A-F]{8}){3}$`)
+
 // CommandDispatcher routes Telegram messages without exposing shared-core
 // internals to transport code.
 type CommandDispatcher struct {
@@ -86,6 +89,10 @@ func (d *CommandDispatcher) dispatchMessage(ctx context.Context, message Message
 		actor.MessageID = message.MessageID
 		return d.download(ctx, actor, argument, true)
 	default:
+		// Bare paste from Console: accept code without requiring /link prefix.
+		if code := extractLinkCode(message.Text); code != "" {
+			return d.linkAccount(ctx, actor, code)
+		}
 		if url := firstURL(message.Text); url != "" {
 			actor.MessageID = message.MessageID
 			return d.download(ctx, actor, url, false)
@@ -940,7 +947,13 @@ func cleanupArtifact(path string) {
 
 func actorFrom(chatID int64, user User) Actor {
 	// Captions stay hidden until a stored preference or /showdesc opts in.
-	return Actor{TelegramUserID: user.ID, ChatID: chatID, Locale: localeFor(user.LanguageCode), HideQuote: true}
+	return Actor{
+		TelegramUserID: user.ID,
+		ChatID:         chatID,
+		Username:       strings.TrimSpace(user.Username),
+		Locale:         localeFor(user.LanguageCode),
+		HideQuote:      true,
+	}
 }
 
 func parseCommand(text string) (command, argument string) {
@@ -963,6 +976,14 @@ func parseCommand(text string) (command, argument string) {
 
 func firstURL(text string) string {
 	return strings.TrimRight(urlRegex.FindString(text), ".,);]")
+}
+
+func extractLinkCode(text string) string {
+	code := strings.TrimSpace(text)
+	if !linkCodeRegex.MatchString(code) {
+		return ""
+	}
+	return strings.ToUpper(code)
 }
 
 func linkErrorMessage(locale Locale, err error) string {

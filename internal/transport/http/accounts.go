@@ -699,7 +699,12 @@ func (h *webAccountHandler) telegramStatus(w http.ResponseWriter, r *http.Reques
 		h.respondAccountError(r, w, err)
 		return
 	}
-	respondOK(r, w, map[string]any{"linked": true, "username": identity.UsernameSnapshot, "linkedAt": identity.LinkedAt})
+	respondOK(r, w, map[string]any{
+		"linked":     true,
+		"telegramId": identity.TelegramID,
+		"username":   identity.UsernameSnapshot,
+		"linkedAt":   identity.LinkedAt,
+	})
 }
 
 func (h *webAccountHandler) issueTelegramLinkCode(w http.ResponseWriter, r *http.Request) {
