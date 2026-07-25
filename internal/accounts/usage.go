@@ -386,6 +386,8 @@ func (s *Store) ListUsageEvents(ctx context.Context, input ListUsageEventsInput)
 	search := sanitizeActivitySearch(input.Search)
 
 	whereClause, whereArgs := activityWhereClause(search)
+	whereClause, whereArgs = buildActivityFilters(whereClause, whereArgs, input.Channel, input.From, input.To, input.Operation)
+
 	accountIdx := len(whereArgs) + 1
 	if whereClause == "" {
 		whereClause = " WHERE user_id = $" + strconv.Itoa(accountIdx)
@@ -491,6 +493,66 @@ func activityWhereClause(search string) (string, []any) {
 		"outcome ILIKE $1",
 		"COALESCE(response_status::text, '') ILIKE $1",
 	}, " OR ") + ")", args
+}
+
+// buildActivityFilters appends channel, operation, and date-range conditions
+// to an existing WHERE clause. It returns the updated clause and argument slice.
+func buildActivityFilters(whereClause string, whereArgs []any, channel, from, to, operation string) (string, []any) {
+	if channel != "" {
+		idx := len(whereArgs) + 1
+		if whereClause == "" {
+			whereClause = fmt.Sprintf(" WHERE channel = $%d", idx)
+		} else {
+			whereClause += fmt.Sprintf(" AND channel = $%d", idx)
+		}
+		whereArgs = append(whereArgs, channel)
+	}
+	if operation != "" {
+		idx := len(whereArgs) + 1
+		if whereClause == "" {
+			whereClause = fmt.Sprintf(" WHERE operation = $%d", idx)
+		} else {
+			whereClause += fmt.Sprintf(" AND operation = $%d", idx)
+		}
+		whereArgs = append(whereArgs, operation)
+	}
+	if from != "" {
+		idx := len(whereArgs) + 1
+		t, err := time.Parse(time.RFC3339, from)
+		if err != nil {
+			// Try date-only format
+			if t2, err2 := time.Parse("2006-01-02", from); err2 == nil {
+				t = t2
+			} else {
+				return whereClause, whereArgs
+			}
+		}
+		if whereClause == "" {
+			whereClause = fmt.Sprintf(" WHERE occurred_at >= $%d", idx)
+		} else {
+			whereClause += fmt.Sprintf(" AND occurred_at >= $%d", idx)
+		}
+		whereArgs = append(whereArgs, t)
+	}
+	if to != "" {
+		idx := len(whereArgs) + 1
+		t, err := time.Parse(time.RFC3339, to)
+		if err != nil {
+			// Try date-only format; treat end-of-day for "to"
+			if t2, err2 := time.Parse("2006-01-02", to); err2 == nil {
+				t = t2.Add(24*time.Hour - time.Second)
+			} else {
+				return whereClause, whereArgs
+			}
+		}
+		if whereClause == "" {
+			whereClause = fmt.Sprintf(" WHERE occurred_at <= $%d", idx)
+		} else {
+			whereClause += fmt.Sprintf(" AND occurred_at <= $%d", idx)
+		}
+		whereArgs = append(whereArgs, t)
+	}
+	return whereClause, whereArgs
 }
 
 func safeRoute(route *[]byte) string {

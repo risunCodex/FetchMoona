@@ -146,8 +146,9 @@ func (h *mediaHandler) file(w http.ResponseWriter, r *http.Request) {
 }
 
 func respondServiceError(r *http.Request, w http.ResponseWriter, err error) {
+	// Quota exhausted → 429 with structured reset info.
 	if errors.Is(err, accounts.ErrQuotaExceeded) {
-		respondErr(r, w, http.StatusPaymentRequired, "quota_exhausted", "Your daily allowance has been exhausted. Sign in or upgrade for more quota allowance.")
+		respondErr(r, w, http.StatusTooManyRequests, "quota_exhausted", "Your daily allowance has been exhausted. Sign in or upgrade for more quota allowance.")
 		return
 	}
 	var diskErr *engine.DiskSpaceError
@@ -165,6 +166,7 @@ func respondServiceError(r *http.Request, w http.ResponseWriter, err error) {
 		respondErr(r, w, http.StatusInsufficientStorage, "disk_check_failed", "Unable to verify available disk space.")
 		return
 	}
+	// ExtractError typed mapping via errors.As (no strings.Contains).
 	status, code, message := http.StatusInternalServerError, "internal_error", "The media service could not complete this request. Please try again later."
 	var e *downloader.ExtractError
 	if errors.As(err, &e) {
@@ -173,9 +175,9 @@ func respondServiceError(r *http.Request, w http.ResponseWriter, err error) {
 		case downloader.KindBadRequest:
 			status, message = http.StatusBadRequest, "The media URL is invalid. Check it and try again."
 		case downloader.KindUnsupported:
-			status, message = http.StatusUnprocessableEntity, "This media URL is not supported."
+			status, message = http.StatusBadRequest, "This media URL is not supported."
 		case downloader.KindNoMedia:
-			status, message = http.StatusUnprocessableEntity, "No downloadable media was found at this URL."
+			status, message = http.StatusNotFound, "No downloadable media was found at this URL."
 		case downloader.KindAuthRequired:
 			status, message = http.StatusUnauthorized, "This media requires authentication and cannot be downloaded."
 		case downloader.KindTimeout:

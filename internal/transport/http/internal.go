@@ -138,6 +138,15 @@ type ReadinessDeps struct {
 	// universal fallback extractor. When false, missing yt-dlp is degraded.
 	RequireYTDLP bool
 
+	// HMACConfigured reports whether an HMAC shared secret is set.
+	// On loopback the component is always "up" (boot validation already
+	// enforces HMAC_SECRET for non-loopback binds).
+	HMACConfigured bool
+
+	// LoopbackBind indicates the process is listening only on loopback.
+	// When false the HMAC component is required.
+	LoopbackBind bool
+
 	// BotMode indicates whether the Telegram bot runtime is configured.
 	BotMode string
 
@@ -197,11 +206,12 @@ func (h *healthService) readyHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *healthService) buildReadiness(ctx context.Context) ReadinessReport {
-	components := make(map[string]ComponentStatus, 12)
+	components := make(map[string]ComponentStatus, 13)
 
 	h.checkPostgres(ctx, components)
 	h.checkRedis(ctx, components)
 	h.checkStorage(components)
+	h.checkHMAC(components)
 	h.checkExtractors(components)
 	h.checkExecutables(components)
 
@@ -258,6 +268,25 @@ func (h *healthService) checkStorage(components map[string]ComponentStatus) {
 		components["storage"] = ComponentStatus{Status: "down"}
 		return
 	}
+	// Check minimum free disk space when the floor is configured (D8).
+	if h.deps.MinDiskSpaceGB > 0 {
+		checker := engine.DefaultDiskSpaceChecker{}
+		available, err := checker.GetAvailableSpace(h.deps.DownloadDir)
+		if err != nil {
+			h.log.Warn("readiness: storage disk-space check failed", slog.String("dir", h.deps.DownloadDir), slog.String("error", err.Error()))
+			components["storage"] = ComponentStatus{Status: "down"}
+			return
+		}
+		minBytes := engine.GBToBytes(h.deps.MinDiskSpaceGB)
+		if int64(available) < int64(minBytes) {
+			h.log.Warn("readiness: storage disk-space below floor",
+				slog.String("dir", h.deps.DownloadDir),
+				slog.Int64("available_gb", int64(available)/(1024*1024*1024)),
+				slog.Int("required_gb", h.deps.MinDiskSpaceGB))
+			components["storage"] = ComponentStatus{Status: "down"}
+			return
+		}
+	}
 	tmp, err := os.CreateTemp(h.deps.DownloadDir, ".readiness-*")
 	if err != nil {
 		h.log.Warn("readiness: storage writable check failed", slog.String("dir", h.deps.DownloadDir), slog.String("error", err.Error()))
@@ -267,6 +296,22 @@ func (h *healthService) checkStorage(components map[string]ComponentStatus) {
 	tmp.Close()
 	os.Remove(tmp.Name())
 	components["storage"] = ComponentStatus{Status: "up"}
+}
+
+// checkHMAC verifies the HMAC signing secret is configured when required.
+// On loopback the secret is optional (local development); on non-loopback
+// binds boot-time validation already enforces it (D8: hmac_configured
+// must be "up" when accounts are enabled except loopback).
+func (h *healthService) checkHMAC(components map[string]ComponentStatus) {
+	if h.deps.LoopbackBind {
+		components["hmac"] = ComponentStatus{Status: "up"}
+		return
+	}
+	if h.deps.HMACConfigured {
+		components["hmac"] = ComponentStatus{Status: "up"}
+	} else {
+		components["hmac"] = ComponentStatus{Status: "down"}
+	}
 }
 
 func (h *healthService) checkExtractors(components map[string]ComponentStatus) {
@@ -355,6 +400,7 @@ func (h *healthService) legacyHealthHandler(w http.ResponseWriter, r *http.Reque
 type operatorRuntimeStore interface {
 	ListTasks(ctx context.Context, input accounts.ListRuntimeTasksInput) (accounts.RuntimeTaskPage, error)
 	ListEvents(ctx context.Context, input accounts.ListRuntimeEventsInput) (accounts.RuntimeEventPage, error)
+	RuntimeMetrics(ctx context.Context) (accounts.RuntimeMetrics, error)
 }
 
 // operatorRuntimeHandler serves internal operator runtime monitoring endpoints.
@@ -535,49 +581,34 @@ type runtimeMetricsResponse struct {
 }
 
 func (h *operatorRuntimeHandler) metrics(w http.ResponseWriter, r *http.Request) {
-	metrics := runtimeMetricsResponse{
-		TotalTasks:     0,
-		ActiveTasks:    0,
-		CompletedTasks: 0,
-		FailedTasks:    0,
-		RecentFailures: 0,
-		ByChannel:      make(map[string]int),
-		ByOperation:    make(map[string]int),
+	empty := runtimeMetricsResponse{
+		ByChannel:   make(map[string]int),
+		ByOperation: make(map[string]int),
 	}
 
-	// Return real metrics from the canonical runtime projection. Errors surface
-	// as empty metrics rather than fabricated counts.
-	page, err := h.store.ListTasks(r.Context(), accounts.ListRuntimeTasksInput{
-		Page:    1,
-		PerPage: 100,
-	})
+	m, err := h.store.RuntimeMetrics(r.Context())
 	if err != nil {
-		h.log.Error("operator: metrics list tasks failed", slog.String("error", err.Error()))
-		respondOK(r, w, metrics)
+		h.log.Error("operator: runtime metrics failed", slog.String("error", err.Error()))
+		respondOK(r, w, empty)
 		return
 	}
 
-	metrics.TotalTasks = page.Total
-	recentCutoff := time.Now().UTC().Add(-24 * time.Hour)
-	for _, t := range page.Tasks {
-		switch t.Status {
-		case accounts.TaskStatusQueued:
-			metrics.ActiveTasks++ // queued work is active workload
-		case accounts.TaskStatusActive:
-			metrics.ActiveTasks++
-		case accounts.TaskStatusCompleted:
-			metrics.CompletedTasks++
-		case accounts.TaskStatusFailed:
-			metrics.FailedTasks++
-			if t.CreatedAt.After(recentCutoff) {
-				metrics.RecentFailures++
-			}
-		}
-		metrics.ByChannel[string(t.Channel)]++
-		metrics.ByOperation[t.Operation]++
+	resp := runtimeMetricsResponse{
+		TotalTasks:     m.Total,
+		ActiveTasks:    m.Active,
+		CompletedTasks: m.Completed,
+		FailedTasks:    m.Failed,
+		RecentFailures: m.RecentFailures,
+		ByChannel:      m.ByChannel,
+		ByOperation:    m.ByOperation,
 	}
-
-	respondOK(r, w, metrics)
+	if resp.ByChannel == nil {
+		resp.ByChannel = make(map[string]int)
+	}
+	if resp.ByOperation == nil {
+		resp.ByOperation = make(map[string]int)
+	}
+	respondOK(r, w, resp)
 }
 
 // ---- Health ----

@@ -1,0 +1,21 @@
+{
+  "id": "1234567890",
+  "shortcode": "ABC123xyz",
+  "__typename": "GraphVideo",
+  "display_url": "https://instagram.com/p/ABC123xyz/media.jpg",
+  "display_resources": [
+    {"src": "https://instagram.com/p/ABC123xyz/media_640.jpg", "config_width": 640, "config_height": 800},
+    {"src": "https://instagram.com/p/ABC123xyz/media_1080.jpg", "config_width": 1080, "config_height": 1350}
+  ],
+  "video_url": "https://instagram.com/p/ABC123xyz/video.mp4",
+  "is_video": true,
+  "dimensions": {"width": 1080, "height": 1920},
+  "video_view_count": 50000,
+  "edge_media_to_caption": {
+    "edges": [{"node": {"text": "Hello World \ud83c\udf0d"}}]
+  },
+  "edge_media_preview_like": {"count": 1200},
+  "edge_media_to_comment": {"count": 85},
+  "owner": {"username": "test_user", "full_name": "Test User", "id": "100"},
+  "edge_sidecar_to_children": {"edges": null}
+}

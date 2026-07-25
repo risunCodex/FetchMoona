@@ -11,6 +11,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -666,16 +667,55 @@ func (h *webAccountHandler) activity(w http.ResponseWriter, r *http.Request) {
 		respondErr(r, w, http.StatusUnauthorized, "unauthorized", "unauthorized")
 		return
 	}
-	r.ParseForm()
-	var input accounts.ListUsageEventsInput
-	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-		input = accounts.ListUsageEventsInput{
-			UserID:  userID,
-			Page:    1,
-			PerPage: 20,
+
+	input := accounts.ListUsageEventsInput{
+		UserID:  userID,
+		Page:    1,
+		PerPage: 20,
+	}
+	q := r.URL.Query()
+	if v := q.Get("page"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			input.Page = n
+		}
+	}
+	if v := q.Get("perPage"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			input.PerPage = n
+		}
+	}
+	if v := q.Get("channel"); v != "" {
+		input.Channel = v
+	}
+	if v := q.Get("from"); v != "" {
+		input.From = v
+	}
+	if v := q.Get("to"); v != "" {
+		input.To = v
+	}
+	if v := q.Get("operation"); v != "" {
+		input.Operation = v
+	}
+	if v := q.Get("search"); v != "" {
+		input.Search = v
+	}
+	// Body fallback for compatibility with older clients
+	if r.Body != nil && r.Body != http.NoBody {
+		var bodyInput accounts.ListUsageEventsInput
+		if err := json.NewDecoder(r.Body).Decode(&bodyInput); err == nil {
+			if input.Page == 1 && bodyInput.Page > 0 {
+				input.Page = bodyInput.Page
+			}
+			if input.PerPage == 20 && bodyInput.PerPage > 0 {
+				input.PerPage = bodyInput.PerPage
+			}
+			if input.Search == "" && bodyInput.Search != "" {
+				input.Search = bodyInput.Search
+			}
 		}
 	}
 	input.UserID = userID
+
 	page, err := h.store.ListUsageEvents(r.Context(), input)
 	if err != nil {
 		h.respondAccountError(r, w, err)
@@ -748,11 +788,14 @@ func (h *webAccountHandler) unlinkTelegram(w http.ResponseWriter, r *http.Reques
 
 func (h *webAccountHandler) respondAccountError(r *http.Request, w http.ResponseWriter, err error) {
 	switch {
-	case strings.Contains(err.Error(), "not found"):
+	case errors.Is(err, accounts.ErrQuotaExceeded):
+		respondErr(r, w, http.StatusTooManyRequests, "quota_exhausted", "daily quota exceeded")
+	case errors.Is(err, accounts.ErrUserNotFound), errors.Is(err, accounts.ErrTelegramIdentityNotFound),
+		errors.Is(err, accounts.ErrLinkCodeExpired), errors.Is(err, accounts.ErrLinkCodeConsumed),
+		errors.Is(err, accounts.ErrInvalidLinkCode), errors.Is(err, accounts.ErrAPIKeyNotFound):
 		respondErr(r, w, http.StatusNotFound, "not_found", err.Error())
-	case strings.Contains(err.Error(), "quota"):
-		respondErr(r, w, http.StatusTooManyRequests, "quota_exceeded", "daily quota exceeded")
-	case strings.Contains(err.Error(), "suspended") || strings.Contains(err.Error(), "banned"):
+	case errors.Is(err, accounts.ErrUserSuspended), errors.Is(err, accounts.ErrUserBanned),
+		errors.Is(err, accounts.ErrTelegramBanned):
 		respondErr(r, w, http.StatusForbidden, "account_unavailable", "account is not available")
 	default:
 		h.log.Error("account handler error", slog.String("error", err.Error()))

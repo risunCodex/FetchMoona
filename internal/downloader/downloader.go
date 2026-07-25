@@ -3,8 +3,10 @@ package downloader
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"fetchmoona/internal/browser"
@@ -67,6 +69,32 @@ type ExtractRequest struct {
 	Cookie string
 }
 
+// extractFlight wraps a singleflight result that may carry a shared billing
+// token. The singleflight group delivers the same *extractFlight to every
+// concurrent waiter so the synchronized billing runs at most once.
+type extractFlight struct {
+	Result *Result
+	// Bill is non-nil only when the leader produced a billable network result.
+	Bill *extractFlightBill
+}
+
+// extractFlightBill synchronizes exactly one post-extract charge across all
+// concurrent callers that share a singleflight extraction. The sync.Once runs
+// with the leader's principal so waiters never pay.
+type extractFlightBill struct {
+	once      sync.Once
+	principal Principal
+	authorize func(context.Context, Principal, string) error
+	err       error
+}
+
+func (b *extractFlightBill) Charge(ctx context.Context) error {
+	b.once.Do(func() {
+		b.err = b.authorize(ctx, b.principal, "extract")
+	})
+	return b.err
+}
+
 func (s *Service) Extract(ctx context.Context, principal Principal, request ExtractRequest) (*Result, error) {
 	if err := validateRemoteURL(request.URL); err != nil {
 		return nil, err
@@ -76,36 +104,36 @@ func (s *Service) Extract(ctx context.Context, principal Principal, request Extr
 		return nil, Unsupported(request.URL)
 	}
 	platform := extractor.Platform()
+	key := CacheKey(request.URL, request.Cookie)
+	// Cache check runs BEFORE the circuit breaker: a cached entry is
+	// already-resolved metadata for a URL the service has successfully
+	// extracted in the last TTL window. Gating it behind Allow() would
+	// turn any upstream blip into a 502 storm for every cache-hit caller.
+	// We deliberately do NOT RecordSuccess here — circuit success/failure
+	// must reflect real upstream health, not cache availability.
+	if result := s.cachedExtractResult(key, request.URL); result != nil {
+		result.CacheHit = true
+		return result, nil
+	}
 	if err := s.circuit.Allow(platform); err != nil {
 		return nil, Upstream("platform temporarily unavailable", err)
 	}
-	key := CacheKey(request.URL, request.Cookie)
-	if result := s.cachedExtractResult(key, request.URL); result != nil {
-		// A cache hit is already-resolved metadata. Returning it must not
-		// re-contact the source URL or consume an extract quota unit.
-		result.CacheHit = true
-		s.circuit.RecordSuccess(platform)
-		return result, nil
-	}
+
 	resultCh := s.extracts.DoChan(key, func() (any, error) {
 		// Another request may have populated the cache while this request was
 		// waiting to become the single extraction owner.
 		if cached := s.cachedExtractResult(key, request.URL); cached != nil {
 			cached.CacheHit = true
-			s.circuit.RecordSuccess(platform)
-			return cached, nil
+			return &extractFlight{Result: cached}, nil
 		}
 		result, err := s.registry.Extract(ctx, request.URL)
 		if err != nil {
-			s.circuit.RecordFailure(platform)
+			s.recordExtractFailure(platform, err)
 			return nil, err
 		}
 		if result == nil || len(result.Media) == 0 {
-			s.circuit.RecordFailure(platform)
+			s.circuit.RecordFailureKind(platform, KindNoMedia)
 			return nil, NoMedia()
-		}
-		if err := s.authorize(ctx, principal, "extract"); err != nil {
-			return nil, err
 		}
 		s.enrichMedia(ctx, result)
 		s.circuit.RecordSuccess(platform)
@@ -114,8 +142,11 @@ func (s *Service) Extract(ctx context.Context, principal Principal, request Extr
 				s.cache.Set(key, data)
 			}
 		}
-		return result, nil
+		// Return a shared billing token; only the leader's principal is stored.
+		bill := &extractFlightBill{principal: principal, authorize: s.authorize}
+		return &extractFlight{Result: result, Bill: bill}, nil
 	})
+
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -123,8 +154,28 @@ func (s *Service) Extract(ctx context.Context, principal Principal, request Extr
 		if extraction.Err != nil {
 			return nil, extraction.Err
 		}
-		return extraction.Val.(*Result), nil
+		flight := extraction.Val.(*extractFlight)
+		// Cache hits carry no bill; network successes bill exactly once
+		// across all concurrent waiters via the shared extractFlightBill.
+		if flight.Bill != nil {
+			if err := flight.Bill.Charge(ctx); err != nil {
+				return nil, err
+			}
+		}
+		return flight.Result, nil
 	}
+}
+
+// recordExtractFailure applies circuit breaker policy: only upstream/timeout/panic
+// errors count toward opening. Client errors (bad_request, unsupported, no_media)
+// are ignored so that user input cannot disable a platform.
+func (s *Service) recordExtractFailure(platform string, err error) {
+	var ee *ExtractError
+	if errors.As(err, &ee) {
+		s.circuit.RecordFailureKind(platform, ee.Kind)
+		return
+	}
+	s.circuit.RecordFailure(platform)
 }
 
 // DownloadRequest describes an asynchronous media transfer.

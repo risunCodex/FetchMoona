@@ -198,8 +198,11 @@ func New(cfg Config) (*Server, error) {
 		ExtractorCount: int32(registry.Len()),
 		// ffmpeg and yt-dlp are optional at process start so native providers can
 		// still serve traffic, but readiness reports them as degraded when absent.
-		RequireFFmpeg: false,
-		RequireYTDLP:  false,
+		// (D8: ffmpeg/ytdlp → degraded ok)
+		RequireFFmpeg:  false,
+		RequireYTDLP:   false,
+		HMACConfigured: cfg.HMACSecret != "",
+		LoopbackBind:   isLoopbackBind(cfg.Host),
 	}
 	s := &Server{cfg: cfg, log: log, store: store, client: client, pool: cookiePool, engine: eng, service: service, readiness: readiness}
 	var webhook http.Handler
@@ -238,6 +241,10 @@ type storeAccountAccess struct{ store *accounts.Store }
 // Authorize charges only after a downloader operation has completed its
 // validation and extraction work. Telegram owns its separate bot quota path;
 // browser and public API requests share this canonical post-success charge.
+//
+// Authenticated users are billed atomically via ConsumeAndWriteUsage so that
+// the charge and its usage event succeed or fail together. Guest callers use
+// ConsumeGuest.
 func (a storeAccountAccess) Authorize(ctx context.Context, p downloader.Principal, operation string) error {
 	if p.Channel == "telegram" {
 		return nil
@@ -258,11 +265,16 @@ func (a storeAccountAccess) Authorize(ctx context.Context, p downloader.Principa
 		})
 		return err
 	}
-	_, err := a.store.Consume(ctx, accounts.ConsumeInput{
+	_, err := a.store.ConsumeAndWriteUsage(ctx, accounts.ConsumeInput{
+		UserID:    p.AccountID,
+		Channel:   channel,
+		Operation: operation,
+	}, accounts.UsageEvent{
 		UserID:    p.AccountID,
 		Channel:   channel,
 		Operation: operation,
 		Cost:      1,
+		Outcome:   accounts.UsageAllowed,
 	})
 	return err
 }

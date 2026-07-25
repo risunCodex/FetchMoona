@@ -170,6 +170,16 @@ func (r *Registry) Detect(url string) (Extractor, bool) {
 	return nil, false
 }
 
+// shouldContinue reports whether a per-extractor error allows the registry to try
+// the next matching extractor. Parent cancellation always stops; all other failures
+// continue so a later extractor (especially ytdlp) can attempt recovery.
+func shouldContinue(err error, parentCtx context.Context) bool {
+	if parentCtx.Err() != nil {
+		return false
+	}
+	return true
+}
+
 // Extract runs every matching extractor in registration order. Native providers get
 // first choice; a later universal provider can recover valid URLs they cannot parse.
 func (r *Registry) Extract(ctx context.Context, url string) (*Result, error) {
@@ -201,8 +211,7 @@ func (r *Registry) Extract(ctx context.Context, url string) (*Result, error) {
 		if firstErr == nil {
 			firstErr = err
 		}
-		// Parent canceled → stop. Per-extractor timeout must not skip later fallbacks.
-		if ctx.Err() != nil {
+		if !shouldContinue(err, ctx) {
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				return nil, Timeout("extraction timed out")
 			}
@@ -465,8 +474,24 @@ func (cb *CircuitBreaker) RecordSuccess(platform string) {
 	}
 }
 
-// RecordFailure records a failed request to the platform
+// RecordFailure records a failed request to the platform.
+// Callers should prefer RecordFailureKind to avoid counting request/input errors.
 func (cb *CircuitBreaker) RecordFailure(platform string) {
+	cb.recordFailure(platform)
+}
+
+// RecordFailureKind records a failure only when the error kind is a genuine
+// upstream or infrastructure issue. Client-side errors (bad_request,
+// unsupported_platform, no_media) are NOT counted toward opening the circuit.
+func (cb *CircuitBreaker) RecordFailureKind(platform string, kind ErrorKind) {
+	switch kind {
+	case KindBadRequest, KindUnsupported, KindNoMedia:
+		return // user/input errors — do not count
+	}
+	cb.recordFailure(platform)
+}
+
+func (cb *CircuitBreaker) recordFailure(platform string) {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
 

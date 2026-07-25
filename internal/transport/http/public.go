@@ -48,6 +48,11 @@ func newAccountBilling(store accountBillingStore, log *slog.Logger, telemetryPep
 	return &accountBilling{store: store, log: log, telemetryPepper: telemetryPepper}
 }
 
+// PublicIdentity enforces authentication on the public root /v1/* API
+// routes. It requires the X-User-API-Key header to be present and resolve to
+// a valid user-scoped API key. Guest access (no header / IP-hash quota) is
+// NOT permitted on these routes; clients without a key must use the BFF
+// routes under /v1/web/* (Turnstile-gated guest JWT) for unauthenticated flows.
 func (b *accountBilling) PublicIdentity() Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -115,10 +120,17 @@ func (b *accountBilling) bill(operation string, channel accounts.Channel, valid 
 	}
 }
 
+// resolvePublicAPIKey extracts the X-User-API-Key header and resolves it
+// against the account store. It rejects requests with no header, an
+// empty/whitespace header, multiple header values, or an invalid/revoked key
+// with HTTP 401 ("unauthorized"). Guest access is not allowed on public root
+// /v1/* routes; callers without an API key must use the BFF /v1/web/* routes
+// instead.
 func (b *accountBilling) resolvePublicAPIKey(w http.ResponseWriter, r *http.Request) (accountAttribution, bool) {
 	values := r.Header.Values("X-User-API-Key")
 	if len(values) == 0 {
-		return accountAttribution{}, true
+		WriteError(w, http.StatusUnauthorized, "unauthorized", "API key is required for this endpoint", 0)
+		return accountAttribution{}, false
 	}
 	if len(values) != 1 || strings.TrimSpace(values[0]) == "" {
 		WriteError(w, http.StatusUnauthorized, "unauthorized", "invalid or revoked API key", 0)
@@ -164,7 +176,7 @@ type quotaErrorData struct {
 
 func (b *accountBilling) respondGuestConsumeError(w http.ResponseWriter, result accounts.GuestConsumeResult, err error) {
 	if errors.Is(err, accounts.ErrQuotaExceeded) {
-		WriteErrorData(w, http.StatusPaymentRequired, "quota_exhausted", "Your daily allowance has been exhausted. Sign in for more free quota allowance.", quotaErrorData{Plan: result.Plan, Used: result.Used, Limit: result.Limit, ResetAt: result.ResetAt}, 0)
+		WriteErrorData(w, http.StatusTooManyRequests, "quota_exhausted", "Your daily allowance has been exhausted. Sign in for more free quota allowance.", quotaErrorData{Plan: result.Plan, Used: result.Used, Limit: result.Limit, ResetAt: result.ResetAt}, 0)
 		return
 	}
 	b.log.Error("guest quota consumption failed", slog.Any("error", err))
@@ -174,7 +186,7 @@ func (b *accountBilling) respondGuestConsumeError(w http.ResponseWriter, result 
 func (b *accountBilling) respondConsumeError(w http.ResponseWriter, result accounts.ConsumeResult, err error) {
 	switch {
 	case errors.Is(err, accounts.ErrQuotaExceeded):
-		WriteErrorData(w, http.StatusPaymentRequired, "quota_exhausted", "Your daily account allowance has been exhausted. Wait for the UTC reset or upgrade your plan.", quotaErrorData{Plan: result.Plan, Used: result.Used, Limit: result.Limit, ResetAt: result.ResetAt}, 0)
+		WriteErrorData(w, http.StatusTooManyRequests, "quota_exhausted", "Your daily account allowance has been exhausted. Wait for the UTC reset or upgrade your plan.", quotaErrorData{Plan: result.Plan, Used: result.Used, Limit: result.Limit, ResetAt: result.ResetAt}, 0)
 	case errors.Is(err, accounts.ErrUserNotFound), errors.Is(err, accounts.ErrUserSuspended), errors.Is(err, accounts.ErrUserBanned):
 		WriteError(w, http.StatusUnauthorized, "unauthorized", "account is unavailable", 0)
 	default:

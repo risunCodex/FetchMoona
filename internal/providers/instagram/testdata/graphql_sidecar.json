@@ -1,0 +1,43 @@
+{
+  "id": "9876543210",
+  "shortcode": "XYZ789abc",
+  "__typename": "GraphSidecar",
+  "display_url": "https://instagram.com/p/XYZ789abc/thumb.jpg",
+  "display_resources": [
+    {"src": "https://instagram.com/p/XYZ789abc/thumb_640.jpg", "config_width": 640, "config_height": 640}
+  ],
+  "video_url": "",
+  "is_video": false,
+  "dimensions": {"width": 1080, "height": 1080},
+  "video_view_count": 0,
+  "edge_media_to_caption": {
+    "edges": [{"node": {"text": "Carousel post!"}}]
+  },
+  "edge_media_preview_like": {"count": 300},
+  "edge_media_to_comment": {"count": 20},
+  "owner": {"username": "carousel_user", "full_name": "Carousel User", "id": "200"},
+  "edge_sidecar_to_children": {
+    "edges": [
+      {
+        "node": {
+          "__typename": "GraphImage",
+          "display_url": "https://cdn.example/img1.jpg",
+          "display_resources": [{"src": "https://cdn.example/img1.jpg", "config_width": 1080, "config_height": 1080}],
+          "video_url": "",
+          "is_video": false,
+          "dimensions": {"width": 1080, "height": 1080}
+        }
+      },
+      {
+        "node": {
+          "__typename": "GraphVideo",
+          "display_url": "https://cdn.example/vid1.jpg",
+          "display_resources": [{"src": "https://cdn.example/vid1.jpg", "config_width": 1080, "config_height": 1920}],
+          "video_url": "https://cdn.example/vid1.mp4",
+          "is_video": true,
+          "dimensions": {"width": 1080, "height": 1920}
+        }
+      }
+    ]
+  }
+}

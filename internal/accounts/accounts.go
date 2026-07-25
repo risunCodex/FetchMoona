@@ -348,10 +348,14 @@ type UsageEventRecord struct {
 // always required and enforced by the trusted adapter; search and pagination
 // remain server-side only and never widen the result set beyond that user.
 type ListUsageEventsInput struct {
-	UserID  string
-	Page    int
-	PerPage int
-	Search  string
+	UserID    string
+	Page      int
+	PerPage   int
+	Search    string
+	Channel   string
+	From      string
+	To        string
+	Operation string
 }
 
 // UsageEventPage is the safe paginated activity page returned to one user.

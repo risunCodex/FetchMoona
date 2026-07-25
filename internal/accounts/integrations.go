@@ -727,16 +727,20 @@ type RuntimeTaskStore interface {
 	Completed(context.Context, RuntimeTask) error
 	ListTasks(context.Context, ListRuntimeTasksInput) (RuntimeTaskPage, error)
 	ListEvents(context.Context, ListRuntimeEventsInput) (RuntimeEventPage, error)
+	RuntimeMetrics(context.Context) (RuntimeMetrics, error)
 	CleanupRetained(context.Context, time.Time) (int64, error)
 }
 
 // RuntimeMetrics contains safe aggregate metrics for operator monitoring.
 type RuntimeMetrics struct {
-	Active    int `json:"active"`
-	Queued    int `json:"queued"`
-	Completed int `json:"completed"`
-	Failed    int `json:"failed"`
-	Total     int `json:"total"`
+	Active         int            `json:"active"`
+	Queued         int            `json:"queued"`
+	Completed      int            `json:"completed"`
+	Failed         int            `json:"failed"`
+	Total          int            `json:"total"`
+	RecentFailures int            `json:"recentFailures"`
+	ByChannel      map[string]int `json:"byChannel"`
+	ByOperation    map[string]int `json:"byOperation"`
 }
 
 const (
@@ -900,6 +904,65 @@ func (s *Store) ListTasks(ctx context.Context, input ListRuntimeTasksInput) (Run
 		Total:   total,
 		HasMore: (input.Page * input.PerPage) < total,
 	}, nil
+}
+
+// RuntimeMetrics returns aggregate runtime task counts via SQL so the operator
+// dashboard sees correct totals regardless of load. It never samples the first
+// page.
+func (s *Store) RuntimeMetrics(ctx context.Context) (RuntimeMetrics, error) {
+	var m RuntimeMetrics
+
+	row := s.pool.QueryRow(ctx, `
+		SELECT
+			COALESCE(SUM(CASE WHEN status IN ('queued','active') THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'failed' AND created_at > now() - interval '24 hours' THEN 1 ELSE 0 END), 0),
+			COUNT(*)
+		FROM runtime_tasks`)
+	if err := row.Scan(&m.Active, &m.Queued, &m.Completed, &m.Failed, &m.RecentFailures, &m.Total); err != nil {
+		return RuntimeMetrics{}, fmt.Errorf("accounts: runtime metrics: %w", err)
+	}
+
+	m.ByChannel = make(map[string]int)
+	m.ByOperation = make(map[string]int)
+
+	channelRows, err := s.pool.Query(ctx, `SELECT channel, COUNT(*) FROM runtime_tasks GROUP BY channel`)
+	if err != nil {
+		return RuntimeMetrics{}, fmt.Errorf("accounts: runtime metrics by channel: %w", err)
+	}
+	defer channelRows.Close()
+	for channelRows.Next() {
+		var ch string
+		var cnt int
+		if err := channelRows.Scan(&ch, &cnt); err != nil {
+			return RuntimeMetrics{}, fmt.Errorf("accounts: scan runtime metrics channel: %w", err)
+		}
+		m.ByChannel[ch] = cnt
+	}
+	if err := channelRows.Err(); err != nil {
+		return RuntimeMetrics{}, fmt.Errorf("accounts: runtime metrics channel rows: %w", err)
+	}
+
+	opRows, err := s.pool.Query(ctx, `SELECT operation, COUNT(*) FROM runtime_tasks GROUP BY operation`)
+	if err != nil {
+		return RuntimeMetrics{}, fmt.Errorf("accounts: runtime metrics by operation: %w", err)
+	}
+	defer opRows.Close()
+	for opRows.Next() {
+		var op string
+		var cnt int
+		if err := opRows.Scan(&op, &cnt); err != nil {
+			return RuntimeMetrics{}, fmt.Errorf("accounts: scan runtime metrics operation: %w", err)
+		}
+		m.ByOperation[op] = cnt
+	}
+	if err := opRows.Err(); err != nil {
+		return RuntimeMetrics{}, fmt.Errorf("accounts: runtime metrics operation rows: %w", err)
+	}
+
+	return m, nil
 }
 
 // ListEvents returns a paginated, filtered view of runtime events.

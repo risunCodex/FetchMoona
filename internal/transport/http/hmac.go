@@ -6,7 +6,11 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
+	"os"
+
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"io"
 	"log/slog"
 	"net/http"
@@ -28,6 +32,64 @@ const nonceShardCount = 16
 type nonceShard struct {
 	mu   sync.Mutex
 	seen map[string]time.Time
+}
+
+// nonceStoreInterface abstracts the anti-replay nonce check. The default
+// implementation is sharded process-local; production multi-instance deployments
+// SHOULD use RedisNonceStore when REDIS_URL is present.
+type nonceStoreInterface interface {
+	consume(nonce string) bool
+}
+
+// deadNonceStore always rejects. It is installed in production when REDIS_URL
+// is configured but the Redis connection cannot be established, so the HMAC
+// system fails closed rather than silently falling back to a process-local
+// store that would create a multi-instance replay hole.
+type deadNonceStore struct{}
+
+func (deadNonceStore) consume(string) bool { return false }
+
+const redisNoncePrefix = "fetchmoona:hmac:nonce:"
+
+// RedisNonceStore implements anti-replay nonce verification backed by Redis.
+// It uses SET NX EX to atomically test-and-set, which is safe across
+// replicas. On Redis errors it fails closed (returns false = reject).
+type RedisNonceStore struct {
+	client redis.UniversalClient
+	maxAge time.Duration
+}
+
+// NewRedisNonceStore connects to a Redis endpoint and verifies connectivity.
+func NewRedisNonceStore(ctx context.Context, redisURL string, maxAge time.Duration) (*RedisNonceStore, error) {
+	if strings.TrimSpace(redisURL) == "" {
+		return nil, fmt.Errorf("hmac: Redis URL is required for nonce store")
+	}
+	options, err := redis.ParseURL(redisURL)
+	if err != nil {
+		return nil, fmt.Errorf("hmac: parse Redis URL: %w", err)
+	}
+	client := redis.NewClient(options)
+	if err := client.Ping(ctx).Err(); err != nil {
+		_ = client.Close()
+		return nil, fmt.Errorf("hmac: Redis unavailable: %w", err)
+	}
+	return &RedisNonceStore{client: client, maxAge: maxAge}, nil
+}
+
+// consume atomically records the nonce via SET NX EX. Returns false on
+// replay, Redis error, or when the command result is ambiguous.
+func (s *RedisNonceStore) consume(nonce string) bool {
+	key := redisNoncePrefix + nonce
+	ok, err := s.client.SetNX(context.Background(), key, "1", s.maxAge).Result()
+	if err != nil {
+		return false
+	}
+	return ok
+}
+
+// Close releases the Redis connection pool.
+func (s *RedisNonceStore) Close() error {
+	return s.client.Close()
 }
 
 // nonceStore records accepted nonces for one HMAC validity window. It is
@@ -123,45 +185,104 @@ func (ns *nonceStore) purgeAllShards() {
 
 // AuthSystem owns the state needed to authenticate Nuxt-originated ingress.
 type AuthSystem struct {
-	secret []byte
-	maxAge time.Duration
-	log    *slog.Logger
-	nonces *nonceStore
+	secret      []byte
+	maxAge      time.Duration
+	log         *slog.Logger
+	nonces      nonceStoreInterface
+	redisCloser func() error // non-nil when RedisNonceStore is in use
 }
 
 // NewAuthSystem initializes the HMAC verifier and expiry cleanup. Internal
 // routes fail closed when HMAC_SECRET is absent.
+//
+// Nonce store selection:
+//   - REDIS_URL set + Redis reachable → Redis-backed (multi-instance safe).
+//   - REDIS_URL set + Redis unreachable in production → dead store (fail
+//     closed on every request; no silent fallback to process-local).
+//   - REDIS_URL set + Redis unreachable in development → process-local
+//     with a warning.
+//   - REDIS_URL absent → process-local sharded map. Logs a warn in
+//     production because this implies single-instance deployment.
 func newAuthSystem(ctx context.Context, secret string, configuredMaxAge time.Duration, log *slog.Logger) *AuthSystem {
 	maxAge := configuredMaxAge
 	if maxAge <= 0 {
 		maxAge = defaultHMACMaxAge
 	}
+
 	auth := &AuthSystem{
 		secret: []byte(secret),
 		maxAge: maxAge,
 		log:    log,
-		nonces: newNonceStore(nonceStoreCapacity, maxAge),
 	}
 
-	cleanupEvery := maxAge / 2
-	if cleanupEvery <= 0 {
-		cleanupEvery = time.Second
-	}
-	go func() {
-		ticker := time.NewTicker(cleanupEvery)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				auth.nonces.purgeAllShards()
+	isProduction := strings.EqualFold(os.Getenv("APP_ENV"), "production")
+	redisURL := strings.TrimSpace(os.Getenv("REDIS_URL"))
+
+	if redisURL != "" {
+		rs, err := NewRedisNonceStore(ctx, redisURL, maxAge)
+		if err != nil {
+			if isProduction {
+				// Production with configured Redis must fail closed, not
+				// silently fall back to a process-local store that would
+				// create a multi-instance replay hole.
+				log.Error("hmac: Redis nonce store unavailable in production; HMAC nonce verification disabled (all requests will be rejected)",
+					slog.String("error", err.Error()),
+					slog.String("redis_url", redactRedisURL(redisURL)))
+				auth.nonces = deadNonceStore{}
+			} else {
+				log.Warn("hmac: Redis nonce store unavailable, falling back to process-local",
+					slog.String("error", err.Error()))
 			}
+		} else {
+			auth.nonces = rs
+			auth.redisCloser = rs.Close
+			log.Info("hmac: Redis nonce store initialized", slog.String("redis_url", redactRedisURL(redisURL)))
 		}
-	}()
+	}
 
-	log.Info("internal HMAC auth initialized", slog.Bool("hmac_configured", len(auth.secret) > 0), slog.Bool("nonce_replay", true))
+	// If no store assigned yet, use process-local. This path is taken when
+	// REDIS_URL is absent, or when Redis failed in a non-production environment.
+	if auth.nonces == nil {
+		auth.nonces = newNonceStore(nonceStoreCapacity, maxAge)
+
+		cleanupEvery := maxAge / 2
+		if cleanupEvery <= 0 {
+			cleanupEvery = time.Second
+		}
+		go func() {
+			ticker := time.NewTicker(cleanupEvery)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if ns, ok := auth.nonces.(*nonceStore); ok {
+						ns.purgeAllShards()
+					}
+				}
+			}
+		}()
+
+		if isProduction {
+			log.Warn("hmac: process-local nonce store in production (REDIS_URL not set); single-instance deployment assumed")
+		}
+	}
+
+	log.Info("internal HMAC auth initialized",
+		slog.Bool("hmac_configured", len(auth.secret) > 0),
+		slog.Bool("nonce_replay", !isProduction || auth.redisCloser != nil),
+		slog.Bool("nonce_redis", auth.redisCloser != nil),
+	)
 	return auth
+}
+
+// redactRedisURL returns a safe log prefix without credentials.
+func redactRedisURL(raw string) string {
+	if idx := strings.LastIndex(raw, "@"); idx >= 0 && idx < len(raw)-1 {
+		return raw[:strings.Index(raw, "//")+2] + "***@" + raw[idx+1:]
+	}
+	return raw
 }
 
 // InternalHMACAuth authenticates Nuxt-facing web and operator ingress. It
