@@ -43,9 +43,19 @@ func Chain(h http.Handler, mws ...Middleware) http.Handler {
 	return h
 }
 
-// CORS restricts cross-origin access to the configured allowed origin.
-// If no origin is configured, defaults to loopback-only access pattern.
-// In development (no ALLOWED_ORIGIN set), allows all origins for convenience.
+// SecurityHeaders sets defensive HTTP response headers that help
+// mitigate common web attacks. All values are static and safe for API servers.
+func SecurityHeaders() Middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("X-Frame-Options", "DENY")
+			w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
 // CORS restricts cross-origin access to the configured allowed origin(s).
 // ALLOWED_ORIGIN may be a single origin or a comma-separated list (whitespace trimmed).
 // If no origin is configured, defaults to loopback-only access pattern.
@@ -62,6 +72,7 @@ func CORS(allowedOrigin string) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			origin := r.Header.Get("Origin")
+			originMatched := false
 
 			if len(origins) > 0 {
 				// Production: strict origin check against allowed list.
@@ -69,18 +80,25 @@ func CORS(allowedOrigin string) Middleware {
 					if origin == o {
 						w.Header().Set("Access-Control-Allow-Origin", origin)
 						w.Header().Set("Vary", "Origin")
+						originMatched = true
 						break
 					}
 				}
-				// If origin doesn't match, no CORS headers = browser blocks it.
 			} else {
 				// Dev mode: allow all (server is loopback-only anyway).
 				w.Header().Set("Access-Control-Allow-Origin", "*")
+				originMatched = true
 			}
 
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-ID, X-User-API-Key")
 			if r.Method == http.MethodOptions {
+				// Preflight: reject cross-origin requests from disallowed origins
+				// with 403 so attackers can't probe endpoint existence via 204.
+				if !originMatched && origin != "" {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-ID, X-User-API-Key")
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
@@ -374,12 +392,21 @@ func (rl *rateLimiter) cleanup() {
 }
 
 // clientIP extracts the client IP from the HMAC-trusted X-DA-Client-IP header
-// first, falling back to the TCP RemoteAddr for direct local/public requests.
+// first, then the X-Forwarded-For header (standard proxy chain), falling back
+// to the TCP RemoteAddr for direct local/public requests.
 // The X-DA-Client-IP is set by the Nuxt HMAC proxy and is HMAC-verified, so
 // it cannot be forged by external callers.
 func clientIP(r *http.Request) string {
 	if ip := InternalClientIPFromContext(r.Context()); ip != "" {
 		return ip
+	}
+	// Standard proxy chain: X-Forwarded-For is set by Railway, Cloudflare,
+	// or any RFC 7239-compliant reverse proxy. Use the leftmost (original client) IP.
+	if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
+		if i := strings.IndexByte(fwd, ','); i >= 0 {
+			return strings.TrimSpace(fwd[:i])
+		}
+		return strings.TrimSpace(fwd)
 	}
 	if r.RemoteAddr == "" {
 		return "127.0.0.1:0"
@@ -881,7 +908,7 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 		nuxt.Handle("GET /v1/internal/operator/runtime/metrics", InternalOperatorAuth()(TimedHandler(rt.metrics)))
 		nuxt.Handle("GET /v1/internal/operator/runtime/health", InternalOperatorAuth()(TimedHandler(rt.health)))
 	}
-	nuxtHandler := Chain(nuxt, Recover(s.log), RequestID(), Logger(s.log), Compress(), BodyLimit(s.cfg.BodySizeLimitMB), auth.InternalHMACAuth())
+	nuxtHandler := Chain(nuxt, SecurityHeaders(), Recover(s.log), RequestID(), Logger(s.log), Compress(), BodyLimit(s.cfg.BodySizeLimitMB), auth.InternalHMACAuth())
 	root := http.NewServeMux()
 	root.HandleFunc("GET /health", health.legacyHealthHandler)
 	root.HandleFunc("GET /health/live", health.liveHandler)
@@ -898,7 +925,7 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 	root.HandleFunc("GET /v1/cookies", internalOnly(TimedHandler(cookies.list)))
 	root.HandleFunc("DELETE /v1/cookies/{id}", internalOnly(TimedHandler(cookies.remove)))
 	registerPprof(root, s.log)
-	rootHandler := Chain(root, Recover(s.log), RequestID(), Logger(s.log), Compress(), CORS(s.cfg.AllowedOrigin), RateLimit(ctx, s.cfg.RateLimitRPM), BodyLimit(s.cfg.BodySizeLimitMB))
+	rootHandler := Chain(root, SecurityHeaders(), Recover(s.log), RequestID(), Logger(s.log), Compress(), CORS(s.cfg.AllowedOrigin), RateLimit(ctx, s.cfg.RateLimitRPM), BodyLimit(s.cfg.BodySizeLimitMB))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/webhook/telegram" && r.Method == http.MethodPost:
