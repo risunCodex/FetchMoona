@@ -171,12 +171,29 @@ func (r *Registry) Detect(url string) (Extractor, bool) {
 }
 
 // shouldContinue reports whether a per-extractor error allows the registry to try
-// the next matching extractor. Parent cancellation always stops; all other failures
-// continue so a later extractor (especially ytdlp) can attempt recovery.
+// the next matching extractor. Parent cancellation always stops. Only
+// deterministic input/format errors (bad_request, unsupported) are terminal;
+// no_media/auth_required/upstream/timeout are recoverable by a later extractor
+// (yt-dlp may resolve content a native parser missed).
 func shouldContinue(err error, parentCtx context.Context) bool {
 	if parentCtx.Err() != nil {
 		return false
 	}
+	var ee *ExtractError
+	if errors.As(err, &ee) {
+		switch ee.Kind {
+		case KindBadRequest, KindUnsupported:
+			// Deterministic input/format errors are terminal — user input must
+			// not trigger an expensive yt-dlp fallback.
+			return false
+		default:
+			// no_media, auth_required, upstream, and timeout are recoverable:
+			// a native parser may "miss" content that yt-dlp can still resolve.
+			return true
+		}
+	}
+	// Unknown/unwrapped errors are treated as recoverable so a later extractor
+	// can attempt recovery (e.g. a panic or unexpected provider failure).
 	return true
 }
 

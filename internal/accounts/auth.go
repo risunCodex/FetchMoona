@@ -215,7 +215,7 @@ func (s *Store) AuthenticateOAuth(ctx context.Context, input OAuthIdentityInput)
 	linkedIdentity := true
 	user, err := scanUser(tx.QueryRow(ctx, `
 		SELECT u.id, u.email, u.username, u.password_hash, u.role, u.plan, u.daily_quota_limit,
-		       u.status, u.created_at, u.updated_at
+		       u.status, u.session_version, u.security_changed_at, u.created_at, u.updated_at
 		FROM user_oauth_identities identity
 		JOIN users u ON u.id = identity.user_id
 		WHERE identity.provider = $1 AND identity.subject = $2`, input.Provider, input.Subject))
@@ -223,7 +223,7 @@ func (s *Store) AuthenticateOAuth(ctx context.Context, input OAuthIdentityInput)
 		linkedIdentity = false
 		user, err = scanUser(tx.QueryRow(ctx, `
 			SELECT id, email, username, password_hash, role, plan, daily_quota_limit,
-			       status, created_at, updated_at
+			       status, session_version, security_changed_at, created_at, updated_at
 			FROM users WHERE LOWER(email) = LOWER($1)`, input.Email))
 		if err == nil && !input.LinkExisting {
 			return User{}, ErrOAuthLinkConsentRequired
@@ -254,7 +254,7 @@ func (s *Store) AuthenticateOAuth(ctx context.Context, input OAuthIdentityInput)
 			INSERT INTO users (email, username, password_hash, role, plan, daily_quota_limit)
 			VALUES ($1, $2, $3, $4, $5, $6)
 			RETURNING id, email, username, password_hash, role, plan, daily_quota_limit,
-			          status, created_at, updated_at`, input.Email, username, passwordHash, role, plan, DefaultQuota(plan)))
+				          status, session_version, security_changed_at, created_at, updated_at`, input.Email, username, passwordHash, role, plan, DefaultQuota(plan)))
 	}
 	if err != nil {
 		return User{}, fmt.Errorf("accounts: resolve OAuth user: %w", err)
@@ -273,6 +273,33 @@ func (s *Store) AuthenticateOAuth(ctx context.Context, input OAuthIdentityInput)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return User{}, fmt.Errorf("accounts: commit OAuth authentication: %w", err)
+	}
+	return user, nil
+}
+
+// VerifyOAuthIdentity confirms that a provider identity is already linked to
+// the authenticated account. It never creates or links identities.
+func (s *Store) VerifyOAuthIdentity(ctx context.Context, userID string, input OAuthIdentityInput) (User, error) {
+	input.Provider = strings.ToLower(strings.TrimSpace(input.Provider))
+	input.Subject = strings.TrimSpace(input.Subject)
+	input.Email = strings.ToLower(strings.TrimSpace(input.Email))
+	if userID == "" || input.Provider != "google" || input.Subject == "" || len(input.Subject) > 255 || !ValidateEmail(input.Email) {
+		return User{}, ErrInvalidOAuthIdentity
+	}
+	user, err := scanUser(s.pool.QueryRow(ctx, `
+		SELECT u.id, u.email, u.username, u.password_hash, u.role, u.plan, u.daily_quota_limit,
+		       u.status, u.session_version, u.security_changed_at, u.created_at, u.updated_at
+		FROM user_oauth_identities identity
+		JOIN users u ON u.id = identity.user_id
+		WHERE identity.provider = $1 AND identity.subject = $2 AND identity.user_id = $3`, input.Provider, input.Subject, userID))
+	if err == pgx.ErrNoRows {
+		return User{}, ErrInvalidOAuthIdentity
+	}
+	if err != nil {
+		return User{}, fmt.Errorf("accounts: verify OAuth identity: %w", err)
+	}
+	if user.Status != UserActive {
+		return User{}, userStatusError(user.Status)
 	}
 	return user, nil
 }
@@ -351,7 +378,7 @@ func (s *Store) ListUsers(ctx context.Context, input ListUsersInput) (UserPage, 
 	}
 	args = append(args, perPage, (page-1)*perPage)
 	rows, err := s.pool.Query(ctx, `SELECT id, email, username, password_hash, role, plan, daily_quota_limit, status,
-		created_at, updated_at FROM users`+where+fmt.Sprintf(" ORDER BY created_at DESC LIMIT $%d OFFSET $%d", len(args)-1, len(args)), args...)
+		session_version, security_changed_at, created_at, updated_at FROM users`+where+fmt.Sprintf(" ORDER BY created_at DESC LIMIT $%d OFFSET $%d", len(args)-1, len(args)), args...)
 	if err != nil {
 		return UserPage{}, fmt.Errorf("accounts: list operator users: %w", err)
 	}
@@ -393,7 +420,13 @@ func (s *Store) SetUserPlan(ctx context.Context, userID string, plan Plan, audit
 	if current == plan {
 		return ErrUserPlanUnchanged
 	}
-	if _, err := tx.Exec(ctx, `UPDATE users SET plan = $2, daily_quota_limit = $3 WHERE id = $1`, userID, plan, DefaultQuota(plan)); err != nil {
+	if _, err := tx.Exec(ctx, `
+		UPDATE users
+		SET plan = $2,
+			daily_quota_limit = $3,
+			session_version = session_version + 1,
+			security_changed_at = now()
+		WHERE id = $1`, userID, plan, DefaultQuota(plan)); err != nil {
 		return fmt.Errorf("accounts: update user plan: %w", err)
 	}
 	audit.Action = "user.plan.set"

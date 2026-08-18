@@ -54,6 +54,13 @@ type Task struct {
 	Error       string    `json:"error,omitempty"`
 	CreatedAt   time.Time `json:"created_at"`
 	CompletedAt time.Time `json:"completed_at,omitempty"`
+	// Owner is a privacy-safe principal fingerprint bound to the task at
+	// creation. It is derived from the trusted account/channel/API/guest
+	// identity and never contains raw credentials, emails, or URLs.
+	Owner string `json:"-"`
+	// InstanceID identifies the engine instance that owns this task. It is
+	// used to reject cross-instance capability reuse and stale lookups.
+	InstanceID string `json:"-"`
 }
 
 // Config tunes the behaviour of the download engine.
@@ -140,11 +147,36 @@ type trackerEntry struct {
 type ProgressTracker struct {
 	mu      sync.RWMutex
 	entries map[string]*trackerEntry
+	hub     *TaskSubscriberHub
 }
 
 // NewTracker creates an empty progress tracker.
 func NewTracker() *ProgressTracker {
-	return &ProgressTracker{entries: make(map[string]*trackerEntry)}
+	return &ProgressTracker{entries: make(map[string]*trackerEntry), hub: NewSubscriberHub()}
+}
+
+// Subscribe returns a task-scoped subscription seeded with the current state.
+// Callers use it to observe progress and terminal delivery without polling.
+func (t *ProgressTracker) Subscribe(id string) (*TaskSubscription, error) {
+	task, ok := t.GetTask(id)
+	if !ok {
+		return nil, fmt.Errorf("tracker: task not found: %s", id)
+	}
+	return t.hub.Subscribe(id, task)
+}
+
+// Unsubscribe drops every subscriber for a task.
+func (t *ProgressTracker) Unsubscribe(id string) {
+	t.hub.Unsubscribe(id)
+}
+
+// publish emits the current snapshot to all subscribers of id.
+func (t *ProgressTracker) publish(id string) {
+	task, ok := t.GetTask(id)
+	if !ok {
+		return
+	}
+	t.hub.Publish(id, task)
 }
 
 // Register adds a new task to the tracker.
@@ -199,6 +231,8 @@ func (t *ProgressTracker) Update(id string, downloaded int64, chunksDone int) {
 	e.lastBytes.Store(downloaded)
 	e.lastTime = now
 	e.mu.Unlock()
+
+	t.publish(id)
 }
 
 // SetTotal records the total size and chunk count once known.
@@ -209,6 +243,7 @@ func (t *ProgressTracker) SetTotal(id string, total int64, chunksTotal int) {
 	if ok {
 		e.task.TotalSize = total
 		e.task.ChunksTotal = chunksTotal
+		t.publish(id)
 	}
 }
 
@@ -220,6 +255,7 @@ func (t *ProgressTracker) SetStatus(id string, status Status) {
 	if ok {
 		e.status.Store(statusToInt(status))
 		e.task.Status = status
+		t.publish(id)
 	}
 }
 
@@ -265,6 +301,7 @@ func (t *ProgressTracker) finish(id string, status Status, outputPath, errMsg st
 	if errMsg != "" {
 		e.task.Error = errMsg
 	}
+	t.publish(id)
 }
 
 // GetTask returns a copy of a task's current state.
@@ -321,7 +358,8 @@ func (t *ProgressTracker) Stats() DownloadStats {
 	return s
 }
 
-// EvictExpired removes terminal tasks older than ttl. Returns the count evicted.
+// EvictExpired removes terminal tasks older than ttl and closes their
+// subscribers. Returns the count evicted.
 func (t *ProgressTracker) EvictExpired(ttl time.Duration) int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -333,6 +371,11 @@ func (t *ProgressTracker) EvictExpired(ttl time.Duration) int {
 		if status.IsTerminal() && !e.task.CompletedAt.IsZero() && e.task.CompletedAt.Before(cutoff) {
 			delete(t.entries, id)
 			evicted++
+		}
+	}
+	if evicted > 0 {
+		for id := range t.entries {
+			t.hub.Unsubscribe(id)
 		}
 	}
 	return evicted
@@ -370,6 +413,11 @@ func (t *ProgressTracker) EvictOverflow(max int) int {
 		}
 		delete(t.entries, r.id)
 		evicted++
+	}
+	if evicted > 0 {
+		for id := range t.entries {
+			t.hub.Unsubscribe(id)
+		}
 	}
 	return evicted
 }
@@ -710,6 +758,11 @@ type Engine struct {
 
 	// Disk quota settings
 	minDiskSpaceGB int
+
+	// instanceID is a per-process random identifier bound to every task
+	// created by this engine. It is used to reject cross-instance capability
+	// reuse and stale lookups after a restart.
+	instanceID string
 }
 
 // NewEngine creates a download engine with the given client and base config.
@@ -738,8 +791,12 @@ func NewEngine(client *browser.Client, cfg Config, artifactRoot string) *Engine 
 		minDiskSpaceGB: cfg.MinDiskSpaceGB,
 		diskChecker:    &DefaultDiskSpaceChecker{},
 		artifactRoot:   artifactRoot,
+		instanceID:     uuid.NewString(),
 	}
 }
+
+// InstanceID returns the engine instance identifier bound to every task.
+func (e *Engine) InstanceID() string { return e.instanceID }
 
 // Tracker exposes the progress tracker for eviction.
 func (e *Engine) Tracker() *ProgressTracker { return e.tracker }
@@ -863,8 +920,9 @@ func (e *Engine) checkDiskSpace(minGB int) error {
 }
 
 // Start begins an async download and returns its task ID immediately.
-// clientIP is used for per-IP concurrent limiting.
-func (e *Engine) Start(ctx context.Context, url string, override Config, clientIP string) (string, error) {
+// clientIP is used for per-IP concurrent limiting. owner is a privacy-safe
+// principal fingerprint bound to the task; it is never serialized to clients.
+func (e *Engine) Start(ctx context.Context, url string, override Config, clientIP, owner string) (string, error) {
 	cfg := e.mergeConfig(override)
 
 	// Check per-IP limit BEFORE registering task or acquiring slots
@@ -896,10 +954,12 @@ func (e *Engine) Start(ctx context.Context, url string, override Config, clientI
 
 	id := uuid.New().String()
 	task := Task{
-		ID:        id,
-		URL:       url,
-		Status:    StatusQueued,
-		CreatedAt: time.Now(),
+		ID:         id,
+		URL:        url,
+		Status:     StatusQueued,
+		CreatedAt:  time.Now(),
+		Owner:      owner,
+		InstanceID: e.instanceID,
 	}
 	e.tracker.Register(task)
 
@@ -1345,6 +1405,9 @@ func (e *Engine) runSingle(ctx context.Context, id, url, output string, size int
 // runChunked downloads concurrent byte ranges, then assembles them.
 func (e *Engine) runChunked(ctx context.Context, id, url, output string, size int64, cfg Config) error {
 	chunks := planChunks(size, cfg.ChunkSize)
+	if err := validateChunkPlan(chunks, size); err != nil {
+		return err
+	}
 	e.tracker.SetTotal(id, size, len(chunks))
 	e.tracker.SetStatus(id, StatusDownloading)
 
@@ -1469,8 +1532,14 @@ func (e *Engine) resolveOutput(url string, cfg Config) (string, error) {
 	return output, nil
 }
 
-// planChunks splits a total size into contiguous byte ranges.
+// planChunks splits a total size into contiguous, non-overlapping byte ranges.
 func planChunks(size, chunkSize int64) []ChunkInfo {
+	if size < 0 {
+		size = 0
+	}
+	if chunkSize <= 0 {
+		chunkSize = 2 * 1024 * 1024
+	}
 	var chunks []ChunkInfo
 	idx := 0
 	for start := int64(0); start < size; start += chunkSize {
@@ -1482,6 +1551,30 @@ func planChunks(size, chunkSize int64) []ChunkInfo {
 		idx++
 	}
 	return chunks
+}
+
+// validateChunkPlan asserts chunks are non-overlapping, within range, and
+// contiguous with monotonic indices. It returns an error if any invariant is
+// violated so a malformed upstream range response cannot corrupt assembly.
+func validateChunkPlan(chunks []ChunkInfo, size int64) error {
+	for i, c := range chunks {
+		if c.Start < 0 || c.End < c.Start {
+			return fmt.Errorf("transfer: chunk %d invalid range [%d..%d]", i, c.Start, c.End)
+		}
+		if c.End >= size {
+			return fmt.Errorf("transfer: chunk %d end %d exceeds size %d", i, c.End, size)
+		}
+		if c.Index != i {
+			return fmt.Errorf("transfer: chunk %d has index %d, want %d", i, c.Index, i)
+		}
+		if i > 0 {
+			prev := chunks[i-1]
+			if c.Start <= prev.End {
+				return fmt.Errorf("transfer: chunk %d overlaps previous range", i)
+			}
+		}
+	}
+	return nil
 }
 
 // filenameFromURL derives a filename from a URL path, defaulting to "download".

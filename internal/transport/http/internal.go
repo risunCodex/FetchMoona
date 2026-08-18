@@ -37,12 +37,14 @@ type cookieRequest struct {
 // add handles POST /v1/cookies.
 func (h *cookieHandler) add(w http.ResponseWriter, r *http.Request) {
 	var req cookieRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondErr(r, w, http.StatusBadRequest, "bad_request", "invalid JSON body")
+	if decoded, derr := DecodeJSONBody[cookieRequest](w, r); derr != nil {
+		respondDomainErr(r, w, derr)
 		return
+	} else {
+		req = decoded
 	}
 	if req.Domain == "" || req.Cookies == "" {
-		respondErr(r, w, http.StatusBadRequest, "bad_request", "domain and cookies are required")
+		respondDomainErr(r, w, NewDomainError(ErrorCodeInvalidField, http.StatusBadRequest, "domain and cookies are required", nil, 0))
 		return
 	}
 
@@ -138,9 +140,9 @@ type ReadinessDeps struct {
 	// universal fallback extractor. When false, missing yt-dlp is degraded.
 	RequireYTDLP bool
 
-	// HMACConfigured reports whether an HMAC shared secret is set.
+	// HMACConfigured reports whether a valid HMAC keyring is configured.
 	// On loopback the component is always "up" (boot validation already
-	// enforces HMAC_SECRET for non-loopback binds).
+	// enforces the HMAC keyring for non-loopback binds).
 	HMACConfigured bool
 
 	// LoopbackBind indicates the process is listening only on loopback.
@@ -298,8 +300,8 @@ func (h *healthService) checkStorage(components map[string]ComponentStatus) {
 	components["storage"] = ComponentStatus{Status: "up"}
 }
 
-// checkHMAC verifies the HMAC signing secret is configured when required.
-// On loopback the secret is optional (local development); on non-loopback
+// checkHMAC verifies the HMAC signing keyring is configured when required.
+// On loopback the keyring is optional (local development); on non-loopback
 // binds boot-time validation already enforces it (D8: hmac_configured
 // must be "up" when accounts are enabled except loopback).
 func (h *healthService) checkHMAC(components map[string]ComponentStatus) {
@@ -761,11 +763,17 @@ func (h *operatorUsersHandler) setPlan(w http.ResponseWriter, r *http.Request) {
 		Plan   accounts.Plan `json:"plan"`
 		Reason string        `json:"reason"`
 	}
-	if json.NewDecoder(r.Body).Decode(&input) != nil {
-		respondErr(r, w, http.StatusBadRequest, "invalid_request", "invalid request body")
+	if decoded, derr := DecodeJSONBody[struct {
+		Plan   accounts.Plan `json:"plan"`
+		Reason string        `json:"reason"`
+	}](w, r); derr != nil {
+		respondDomainErr(r, w, derr)
 		return
+	} else {
+		input = decoded
 	}
-	err := h.store.SetUserPlan(r.Context(), r.PathValue("id"), input.Plan, accounts.AuditEvent{ActorUserID: InternalAccountIDFromContext(r.Context()), ActorKind: "user", Reason: input.Reason})
+	actor, _ := InternalOperatorActorFromContext(r.Context())
+	err := h.store.SetUserPlan(r.Context(), r.PathValue("id"), input.Plan, accounts.AuditEvent{ActorUserID: actor.UserID, ActorKind: "user", Reason: input.Reason})
 	if err != nil && !errors.Is(err, accounts.ErrUserPlanUnchanged) {
 		h.respondError(r, w, err)
 		return
@@ -778,11 +786,17 @@ func (h *operatorUsersHandler) setStatus(w http.ResponseWriter, r *http.Request)
 		Status accounts.UserStatus `json:"status"`
 		Reason string              `json:"reason"`
 	}
-	if json.NewDecoder(r.Body).Decode(&input) != nil {
-		respondErr(r, w, http.StatusBadRequest, "invalid_request", "invalid request body")
+	if decoded, derr := DecodeJSONBody[struct {
+		Status accounts.UserStatus `json:"status"`
+		Reason string              `json:"reason"`
+	}](w, r); derr != nil {
+		respondDomainErr(r, w, derr)
 		return
+	} else {
+		input = decoded
 	}
-	err := h.store.SetUserStatus(r.Context(), r.PathValue("id"), input.Status, accounts.AuditEvent{ActorUserID: InternalAccountIDFromContext(r.Context()), ActorKind: "user", TargetUserID: r.PathValue("id"), Reason: input.Reason})
+	actor, _ := InternalOperatorActorFromContext(r.Context())
+	err := h.store.SetUserStatus(r.Context(), r.PathValue("id"), input.Status, accounts.AuditEvent{ActorUserID: actor.UserID, ActorKind: "user", TargetUserID: r.PathValue("id"), Reason: input.Reason})
 	if err != nil && !errors.Is(err, accounts.ErrUserStatusUnchanged) {
 		h.respondError(r, w, err)
 		return
@@ -840,7 +854,7 @@ func GenerateOpenAPISpec() map[string]any {
 		"/health", "/health/live", "/health/ready", "/v1/openapi.json",
 		"/v1/extract", "/v1/download", "/v1/download/{id}", "/v1/download/{id}/file", "/v1/merge", "/v1/convert",
 		"/v1/web/extract", "/v1/web/download", "/v1/web/download/{id}", "/v1/web/download/{id}/file", "/v1/web/merge", "/v1/web/convert",
-		"/v1/web/auth/config", "/v1/web/auth/register", "/v1/web/auth/login", "/v1/web/auth/oauth", "/v1/web/auth/me", "/v1/web/auth/profile", "/v1/web/auth/password", "/v1/web/auth/verify-password",
+		"/v1/web/auth/config", "/v1/web/auth/register", "/v1/web/auth/login", "/v1/web/auth/oauth", "/v1/web/auth/google/reauth", "/v1/web/auth/me", "/v1/web/auth/profile", "/v1/web/auth/password", "/v1/web/auth/verify-password",
 		"/v1/web/account/usage", "/v1/web/account/activity", "/v1/web/account/telegram", "/v1/web/account/telegram/link-code", "/v1/web/account/telegram/link",
 		"/v1/web/account/keys", "/v1/web/account/keys/{id}", "/v1/web/account/keys/{id}/rotate",
 		"/v1/internal/operator/users", "/v1/internal/operator/users/{id}", "/v1/internal/operator/users/{id}/activity", "/v1/internal/operator/users/{id}/plan", "/v1/internal/operator/users/{id}/status",

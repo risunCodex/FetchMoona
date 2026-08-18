@@ -303,9 +303,11 @@ func (h *accountKeysHandler) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request accountCreateKeyRequest
-	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-		respondErr(r, w, http.StatusBadRequest, "bad_request", "invalid JSON body")
+	if decoded, derr := DecodeJSONBody[accountCreateKeyRequest](w, r); derr != nil {
+		respondDomainErr(r, w, derr)
 		return
+	} else {
+		request = decoded
 	}
 	created, err := h.store.CreateAPIKey(r.Context(), accounts.CreateAPIKeyInput{UserID: userID, Name: request.Name, ActorUserID: userID})
 	if err != nil {
@@ -325,9 +327,13 @@ func (h *accountKeysHandler) rotate(w http.ResponseWriter, r *http.Request) {
 		Name string `json:"name"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
-		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-			respondErr(r, w, http.StatusBadRequest, "bad_request", "invalid JSON body")
+		if decoded, derr := DecodeJSONBody[struct {
+			Name string `json:"name"`
+		}](w, r); derr != nil {
+			respondDomainErr(r, w, derr)
 			return
+		} else {
+			request = decoded
 		}
 	}
 	created, err := h.store.RotateAPIKey(r.Context(), accounts.RotateAPIKeyInput{KeyID: r.PathValue("id"), UserID: userID, Name: request.Name, ActorUserID: userID})

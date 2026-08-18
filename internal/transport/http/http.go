@@ -6,11 +6,11 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fetchmoona/internal/accounts"
 	"fetchmoona/internal/browser"
 	"fetchmoona/internal/downloader"
 	"fmt"
-	"github.com/google/uuid"
 	"io"
 	"log/slog"
 	"net"
@@ -20,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 type ctxKey string
@@ -30,7 +32,14 @@ const userIDKey ctxKey = "user_id"
 const internalChannelKey ctxKey = "internal_channel"
 const internalAccountIDKey ctxKey = "internal_account_id"
 const internalOperatorRoleKey ctxKey = "internal_operator_role"
+const internalOperatorActorKey ctxKey = "internal_operator_actor"
 const internalClientIPKey ctxKey = "internal_client_ip"
+const trustedWebContextKey ctxKey = "trusted_web_context"
+
+func trustedWebContextFromRequest(ctx context.Context) (trustedWebContext, bool) {
+	value, ok := ctx.Value(trustedWebContextKey).(trustedWebContext)
+	return value, ok
+}
 
 // Middleware wraps an http.Handler with extra behaviour.
 type Middleware func(http.Handler) http.Handler
@@ -475,23 +484,71 @@ func InternalClientIPFromContext(ctx context.Context) string {
 	return ip
 }
 
-// InternalOperatorAuth is a middleware that gates internal operator routes.
-// It requires that the request has passed InternalHMACAuth AND carries a
-// verified operator role from the HMAC-signed context. A public API key or
-// browser-provided role header is never sufficient.
-func InternalOperatorAuth() Middleware {
+// InternalOperatorActor is the current repository-authorized operator identity.
+// It deliberately excludes credentials and other account data that downstream
+// operator handlers do not need.
+type InternalOperatorActor struct {
+	UserID string
+	Role   accounts.UserRole
+}
+
+// InternalOperatorActorFromContext returns the current operator established by
+// InternalOperatorAuth. The signed ingress claims alone never populate it.
+func InternalOperatorActorFromContext(ctx context.Context) (InternalOperatorActor, bool) {
+	actor, ok := ctx.Value(internalOperatorActorKey).(InternalOperatorActor)
+	return actor, ok
+}
+
+type operatorAuthorityStore interface {
+	GetUser(context.Context, string) (accounts.User, error)
+}
+
+// InternalOperatorAuth gates internal operator routes against current account
+// state. It requires HMAC-verified web claims, then reloads the signed account
+// and requires an active moderator/admin whose current role exactly matches the
+// signed role. Public API keys and stale elevated claims are never sufficient.
+func InternalOperatorAuth(store operatorAuthorityStore, log *slog.Logger) Middleware {
+	if log == nil {
+		log = slog.Default()
+	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if InternalChannelFromContext(r.Context()) != "web" {
 				WriteError(w, http.StatusUnauthorized, "unauthorized", "unauthorized", 0)
 				return
 			}
-			role := InternalOperatorRoleFromContext(r.Context())
-			if role != "moderator" && role != "admin" {
-				WriteError(w, http.StatusForbidden, "forbidden", "operator role required", 0)
+			accountID := InternalAccountIDFromContext(r.Context())
+			if accountID == "" {
+				WriteError(w, http.StatusUnauthorized, "unauthorized", "unauthorized", 0)
 				return
 			}
-			next.ServeHTTP(w, r)
+			signedRole := accounts.UserRole(InternalOperatorRoleFromContext(r.Context()))
+			if signedRole != accounts.UserRoleModerator && signedRole != accounts.UserRoleAdmin {
+				WriteError(w, http.StatusForbidden, "forbidden", "operator authority required", 0)
+				return
+			}
+			if store == nil {
+				log.Warn("operator authority unavailable", slog.String("request_id", RequestIDFrom(r.Context())), slog.String("category", "store_unconfigured"))
+				WriteError(w, http.StatusServiceUnavailable, "service_unavailable", "operator authority unavailable", 0)
+				return
+			}
+			user, err := store.GetUser(r.Context(), accountID)
+			if err != nil {
+				if errors.Is(err, accounts.ErrUserNotFound) || errors.Is(err, accounts.ErrInvalidUserID) || errors.Is(err, accounts.ErrUserSuspended) || errors.Is(err, accounts.ErrUserBanned) {
+					WriteError(w, http.StatusForbidden, "forbidden", "operator authority required", 0)
+					return
+				}
+				log.Warn("operator authority unavailable", slog.String("request_id", RequestIDFrom(r.Context())), slog.String("category", "store_lookup"))
+				WriteError(w, http.StatusServiceUnavailable, "service_unavailable", "operator authority unavailable", 0)
+				return
+			}
+			if user.ID != accountID || user.Status != accounts.UserActive || (user.Role != accounts.UserRoleModerator && user.Role != accounts.UserRoleAdmin) || user.Role != signedRole {
+				WriteError(w, http.StatusForbidden, "forbidden", "operator authority required", 0)
+				return
+			}
+			actor := InternalOperatorActor{UserID: user.ID, Role: user.Role}
+			ctx := context.WithValue(r.Context(), internalOperatorActorKey, actor)
+			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
 }
@@ -826,7 +883,8 @@ func respondErr(r *http.Request, w http.ResponseWriter, status int, code, messag
 // Config contains only HTTP transport policy; dependency construction remains with server.
 type Config struct {
 	AllowedOrigin        string
-	HMACSecret           string
+	HMACKeyring          map[string][]byte
+	HMACActiveKID        string
 	HMACMaxAge           time.Duration
 	TelemetryPepper      string
 	RateLimitRPM         int
@@ -861,12 +919,13 @@ func New(cfg Config, log *slog.Logger, service *downloader.Service, store accoun
 }
 func (s *Server) Handler(ctx context.Context) http.Handler {
 	media := &mediaHandler{service: s.service}
-	auth := newAuthSystem(ctx, s.cfg.HMACSecret, s.cfg.HMACMaxAge, s.log)
+	auth := newAuthSystem(ctx, s.cfg.HMACKeyring, s.cfg.HMACActiveKID, s.cfg.HMACMaxAge, s.log)
 	webAuth := newWebAuthHandler(s.store, s.log)
 	account := newWebAccountHandler(s.store, s.log)
 	keys := newAccountKeysHandler(s.store, s.log)
 	billing := newAccountBilling(s.store, s.log, s.cfg.TelemetryPepper)
 	users := newOperatorUsersHandler(s.store, s.log)
+	operatorAuth := InternalOperatorAuth(s.store, s.log)
 	cookies := newCookieHandler(s.pool, s.log)
 	health := newHealthService(s.version, nil, s.readiness, s.log)
 	nuxt := http.NewServeMux()
@@ -875,12 +934,14 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 	nuxt.Handle("GET /v1/web/download/{id}", TimedHandler(media.status))
 	nuxt.Handle("DELETE /v1/web/download/{id}", TimedHandler(media.cancel))
 	nuxt.Handle("GET /v1/web/download/{id}/file", TimedHandler(media.file))
+	nuxt.Handle("GET /v1/web/download/{id}/events", TimedHandler(media.subscribe))
 	nuxt.Handle("POST /v1/web/merge", TimedHandler(media.merge))
 	nuxt.Handle("POST /v1/web/convert", TimedHandler(media.convert))
 	nuxt.Handle("GET /v1/web/auth/config", TrustedWebAuth()(TimedHandler(webAuth.config)))
 	nuxt.Handle("POST /v1/web/auth/register", TrustedWebAuth()(TimedHandler(webAuth.register)))
 	nuxt.Handle("POST /v1/web/auth/login", TrustedWebAuth()(TimedHandler(webAuth.login)))
 	nuxt.Handle("POST /v1/web/auth/oauth", TrustedWebAuth()(TimedHandler(webAuth.oauth)))
+	nuxt.Handle("POST /v1/web/auth/google/reauth", TrustedWebAccount()(TimedHandler(webAuth.googleReauth)))
 	nuxt.Handle("GET /v1/web/auth/me", TrustedWebAccount()(TimedHandler(webAuth.me)))
 	nuxt.Handle("PATCH /v1/web/auth/profile", TrustedWebAccount()(TimedHandler(webAuth.profile)))
 	nuxt.Handle("PUT /v1/web/auth/password", TrustedWebAccount()(TimedHandler(webAuth.password)))
@@ -896,19 +957,19 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 	nuxt.Handle("POST /v1/web/account/keys", TrustedWebAccount()(TimedHandler(keys.create)))
 	nuxt.Handle("POST /v1/web/account/keys/{id}/rotate", TrustedWebAccount()(TimedHandler(keys.rotate)))
 	nuxt.Handle("DELETE /v1/web/account/keys/{id}", TrustedWebAccount()(TimedHandler(keys.revoke)))
-	nuxt.Handle("GET /v1/internal/operator/users", InternalOperatorAuth()(TimedHandler(users.list)))
-	nuxt.Handle("GET /v1/internal/operator/users/{id}", InternalOperatorAuth()(TimedHandler(users.detail)))
-	nuxt.Handle("GET /v1/internal/operator/users/{id}/activity", InternalOperatorAuth()(TimedHandler(users.activity)))
-	nuxt.Handle("PATCH /v1/internal/operator/users/{id}/plan", InternalOperatorAuth()(TimedHandler(users.setPlan)))
-	nuxt.Handle("PATCH /v1/internal/operator/users/{id}/status", InternalOperatorAuth()(TimedHandler(users.setStatus)))
+	nuxt.Handle("GET /v1/internal/operator/users", operatorAuth(TimedHandler(users.list)))
+	nuxt.Handle("GET /v1/internal/operator/users/{id}", operatorAuth(TimedHandler(users.detail)))
+	nuxt.Handle("GET /v1/internal/operator/users/{id}/activity", operatorAuth(TimedHandler(users.activity)))
+	nuxt.Handle("PATCH /v1/internal/operator/users/{id}/plan", operatorAuth(TimedHandler(users.setPlan)))
+	nuxt.Handle("PATCH /v1/internal/operator/users/{id}/status", operatorAuth(TimedHandler(users.setStatus)))
 	if runtimeStore, ok := s.store.(accounts.RuntimeTaskStore); ok {
 		rt := newOperatorRuntimeHandler(runtimeStore, s.log)
-		nuxt.Handle("GET /v1/internal/operator/runtime/tasks", InternalOperatorAuth()(TimedHandler(rt.listTasks)))
-		nuxt.Handle("GET /v1/internal/operator/runtime/events", InternalOperatorAuth()(TimedHandler(rt.listEvents)))
-		nuxt.Handle("GET /v1/internal/operator/runtime/metrics", InternalOperatorAuth()(TimedHandler(rt.metrics)))
-		nuxt.Handle("GET /v1/internal/operator/runtime/health", InternalOperatorAuth()(TimedHandler(rt.health)))
+		nuxt.Handle("GET /v1/internal/operator/runtime/tasks", operatorAuth(TimedHandler(rt.listTasks)))
+		nuxt.Handle("GET /v1/internal/operator/runtime/events", operatorAuth(TimedHandler(rt.listEvents)))
+		nuxt.Handle("GET /v1/internal/operator/runtime/metrics", operatorAuth(TimedHandler(rt.metrics)))
+		nuxt.Handle("GET /v1/internal/operator/runtime/health", operatorAuth(TimedHandler(rt.health)))
 	}
-	nuxtHandler := Chain(nuxt, SecurityHeaders(), Recover(s.log), RequestID(), Logger(s.log), Compress(), BodyLimit(s.cfg.BodySizeLimitMB), auth.InternalHMACAuth())
+	nuxtHandler := Chain(nuxt, SecurityHeadersHardened(), Recover(s.log), RequestIDAssign(), Logger(s.log), Compress(), BodyLimit(s.cfg.BodySizeLimitMB), auth.InternalHMACAuth())
 	root := http.NewServeMux()
 	root.HandleFunc("GET /health", health.legacyHealthHandler)
 	root.HandleFunc("GET /health/live", health.liveHandler)
@@ -925,14 +986,14 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 	root.HandleFunc("GET /v1/cookies", internalOnly(TimedHandler(cookies.list)))
 	root.HandleFunc("DELETE /v1/cookies/{id}", internalOnly(TimedHandler(cookies.remove)))
 	registerPprof(root, s.log)
-	rootHandler := Chain(root, SecurityHeaders(), Recover(s.log), RequestID(), Logger(s.log), Compress(), CORS(s.cfg.AllowedOrigin), RateLimit(ctx, s.cfg.RateLimitRPM), BodyLimit(s.cfg.BodySizeLimitMB))
+	rootHandler := Chain(root, SecurityHeadersHardened(), Recover(s.log), RequestIDAssign(), Logger(s.log), Compress(), CORSHardened(s.cfg.AllowedOrigin), RateLimit(ctx, s.cfg.RateLimitRPM), BodyLimit(s.cfg.BodySizeLimitMB))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/webhook/telegram" && r.Method == http.MethodPost:
 			if s.telegram == nil {
 				http.Error(w, "Telegram webhook not configured", http.StatusServiceUnavailable)
 			} else {
-				Chain(s.telegram, Recover(s.log), RequestID(), Logger(s.log), BodyLimitBytes(s.cfg.TelegramMaxBodyBytes)).ServeHTTP(w, r)
+				Chain(s.telegram, SecurityHeadersHardened(), Recover(s.log), RequestIDAssign(), Logger(s.log), BodyLimitBytes(s.cfg.TelegramMaxBodyBytes)).ServeHTTP(w, r)
 			}
 		case strings.HasPrefix(r.URL.Path, "/v1/web/") || strings.HasPrefix(r.URL.Path, "/v1/internal/operator/"):
 			nuxtHandler.ServeHTTP(w, r)

@@ -6,6 +6,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 
@@ -26,6 +27,23 @@ const (
 	canonicalRequestVersionV2 = "DOWNARIA-HMAC-V2"
 	defaultHMACMaxAge         = 5 * time.Minute
 )
+
+type trustedWebContext struct {
+	IdempotencyKey string             `json:"idempotencyKey,omitempty"`
+	RecentAuth     *trustedRecentAuth `json:"recentAuth,omitempty"`
+}
+
+type trustedRecentAuth struct {
+	Action          string `json:"action"`
+	AuthenticatedAt int64  `json:"authenticatedAt"`
+	SessionVersion  int64  `json:"sessionVersion"`
+}
+
+type trustedWebEnvelope struct {
+	Request json.RawMessage    `json:"request"`
+	Context *trustedWebContext `json:"context,omitempty"`
+}
+
 const nonceStoreCapacity = 50_000
 const nonceShardCount = 16
 
@@ -185,7 +203,8 @@ func (ns *nonceStore) purgeAllShards() {
 
 // AuthSystem owns the state needed to authenticate Nuxt-originated ingress.
 type AuthSystem struct {
-	secret      []byte
+	keyring     map[string][]byte
+	activeKID   string
 	maxAge      time.Duration
 	log         *slog.Logger
 	nonces      nonceStoreInterface
@@ -193,26 +212,28 @@ type AuthSystem struct {
 }
 
 // NewAuthSystem initializes the HMAC verifier and expiry cleanup. Internal
-// routes fail closed when HMAC_SECRET is absent.
+// routes fail closed when the keyring is absent or invalid.
 //
 // Nonce store selection:
 //   - REDIS_URL set + Redis reachable → Redis-backed (multi-instance safe).
-//   - REDIS_URL set + Redis unreachable in production → dead store (fail
-//     closed on every request; no silent fallback to process-local).
-//   - REDIS_URL set + Redis unreachable in development → process-local
-//     with a warning.
+//   - REDIS_URL set + Redis unreachable → dead store (fail closed on every
+//     request; no silent fallback to process-local).
 //   - REDIS_URL absent → process-local sharded map. Logs a warn in
 //     production because this implies single-instance deployment.
-func newAuthSystem(ctx context.Context, secret string, configuredMaxAge time.Duration, log *slog.Logger) *AuthSystem {
+func newAuthSystem(ctx context.Context, keyring map[string][]byte, activeKID string, configuredMaxAge time.Duration, log *slog.Logger) *AuthSystem {
+	if log == nil {
+		log = slog.Default()
+	}
 	maxAge := configuredMaxAge
 	if maxAge <= 0 {
 		maxAge = defaultHMACMaxAge
 	}
 
 	auth := &AuthSystem{
-		secret: []byte(secret),
-		maxAge: maxAge,
-		log:    log,
+		keyring:   cloneHMACKeyring(keyring),
+		activeKID: activeKID,
+		maxAge:    maxAge,
+		log:       log,
 	}
 
 	isProduction := strings.EqualFold(os.Getenv("APP_ENV"), "production")
@@ -221,18 +242,13 @@ func newAuthSystem(ctx context.Context, secret string, configuredMaxAge time.Dur
 	if redisURL != "" {
 		rs, err := NewRedisNonceStore(ctx, redisURL, maxAge)
 		if err != nil {
-			if isProduction {
-				// Production with configured Redis must fail closed, not
-				// silently fall back to a process-local store that would
-				// create a multi-instance replay hole.
-				log.Error("hmac: Redis nonce store unavailable in production; HMAC nonce verification disabled (all requests will be rejected)",
-					slog.String("error", err.Error()),
-					slog.String("redis_url", redactRedisURL(redisURL)))
-				auth.nonces = deadNonceStore{}
-			} else {
-				log.Warn("hmac: Redis nonce store unavailable, falling back to process-local",
-					slog.String("error", err.Error()))
-			}
+			// A configured Redis endpoint is an explicit replay-store
+			// requirement. Never fall back to a process-local store after
+			// connection failure, even in development.
+			log.Error("hmac: Redis nonce store unavailable; HMAC nonce verification disabled (all requests will be rejected)",
+				slog.String("error", err.Error()),
+				slog.String("redis_url", redactRedisURL(redisURL)))
+			auth.nonces = deadNonceStore{}
 		} else {
 			auth.nonces = rs
 			auth.redisCloser = rs.Close
@@ -240,8 +256,8 @@ func newAuthSystem(ctx context.Context, secret string, configuredMaxAge time.Dur
 		}
 	}
 
-	// If no store assigned yet, use process-local. This path is taken when
-	// REDIS_URL is absent, or when Redis failed in a non-production environment.
+	// If no store assigned yet, use process-local. This path is taken only when
+	// REDIS_URL is absent.
 	if auth.nonces == nil {
 		auth.nonces = newNonceStore(nonceStoreCapacity, maxAge)
 
@@ -270,8 +286,9 @@ func newAuthSystem(ctx context.Context, secret string, configuredMaxAge time.Dur
 	}
 
 	log.Info("internal HMAC auth initialized",
-		slog.Bool("hmac_configured", len(auth.secret) > 0),
-		slog.Bool("nonce_replay", !isProduction || auth.redisCloser != nil),
+		slog.Bool("hmac_configured", validHMACKeyring(auth.keyring, auth.activeKID) == nil),
+		slog.String("hmac_active_kid", auth.activeKID),
+		slog.Bool("nonce_replay", auth.redisCloser != nil || redisURL == ""),
 		slog.Bool("nonce_redis", auth.redisCloser != nil),
 	)
 	return auth
@@ -290,7 +307,11 @@ func redactRedisURL(raw string) string {
 func (a *AuthSystem) InternalHMACAuth() Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			timestamp, nonce, signature, ok := internalSigningHeaders(r)
+			if validHMACKeyring(a.keyring, a.activeKID) != nil {
+				authorized(w)
+				return
+			}
+			timestamp, nonce, signature, kid, ok := internalSigningHeaders(r)
 			if !ok || !validNonce(nonce) || !validSignature(signature) {
 				authorized(w)
 				return
@@ -307,8 +328,9 @@ func (a *AuthSystem) InternalHMACAuth() Middleware {
 				authorized(w)
 				return
 			}
-			if len(a.secret) == 0 {
-				a.log.Warn("internal HMAC rejected", slog.String("path", r.URL.Path), slog.String("category", "secret_unconfigured"))
+			secret, exists := a.keyring[kid]
+			if !exists || len(secret) < sha256.Size {
+				a.log.Warn("internal HMAC rejected", slog.String("path", r.URL.Path), slog.String("category", "key_unknown"), slog.String("kid", kid))
 				authorized(w)
 				return
 			}
@@ -336,7 +358,7 @@ func (a *AuthSystem) InternalHMACAuth() Middleware {
 				authorized(w)
 				return
 			}
-			mac := hmac.New(sha256.New, a.secret)
+			mac := hmac.New(sha256.New, secret)
 			_, _ = mac.Write([]byte(canonical))
 			expected := hex.EncodeToString(mac.Sum(nil))
 			if !hmac.Equal([]byte(signature), []byte(expected)) {
@@ -351,6 +373,11 @@ func (a *AuthSystem) InternalHMACAuth() Middleware {
 			}
 
 			if strings.HasPrefix(path, "/v1/web/") {
+				if err := unwrapTrustedWebEnvelope(r); err != nil {
+					a.log.Warn("internal HMAC rejected", slog.String("path", r.URL.Path), slog.String("category", "trusted_context"))
+					authorized(w)
+					return
+				}
 				channel, accountID, _ := webAttributionHeaders(r)
 				ctx := context.WithValue(r.Context(), internalChannelKey, channel)
 				ctx = context.WithValue(ctx, internalAccountIDKey, accountID)
@@ -375,19 +402,106 @@ func (a *AuthSystem) InternalHMACAuth() Middleware {
 	}
 }
 
+func unwrapTrustedWebEnvelope(r *http.Request) error {
+	if r.Body == nil {
+		return nil
+	}
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		return err
+	}
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil
+	}
+	_, hasContext := fields["context"]
+	requestRaw, hasRequest := fields["request"]
+	if !hasContext && !hasRequest {
+		return nil
+	}
+	if !hasContext || !hasRequest || len(requestRaw) == 0 || bytes.Equal(bytes.TrimSpace(requestRaw), []byte("null")) {
+		return fmt.Errorf("trusted web envelope requires request and context")
+	}
+	var envelope trustedWebEnvelope
+	if err := json.Unmarshal(raw, &envelope); err != nil || envelope.Context == nil {
+		return fmt.Errorf("trusted web envelope is invalid")
+	}
+	if envelope.Context.IdempotencyKey == "" && envelope.Context.RecentAuth == nil {
+		return fmt.Errorf("trusted web context is empty")
+	}
+	if len(fields) != 2 {
+		return fmt.Errorf("trusted web envelope contains unsupported fields")
+	}
+	if envelope.Context.RecentAuth != nil {
+		if envelope.Context.RecentAuth.Action == "" || envelope.Context.RecentAuth.AuthenticatedAt <= 0 || envelope.Context.RecentAuth.SessionVersion < 1 {
+			return fmt.Errorf("trusted web recent-auth context is invalid")
+		}
+	}
+	r.Body = io.NopCloser(bytes.NewReader(envelope.Request))
+	ctx := context.WithValue(r.Context(), trustedWebContextKey, *envelope.Context)
+	*r = *r.WithContext(ctx)
+	return nil
+}
+
 func authorized(w http.ResponseWriter) {
 	WriteError(w, http.StatusUnauthorized, "unauthorized", "unauthorized", 0)
 }
 
-func internalSigningHeaders(r *http.Request) (timestamp, nonce, signature string, ok bool) {
+func internalSigningHeaders(r *http.Request) (timestamp, nonce, signature, kid string, ok bool) {
 	timestampValues := r.Header.Values("X-Timestamp")
 	nonceValues := r.Header.Values("X-Nonce")
 	signatureValues := r.Header.Values("X-Signature")
-	if len(timestampValues) != 1 || len(nonceValues) != 1 || len(signatureValues) != 1 {
-		return "", "", "", false
+	kidValues := r.Header.Values("X-DA-Key-ID")
+	if len(timestampValues) != 1 || len(nonceValues) != 1 || len(signatureValues) != 1 || len(kidValues) != 1 {
+		return "", "", "", "", false
 	}
-	timestamp, nonce, signature = timestampValues[0], nonceValues[0], signatureValues[0]
-	return timestamp, nonce, signature, timestamp != "" && nonce != "" && signature != ""
+	timestamp, nonce, signature, kid = timestampValues[0], nonceValues[0], signatureValues[0], kidValues[0]
+	return timestamp, nonce, signature, kid, timestamp != "" && nonce != "" && signature != "" && kid != ""
+}
+
+func cloneHMACKeyring(keyring map[string][]byte) map[string][]byte {
+	if len(keyring) == 0 {
+		return nil
+	}
+	clone := make(map[string][]byte, len(keyring))
+	for kid, secret := range keyring {
+		clone[kid] = append([]byte(nil), secret...)
+	}
+	return clone
+}
+
+func validHMACKeyring(keyring map[string][]byte, activeKID string) error {
+	if len(keyring) == 0 {
+		return fmt.Errorf("hmac keyring is empty")
+	}
+	if len(keyring) > 2 {
+		return fmt.Errorf("hmac keyring may contain at most active and previous keys")
+	}
+	if strings.TrimSpace(activeKID) == "" {
+		return fmt.Errorf("hmac active KID is required")
+	}
+	if _, ok := keyring[activeKID]; !ok {
+		return fmt.Errorf("hmac active KID %q is not present in keyring", activeKID)
+	}
+	for kid, secret := range keyring {
+		if strings.TrimSpace(kid) == "" {
+			return fmt.Errorf("hmac key ID must not be empty")
+		}
+		if len(secret) < sha256.Size {
+			return fmt.Errorf("hmac key %q must decode to at least %d bytes", kid, sha256.Size)
+		}
+	}
+	return nil
+}
+
+// ValidateHMACKeyring verifies the active KID and the bounded active/previous
+// key set used by the transport. Secrets are expected to already be decoded.
+func ValidateHMACKeyring(keyring map[string][]byte, activeKID string) error {
+	return validHMACKeyring(keyring, activeKID)
 }
 
 func validNonce(nonce string) bool {

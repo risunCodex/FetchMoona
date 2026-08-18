@@ -8,12 +8,13 @@ import (
 	"errors"
 	"fetchmoona/internal/accounts"
 	"fmt"
-	"golang.org/x/crypto/bcrypt"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 const bcryptCost = 12
@@ -27,11 +28,8 @@ type webAuthStore interface {
 	CreateUser(ctx context.Context, email, username, passwordHash string) (accounts.User, error)
 	RegistrationAllowed() bool
 	AuthenticateOAuth(ctx context.Context, input accounts.OAuthIdentityInput) (accounts.User, error)
-	SetUserStatus(ctx context.Context, userID string, status accounts.UserStatus, audit accounts.AuditEvent) error
-	CountUsers(ctx context.Context) (int, error)
 	UpdateProfile(ctx context.Context, userID, email, username string, audit accounts.AuditEvent) error
 	UpdatePassword(ctx context.Context, userID, newPasswordHash string, audit accounts.AuditEvent) error
-	GetUserByEmailOrUsername(ctx context.Context, identifier string) (accounts.User, error)
 }
 
 // webAuthHandler implements the /v1/web/auth/* endpoints.
@@ -65,6 +63,13 @@ type oauthRequest struct {
 	LinkExisting bool   `json:"linkExisting"`
 }
 
+type oauthReauthRequest struct {
+	Provider     string `json:"provider"`
+	Subject      string `json:"subject"`
+	Email        string `json:"email"`
+	UsernameHint string `json:"usernameHint,omitempty"`
+}
+
 type profileRequest struct {
 	Username string `json:"username,omitempty"`
 }
@@ -76,9 +81,22 @@ type passwordRequest struct {
 
 // --- Go-to-Nuxt response payloads (flat, matching Nuxt contracts) ---
 
+type sessionAuthorityResponse struct {
+	SessionVersion    int64  `json:"sessionVersion"`
+	SecurityChangedAt string `json:"securityChangedAt"`
+}
+
+func userSessionAuthority(user accounts.User) sessionAuthorityResponse {
+	return sessionAuthorityResponse{
+		SessionVersion:    user.SessionVersion,
+		SecurityChangedAt: user.SecurityChangedAt.Format(time.RFC3339Nano),
+	}
+}
+
 // registerResponse matches Nuxt's AuthRegisterResponse.
 type registerResponse struct {
-	ID   string `json:"id"`
+	ID string `json:"id"`
+	sessionAuthorityResponse
 	Role string `json:"role"`
 	Plan string `json:"plan"`
 }
@@ -90,14 +108,17 @@ type authConfigResponse struct {
 // loginResponse matches Nuxt's AuthLoginResponse.
 type loginResponse struct {
 	UserID string `json:"userId"`
-	Role   string `json:"role"`
-	Plan   string `json:"plan"`
+	sessionAuthorityResponse
+	Role string `json:"role"`
+	Plan string `json:"plan"`
 }
 
 // meResponse matches Nuxt's AuthMeResponse.
-// JSON tags are deliberately snake_case to match the Nuxt contract.
+// Existing profile fields retain their snake_case contract; session authority
+// fields use the shared camelCase session contract.
 type meResponse struct {
-	ID              string `json:"id"`
+	ID string `json:"id"`
+	sessionAuthorityResponse
 	Email           string `json:"email"`
 	Username        string `json:"username"`
 	Role            string `json:"role"`
@@ -110,15 +131,16 @@ type meResponse struct {
 
 func userToMeResponse(user accounts.User) meResponse {
 	return meResponse{
-		ID:              user.ID,
-		Email:           user.Email,
-		Username:        user.Username,
-		Role:            string(user.Role),
-		Plan:            string(user.Plan),
-		Status:          string(user.Status),
-		DailyQuotaLimit: user.DailyQuotaLimit,
-		CreatedAt:       user.CreatedAt.Format(time.RFC3339),
-		UpdatedAt:       user.UpdatedAt.Format(time.RFC3339),
+		ID:                       user.ID,
+		sessionAuthorityResponse: userSessionAuthority(user),
+		Email:                    user.Email,
+		Username:                 user.Username,
+		Role:                     string(user.Role),
+		Plan:                     string(user.Plan),
+		Status:                   string(user.Status),
+		DailyQuotaLimit:          user.DailyQuotaLimit,
+		CreatedAt:                user.CreatedAt.Format(time.RFC3339),
+		UpdatedAt:                user.UpdatedAt.Format(time.RFC3339),
 	}
 }
 
@@ -181,9 +203,11 @@ func (h *webAuthHandler) register(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req registerRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondErr(r, w, http.StatusBadRequest, "invalid_request", "invalid request body")
+	if decoded, err := DecodeJSONBody[registerRequest](w, r); err != nil {
+		respondDomainErr(r, w, err)
 		return
+	} else {
+		req = decoded
 	}
 	req.Email = strings.TrimSpace(strings.ToLower(req.Email))
 	req.Username = strings.TrimSpace(req.Username)
@@ -234,9 +258,10 @@ func (h *webAuthHandler) register(w http.ResponseWriter, r *http.Request) {
 	}
 
 	respondOK(r, w, registerResponse{
-		ID:   user.ID,
-		Role: string(user.Role),
-		Plan: string(user.Plan),
+		ID:                       user.ID,
+		sessionAuthorityResponse: userSessionAuthority(user),
+		Role:                     string(user.Role),
+		Plan:                     string(user.Plan),
 	})
 }
 
@@ -244,36 +269,49 @@ func (h *webAuthHandler) register(w http.ResponseWriter, r *http.Request) {
 
 // Login authenticates a user by email/username and bcrypt password hash.
 // The identifier field may be an email or username.
+// It applies a privacy-safe limiter and a dummy-hash timing path so unknown
+// identifiers cannot be enumerated by timing or excessive attempts.
 // POST /v1/web/auth/login
 func (h *webAuthHandler) login(w http.ResponseWriter, r *http.Request) {
-	var req loginRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondErr(r, w, http.StatusBadRequest, "invalid_request", "invalid request body")
+	req, err := DecodeJSONBody[loginRequest](w, r)
+	if err != nil {
+		respondDomainErr(r, w, err)
 		return
 	}
 	req.Identifier = strings.TrimSpace(strings.ToLower(req.Identifier))
 
 	if req.Identifier == "" || req.Password == "" {
-		respondErr(r, w, http.StatusBadRequest, "invalid_request", "identifier and password are required")
+		respondDomainErr(r, w, NewDomainError(ErrorCodeInvalidRequest, http.StatusBadRequest, "identifier and password are required", nil, 0))
 		return
 	}
 
-	// Try resolving as email first, then as username
+	// Privacy-safe per-identifier+client rate limit.
+	limitKey := authLimitKey(req.Identifier, clientIP(r))
+	if !authLoginLimiter.Allow(limitKey) {
+		respondDomainErr(r, w, NewDomainError(ErrorCodeRateLimited, http.StatusTooManyRequests, "Too many login attempts. Please wait and try again.", nil, 0))
+		return
+	}
+
+	// Try resolving as email first, then as username.
 	user, err := h.store.GetUserByEmail(r.Context(), req.Identifier)
 	if err != nil {
-		// Not found by email â€” try username
 		user, err = h.store.GetUserByUsername(r.Context(), req.Identifier)
 		if err != nil {
-			// Don't reveal whether the identifier exists
-			respondErr(r, w, http.StatusUnauthorized, "invalid_credentials", "invalid email/username or password")
+			// Execute a comparable bcrypt verification against a dummy hash so
+			// unknown identifiers cannot be distinguished by timing.
+			compareDummyHash(req.Password)
+			respondDomainErr(r, w, NewDomainError(ErrorCodeUnauthorized, http.StatusUnauthorized, "invalid email/username or password", nil, 0))
 			return
 		}
 	}
 
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(req.Password)); err != nil {
-		respondErr(r, w, http.StatusUnauthorized, "invalid_credentials", "invalid email/username or password")
+		respondDomainErr(r, w, NewDomainError(ErrorCodeUnauthorized, http.StatusUnauthorized, "invalid email/username or password", nil, 0))
 		return
 	}
+
+	// Successful authentication clears the limiter for this key.
+	authLoginLimiter.Reset(limitKey)
 
 	if user.Status != accounts.UserActive {
 		switch user.Status {
@@ -288,9 +326,10 @@ func (h *webAuthHandler) login(w http.ResponseWriter, r *http.Request) {
 	}
 
 	respondOK(r, w, loginResponse{
-		UserID: user.ID,
-		Role:   string(user.Role),
-		Plan:   string(user.Plan),
+		UserID:                   user.ID,
+		sessionAuthorityResponse: userSessionAuthority(user),
+		Role:                     string(user.Role),
+		Plan:                     string(user.Plan),
 	})
 }
 
@@ -300,9 +339,13 @@ func (h *webAuthHandler) oauth(w http.ResponseWriter, r *http.Request) {
 		respondErr(r, w, http.StatusBadRequest, "already_authenticated", "already authenticated")
 		return
 	}
-	var req oauthRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondErr(r, w, http.StatusBadRequest, "invalid_request", "invalid request body")
+	req, err := DecodeJSONBody[oauthRequest](w, r)
+	if err != nil {
+		respondDomainErr(r, w, err)
+		return
+	}
+	if !authOAuthLimiter.Allow(authLimitKey(req.Provider+":"+req.Subject, clientIP(r))) {
+		respondDomainErr(r, w, NewDomainError(ErrorCodeRateLimited, http.StatusTooManyRequests, "Too many attempts. Please wait and try again.", nil, 0))
 		return
 	}
 	user, err := h.store.AuthenticateOAuth(r.Context(), accounts.OAuthIdentityInput{
@@ -328,13 +371,67 @@ func (h *webAuthHandler) oauth(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	respondOK(r, w, loginResponse{UserID: user.ID, Role: string(user.Role), Plan: string(user.Plan)})
+	respondOK(r, w, loginResponse{
+		UserID:                   user.ID,
+		sessionAuthorityResponse: userSessionAuthority(user),
+		Role:                     string(user.Role),
+		Plan:                     string(user.Plan),
+	})
+}
+
+// googleReauth verifies a previously linked Google identity for the current
+// HMAC-bound account. Unlike oauth, it never provisions or links an account.
+func (h *webAuthHandler) googleReauth(w http.ResponseWriter, r *http.Request) {
+	userID := InternalAccountIDFromContext(r.Context())
+	if userID == "" {
+		respondErr(r, w, http.StatusUnauthorized, "unauthorized", "unauthorized")
+		return
+	}
+	req, err := DecodeJSONBody[oauthReauthRequest](w, r)
+	if err != nil {
+		respondDomainErr(r, w, err)
+		return
+	}
+	if !authReauthLimiter.Allow(authLimitKey(req.Provider+":"+req.Subject, clientIP(r))) {
+		respondDomainErr(r, w, NewDomainError(ErrorCodeRateLimited, http.StatusTooManyRequests, "Too many attempts. Please wait and try again.", nil, 0))
+		return
+	}
+	store, ok := h.store.(interface {
+		VerifyOAuthIdentity(context.Context, string, accounts.OAuthIdentityInput) (accounts.User, error)
+	})
+	if !ok {
+		respondErr(r, w, http.StatusInternalServerError, "service_error", "failed to verify OAuth identity")
+		return
+	}
+	user, err := store.VerifyOAuthIdentity(r.Context(), userID, accounts.OAuthIdentityInput{
+		Provider: req.Provider, Subject: req.Subject, Email: req.Email, UsernameHint: req.UsernameHint,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, accounts.ErrInvalidOAuthIdentity):
+			respondErr(r, w, http.StatusForbidden, "recent_auth_failed", "recent authentication failed")
+		case errors.Is(err, accounts.ErrUserSuspended):
+			respondErr(r, w, http.StatusForbidden, "account_suspended", "account is suspended")
+		case errors.Is(err, accounts.ErrUserBanned):
+			respondErr(r, w, http.StatusForbidden, "account_banned", "account is banned")
+		default:
+			h.log.Error("Google reauthentication error", slog.String("error", err.Error()))
+			respondErr(r, w, http.StatusInternalServerError, "service_error", "failed to verify OAuth identity")
+		}
+		return
+	}
+	respondOK(r, w, loginResponse{
+		UserID:                   user.ID,
+		sessionAuthorityResponse: userSessionAuthority(user),
+		Role:                     string(user.Role),
+		Plan:                     string(user.Plan),
+	})
 }
 
 // --- GET /v1/web/auth/me ---
 
-// me returns the authenticated user's profile from the HMAC-authenticated
-// X-DA-Account-ID context.
+// me is the current session-authority lookup. It resolves the HMAC-signed
+// account ID to the canonical active user instead of trusting session claims.
 // GET /v1/web/auth/me
 func (h *webAuthHandler) me(w http.ResponseWriter, r *http.Request) {
 	userID := InternalAccountIDFromContext(r.Context())
@@ -345,6 +442,10 @@ func (h *webAuthHandler) me(w http.ResponseWriter, r *http.Request) {
 	user, err := h.store.GetUser(r.Context(), userID)
 	if err != nil {
 		respondErr(r, w, http.StatusUnauthorized, "user_not_found", "user not found")
+		return
+	}
+	if user.Status != accounts.UserActive {
+		respondErr(r, w, http.StatusUnauthorized, "account_unavailable", "account is not available")
 		return
 	}
 	respondOK(r, w, userToMeResponse(user))
@@ -365,9 +466,14 @@ func (h *webAuthHandler) profile(w http.ResponseWriter, r *http.Request) {
 		Email    string `json:"email"`
 		Username string `json:"username"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondErr(r, w, http.StatusBadRequest, "invalid_request", "invalid request body")
+	if decoded, derr := DecodeJSONBody[struct {
+		Email    string `json:"email"`
+		Username string `json:"username"`
+	}](w, r); derr != nil {
+		respondDomainErr(r, w, derr)
 		return
+	} else {
+		req = decoded
 	}
 	var emailChanged bool
 	var usernameChanged bool
@@ -414,6 +520,10 @@ func (h *webAuthHandler) profile(w http.ResponseWriter, r *http.Request) {
 		respondErr(r, w, http.StatusUnauthorized, "user_not_found", "user not found")
 		return
 	}
+	if user.Status != accounts.UserActive {
+		respondErr(r, w, http.StatusUnauthorized, "account_unavailable", "account is not available")
+		return
+	}
 	respondOK(r, w, userToMeResponse(user))
 }
 
@@ -429,9 +539,11 @@ func (h *webAuthHandler) password(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req passwordRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondErr(r, w, http.StatusBadRequest, "invalid_request", "invalid request body")
+	if decoded, derr := DecodeJSONBody[passwordRequest](w, r); derr != nil {
+		respondDomainErr(r, w, derr)
 		return
+	} else {
+		req = decoded
 	}
 
 	user, err := h.store.GetUser(r.Context(), userID)
@@ -486,9 +598,13 @@ func (h *webAuthHandler) verifyPassword(w http.ResponseWriter, r *http.Request) 
 	var req struct {
 		Password string `json:"password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondErr(r, w, http.StatusBadRequest, "invalid_request", "invalid request body")
+	if decoded, derr := DecodeJSONBody[struct {
+		Password string `json:"password"`
+	}](w, r); derr != nil {
+		respondDomainErr(r, w, derr)
 		return
+	} else {
+		req = decoded
 	}
 
 	user, err := h.store.GetUser(r.Context(), userID)
@@ -525,16 +641,11 @@ func (h *webAuthHandler) profileGet(w http.ResponseWriter, r *http.Request) {
 		respondErr(r, w, http.StatusUnauthorized, "user_not_found", "user not found")
 		return
 	}
-	respondOK(r, w, meResponse{
-		ID:              user.ID,
-		Email:           user.Email,
-		Username:        user.Username,
-		Role:            string(user.Role),
-		Plan:            string(user.Plan),
-		Status:          string(user.Status),
-		CreatedAt:       user.CreatedAt.Format(time.RFC3339),
-		DailyQuotaLimit: user.DailyQuotaLimit,
-	})
+	if user.Status != accounts.UserActive {
+		respondErr(r, w, http.StatusUnauthorized, "account_unavailable", "account is not available")
+		return
+	}
+	respondOK(r, w, userToMeResponse(user))
 }
 
 // generateRandomToken generates a cryptographically random hex token.
@@ -756,8 +867,13 @@ func (h *webAccountHandler) issueTelegramLinkCode(w http.ResponseWriter, r *http
 	var req struct {
 		AuditReason string `json:"reason"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		req.AuditReason = ""
+	if decoded, derr := DecodeJSONBody[struct {
+		AuditReason string `json:"reason"`
+	}](w, r); derr != nil {
+		respondDomainErr(r, w, derr)
+		return
+	} else {
+		req = decoded
 	}
 	code, err := h.store.IssueTelegramLinkCode(r.Context(), accounts.IssueTelegramLinkCodeInput{
 		UserID:      userID,
@@ -816,9 +932,11 @@ func (h *webAccountHandler) adminStatus(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req accountAdminStatusRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondErr(r, w, http.StatusBadRequest, "invalid_request", "invalid request body")
+	if decoded, derr := DecodeJSONBody[accountAdminStatusRequest](w, r); derr != nil {
+		respondDomainErr(r, w, derr)
 		return
+	} else {
+		req = decoded
 	}
 	targetID := strings.TrimPrefix(r.URL.Path, "/v1/web/account/status/")
 	if targetID == "" {

@@ -72,8 +72,9 @@ func DefaultQuota(plan Plan) int {
 type UserRole string
 
 const (
-	UserRoleUser  UserRole = "user"
-	UserRoleAdmin UserRole = "admin"
+	UserRoleUser      UserRole = "user"
+	UserRoleModerator UserRole = "moderator"
+	UserRoleAdmin     UserRole = "admin"
 )
 
 // UserStatus represents the lifecycle state of a user.
@@ -106,16 +107,18 @@ const (
 // User is the merged identity/auth/entitlement row replacing
 // the old console_users + accounts split.
 type User struct {
-	ID              string
-	Email           string
-	Username        string
-	PasswordHash    string
-	Role            UserRole
-	Plan            Plan
-	DailyQuotaLimit int
-	Status          UserStatus
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	ID                string
+	Email             string
+	Username          string
+	PasswordHash      string
+	Role              UserRole
+	Plan              Plan
+	DailyQuotaLimit   int
+	Status            UserStatus
+	SessionVersion    int64
+	SecurityChangedAt time.Time
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
 }
 
 // OAuthIdentityInput is a provider-verified external identity.
@@ -450,7 +453,6 @@ var (
 	ErrInvalidKeyName           = errors.New("accounts: invalid API key name")
 	ErrAPIKeyNotAllowed         = errors.New("accounts: plan does not allow API keys")
 	ErrAPIKeyLimitReached       = errors.New("accounts: API key limit reached")
-	ErrUUIDGeneratorMissing     = errors.New("accounts: gen_random_uuid() is required for account migrations")
 	ErrInvalidTelegramID        = errors.New("accounts: invalid Telegram identity")
 	ErrTelegramIdentityNotFound = errors.New("accounts: Telegram identity not found")
 	ErrTelegramUnlinked         = errors.New("accounts: Telegram identity is not linked")
@@ -498,7 +500,7 @@ func NewPoolWithConfig(ctx context.Context, databaseURL string, maxConns, minCon
 }
 
 // NewStore wraps an already-open pgx pool. The caller remains responsible for
-// running Migrate before first use.
+// running RunMigrations before first use.
 func NewStore(pool *pgxpool.Pool, options Options) (*Store, error) {
 	if pool == nil {
 		return nil, fmt.Errorf("accounts: store requires a non-nil pool")
@@ -518,7 +520,7 @@ func Open(ctx context.Context, databaseURL string, options Options) (*Store, err
 		pool.Close()
 		return nil, err
 	}
-	if err := store.Migrate(ctx); err != nil {
+	if err := RunMigrations(ctx, pool); err != nil {
 		store.Close()
 		return nil, err
 	}
@@ -545,17 +547,21 @@ func (s *Store) GetUser(ctx context.Context, userID string) (User, error) {
 	if !validUUID(userID) {
 		return User{}, ErrInvalidUserID
 	}
-	return scanUser(s.pool.QueryRow(ctx, `
+	user, err := scanUser(s.pool.QueryRow(ctx, `
 		SELECT id, email, username, password_hash, role, plan, daily_quota_limit, status,
-		       created_at, updated_at
+		       session_version, security_changed_at, created_at, updated_at
 		FROM users WHERE id = $1`, userID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return User{}, ErrUserNotFound
+	}
+	return user, err
 }
 
 // GetUserByEmail returns a user by email (case-insensitive).
 func (s *Store) GetUserByEmail(ctx context.Context, email string) (User, error) {
 	return scanUser(s.pool.QueryRow(ctx, `
 		SELECT id, email, username, password_hash, role, plan, daily_quota_limit, status,
-		       created_at, updated_at
+		       session_version, security_changed_at, created_at, updated_at
 		FROM users WHERE LOWER(email) = LOWER($1)`, strings.TrimSpace(email)))
 }
 
@@ -563,7 +569,7 @@ func (s *Store) GetUserByEmail(ctx context.Context, email string) (User, error) 
 func (s *Store) GetUserByUsername(ctx context.Context, username string) (User, error) {
 	return scanUser(s.pool.QueryRow(ctx, `
 		SELECT id, email, username, password_hash, role, plan, daily_quota_limit, status,
-		       created_at, updated_at
+		       session_version, security_changed_at, created_at, updated_at
 		FROM users WHERE username = $1`, strings.TrimSpace(username)))
 }
 
@@ -614,7 +620,7 @@ func (s *Store) CreateUser(ctx context.Context, email, username, passwordHash st
 		INSERT INTO users (email, username, password_hash, role, plan, daily_quota_limit)
 		VALUES ($1, $2, $3, $4, $5, $6)
 		RETURNING id, email, username, password_hash, role, plan, daily_quota_limit, status,
-		          created_at, updated_at`,
+		          session_version, security_changed_at, created_at, updated_at`,
 		email, username, passwordHash, role, plan, DefaultQuota(plan)))
 	if err != nil {
 		return User{}, fmt.Errorf("accounts: create user: %w", err)
@@ -658,7 +664,7 @@ type scanner interface {
 	Scan(...any) error
 }
 
-func scanUser(row pgx.Row) (User, error) {
+func scanUser(row scanner) (User, error) {
 	var user User
 	var roleStr string
 	var planStr string
@@ -672,6 +678,8 @@ func scanUser(row pgx.Row) (User, error) {
 		&planStr,
 		&user.DailyQuotaLimit,
 		&statusStr,
+		&user.SessionVersion,
+		&user.SecurityChangedAt,
 		&user.CreatedAt,
 		&user.UpdatedAt,
 	); err != nil {
@@ -788,7 +796,12 @@ func (s *Store) UpdatePassword(ctx context.Context, userID, newPasswordHash stri
 		return fmt.Errorf("accounts: lock user for password update: %w", err)
 	}
 
-	if _, err := tx.Exec(ctx, `UPDATE users SET password_hash = $2 WHERE id = $1`, userID, newPasswordHash); err != nil {
+	if _, err := tx.Exec(ctx, `
+		UPDATE users
+		SET password_hash = $2,
+			session_version = session_version + 1,
+			security_changed_at = now()
+		WHERE id = $1`, userID, newPasswordHash); err != nil {
 		return fmt.Errorf("accounts: update password: %w", err)
 	}
 
@@ -823,7 +836,12 @@ func (s *Store) SetUserStatus(ctx context.Context, userID string, status UserSta
 	if current == status {
 		return ErrUserStatusUnchanged
 	}
-	if _, err := tx.Exec(ctx, `UPDATE users SET status = $2 WHERE id = $1`, userID, status); err != nil {
+	if _, err := tx.Exec(ctx, `
+		UPDATE users
+		SET status = $2,
+			session_version = session_version + 1,
+			security_changed_at = now()
+		WHERE id = $1`, userID, status); err != nil {
 		return fmt.Errorf("accounts: update user status: %w", err)
 	}
 	if err := writeAuditEvent(ctx, tx, audit); err != nil {
@@ -833,285 +851,4 @@ func (s *Store) SetUserStatus(ctx context.Context, userID string, status UserSta
 		return fmt.Errorf("accounts: commit user status: %w", err)
 	}
 	return nil
-}
-
-// migrationSQL is the single additive DDL for the fresh DB schema (no legacy
-// console_users or accounts needed). It creates all 10 active tables, indexes,
-// the shared trigger function, and per-table triggers. It is idempotent and
-// deliberately never references console_users or accounts.
-const migrationSQL = `
--- ── 1: Users (merged console_users + accounts) ───────────────────────
-CREATE TABLE IF NOT EXISTS users (
-    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    email           TEXT UNIQUE NOT NULL CHECK (email ~* '^[^\s@]+@[^\s@]+\.[^\s@]+$'),
-    username        TEXT UNIQUE NOT NULL CHECK (char_length(username) BETWEEN 3 AND 32),
-    password_hash   TEXT NOT NULL,
-    role            TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('user', 'admin')),
-    plan            TEXT NOT NULL DEFAULT 'free' CHECK (plan IN ('free', 'premium', 'max')),
-    daily_quota_limit INTEGER NOT NULL DEFAULT 25 CHECK (daily_quota_limit > 0),
-    status          TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended', 'banned')),
-    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
--- ── 2: User API keys ─────────────────────────────────────────────────
-CREATE TABLE IF NOT EXISTS user_oauth_identities (
-    provider      TEXT NOT NULL CHECK (char_length(provider) BETWEEN 1 AND 32),
-    subject       TEXT NOT NULL CHECK (char_length(subject) BETWEEN 1 AND 255),
-    user_id       UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    email_snapshot TEXT NOT NULL,
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (provider, subject),
-    UNIQUE (provider, user_id)
-);
-
-CREATE TABLE IF NOT EXISTS user_api_keys (
-    id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id             UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    key_hash            CHAR(64) NOT NULL UNIQUE,
-    name                TEXT NOT NULL CHECK (char_length(name) BETWEEN 1 AND 120),
-    scopes              JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(scopes) = 'array'),
-    rate_limit_override JSONB,
-    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
-    last_used_at        TIMESTAMPTZ,
-    revoked_at          TIMESTAMPTZ
-);
-CREATE INDEX IF NOT EXISTS user_api_keys_active_user_idx
-    ON user_api_keys(user_id) WHERE revoked_at IS NULL;
-
--- ── 3: User usage (6-hour rolling window, replaces user_daily_usage) ──
--- Ensure old daily-UTC tables are gone
-DROP TABLE IF EXISTS user_daily_usage CASCADE;
-DROP TABLE IF EXISTS guest_daily_usage CASCADE;
-
-CREATE TABLE IF NOT EXISTS user_usage (
-    user_id       UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-    web_used      INTEGER NOT NULL DEFAULT 0 CHECK (web_used >= 0),
-    telegram_used INTEGER NOT NULL DEFAULT 0 CHECK (telegram_used >= 0),
-    api_used      INTEGER NOT NULL DEFAULT 0 CHECK (api_used >= 0),
-    window_start  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
--- ── 4: Guest usage (6-hour rolling window, replaces guest_daily_usage) ──
-CREATE TABLE IF NOT EXISTS guest_usage (
-    channel       TEXT NOT NULL CHECK (channel IN ('web', 'telegram', 'api')),
-    identity_hash CHAR(64) NOT NULL CHECK (identity_hash ~ '^[0-9a-f]{64}$'),
-    used          INTEGER NOT NULL DEFAULT 0 CHECK (used >= 0),
-    window_start  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (channel, identity_hash)
-);
-
--- ── 5: Telegram identities (user_id FK) ───────────────────────────────
-CREATE TABLE IF NOT EXISTS telegram_identities (
-    telegram_id       BIGINT PRIMARY KEY,
-    user_id           UUID REFERENCES users(id) ON DELETE SET NULL,
-    chat_id           BIGINT NOT NULL,
-    username_snapshot TEXT,
-    language          TEXT NOT NULL DEFAULT 'id' CHECK (language IN ('id', 'en')),
-    hide_quote        BOOLEAN NOT NULL DEFAULT TRUE,
-    status            TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'banned')),
-    linked_at         TIMESTAMPTZ,
-    unlinked_at       TIMESTAMPTZ,
-    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE UNIQUE INDEX IF NOT EXISTS telegram_identities_active_user_idx
-    ON telegram_identities(user_id) WHERE user_id IS NOT NULL AND unlinked_at IS NULL;
-
--- ── 6: Telegram link codes (user_id FK) ───────────────────────────────
-CREATE TABLE IF NOT EXISTS telegram_link_codes (
-    id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id             UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    code_hash           CHAR(64) NOT NULL UNIQUE,
-    expires_at          TIMESTAMPTZ NOT NULL,
-    consumed_at         TIMESTAMPTZ,
-    consumed_telegram_id BIGINT,
-    created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS telegram_link_codes_pending_expiry_idx
-    ON telegram_link_codes(expires_at) WHERE consumed_at IS NULL;
-
--- ── 7: Durable Telegram callback capabilities ────────────────────────
-CREATE TABLE IF NOT EXISTS telegram_callback_actions (
-    token          TEXT PRIMARY KEY CHECK (char_length(token) BETWEEN 8 AND 128),
-    telegram_id    BIGINT NOT NULL,
-    action         JSONB NOT NULL CHECK (jsonb_typeof(action) = 'object'),
-    state          TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'processing')),
-    expires_at     TIMESTAMPTZ NOT NULL,
-    consumed_at    TIMESTAMPTZ,
-    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS telegram_callback_actions_expiry_idx
-    ON telegram_callback_actions(expires_at) WHERE state = 'pending';
-
--- ── Usage events ─────────────────────────────────────────────────────
-CREATE TABLE IF NOT EXISTS usage_events (
-    id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    occurred_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
-    user_id           UUID REFERENCES users(id) ON DELETE SET NULL,
-    api_key_id        UUID REFERENCES user_api_keys(id) ON DELETE SET NULL,
-    telegram_id       BIGINT,
-    channel           TEXT NOT NULL CHECK (channel IN ('web', 'telegram', 'api')),
-    operation         TEXT NOT NULL,
-    cost              INTEGER NOT NULL DEFAULT 0 CHECK (cost >= 0),
-    outcome           TEXT NOT NULL CHECK (outcome IN ('allowed', 'denied', 'failed')),
-    response_status   SMALLINT,
-    request_id        TEXT,
-    route             TEXT,
-    ip_prefix         INET,
-    user_agent_hash   CHAR(64),
-    user_agent_family TEXT,
-    origin            TEXT,
-    fetch_site        TEXT,
-    risk_flags        JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(risk_flags) = 'array'),
-    metadata          JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(metadata) = 'object')
-);
-CREATE INDEX IF NOT EXISTS usage_events_user_time_idx ON usage_events(user_id, occurred_at DESC);
-CREATE INDEX IF NOT EXISTS usage_events_telegram_time_idx ON usage_events(telegram_id, occurred_at DESC);
-CREATE INDEX IF NOT EXISTS usage_events_ip_time_idx ON usage_events(ip_prefix, occurred_at DESC);
-
--- ── 8: Audit events (single actor_user_id, no separate console_user) ──
-CREATE TABLE IF NOT EXISTS audit_events (
-    id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    occurred_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
-    actor_user_id     UUID REFERENCES users(id) ON DELETE SET NULL,
-    actor_kind        TEXT NOT NULL CHECK (actor_kind IN ('user', 'system', 'telegram_user')),
-    target_user_id    UUID REFERENCES users(id) ON DELETE SET NULL,
-    action            TEXT NOT NULL,
-    reason            TEXT,
-    metadata          JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(metadata) = 'object')
-);
-CREATE INDEX IF NOT EXISTS audit_events_target_time_idx ON audit_events(target_user_id, occurred_at DESC);
-
--- ── 9: Runtime tasks (user_id FK) ─────────────────────────────────────
-CREATE TABLE IF NOT EXISTS runtime_tasks (
-    id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id      UUID REFERENCES users(id) ON DELETE SET NULL,
-    channel      TEXT NOT NULL CHECK (channel IN ('web', 'telegram', 'api')),
-    operation    TEXT NOT NULL,
-    status       TEXT NOT NULL,
-    safe_label   TEXT,
-    retry_count  INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
-    failure_code TEXT,
-    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
-    started_at   TIMESTAMPTZ,
-    completed_at TIMESTAMPTZ,
-    version      BIGINT NOT NULL DEFAULT 1
-);
-CREATE INDEX IF NOT EXISTS runtime_tasks_operator_recent_idx
-    ON runtime_tasks (created_at DESC);
-CREATE INDEX IF NOT EXISTS runtime_tasks_user_recent_idx
-    ON runtime_tasks (user_id, created_at DESC)
-    WHERE user_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS runtime_tasks_status_idx
-    ON runtime_tasks (status, created_at DESC);
-
--- Ensure additive columns/indexes exist on upgraded databases that predate API keys.
--- CREATE TABLE IF NOT EXISTS is a no-op on old usage_events, so indexes that need
--- api_key_id MUST run only after the additive ALTER TABLE below.
-ALTER TABLE usage_events ADD COLUMN IF NOT EXISTS api_key_id UUID REFERENCES user_api_keys(id) ON DELETE SET NULL;
-ALTER TABLE telegram_identities ADD COLUMN IF NOT EXISTS hide_quote BOOLEAN NOT NULL DEFAULT TRUE;
-ALTER TABLE telegram_identities ALTER COLUMN hide_quote SET DEFAULT TRUE;
-CREATE INDEX IF NOT EXISTS usage_events_key_time_idx ON usage_events(api_key_id, occurred_at DESC);
-
--- ── 10: Runtime events (user_id via task) ─────────────────────────────
-CREATE TABLE IF NOT EXISTS runtime_events (
-    id           BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    task_id      UUID REFERENCES runtime_tasks(id) ON DELETE CASCADE,
-    user_id      UUID REFERENCES users(id) ON DELETE SET NULL,
-    event_type   TEXT NOT NULL,
-    severity     TEXT NOT NULL CHECK (severity IN ('info', 'warning', 'error')),
-    safe_detail  TEXT,
-    occurred_at  TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS runtime_events_recent_idx ON runtime_events (occurred_at DESC);
-CREATE INDEX IF NOT EXISTS runtime_events_task_idx ON runtime_events (task_id, occurred_at DESC);
-
--- ── Normalize legacy plan naming ─────────────────────────────────────
-DO $$
-DECLARE constraint_name TEXT;
-BEGIN
-    FOR constraint_name IN SELECT conname FROM pg_constraint
-        WHERE conrelid = 'users'::regclass AND contype = 'c' AND pg_get_constraintdef(oid) ILIKE '%plan%'
-    LOOP EXECUTE format('ALTER TABLE users DROP CONSTRAINT %I', constraint_name); END LOOP;
-END;
-$$;
-UPDATE users SET plan = 'max' WHERE plan = 'custom';
-ALTER TABLE users ADD CONSTRAINT users_plan_check CHECK (plan IN ('free', 'premium', 'max'));
-DO $$
-DECLARE item RECORD;
-BEGIN
-    FOR item IN SELECT conrelid::regclass AS table_name, conname FROM pg_constraint
-        WHERE contype = 'c' AND conrelid IN ('usage_events'::regclass, 'runtime_tasks'::regclass)
-        AND (pg_get_constraintdef(oid) ILIKE '%channel%')
-    LOOP EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I', item.table_name, item.conname); END LOOP;
-END;
-$$;
-ALTER TABLE usage_events ADD CONSTRAINT usage_events_channel_check CHECK (channel IN ('web', 'telegram', 'api'));
-ALTER TABLE runtime_tasks ADD CONSTRAINT runtime_tasks_channel_check CHECK (channel IN ('web', 'telegram', 'api'));
-
-CREATE OR REPLACE FUNCTION user_platform_set_updated_at() RETURNS trigger AS $$
-BEGIN
-    NEW.updated_at = now();
-    RETURN NEW;
-END;
-$$ LANGUAGE plpgsql;
-
--- ── Per-table triggers ───────────────────────────────────────────────
-DO $$
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'users'::regclass AND tgname = 'users_set_updated_at') THEN
-        CREATE TRIGGER users_set_updated_at BEFORE UPDATE ON users
-        FOR EACH ROW EXECUTE FUNCTION user_platform_set_updated_at();
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'telegram_identities'::regclass AND tgname = 'telegram_identities_set_updated_at') THEN
-        CREATE TRIGGER telegram_identities_set_updated_at BEFORE UPDATE ON telegram_identities
-        FOR EACH ROW EXECUTE FUNCTION user_platform_set_updated_at();
-    END IF;
-END;
-$$;
-`
-
-// RunMigrations applies the additive fresh DB schema. It creates the users
-// table first and does not gate on console_users. No backfill is needed
-// for a fresh database — there are no pre-existing console_users rows.
-func (s *Store) RunMigrations(ctx context.Context) error {
-	if s == nil || s.pool == nil {
-		return fmt.Errorf("accounts: migration requires an open store")
-	}
-
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return fmt.Errorf("accounts: begin migrations: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	// Multiple API/bot replicas may start at once. A transaction-scoped lock
-	// serializes DDL without leaving durable lock state.
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('fetchmoona.users.schema.v1'))`); err != nil {
-		return fmt.Errorf("accounts: acquire migration lock: %w", err)
-	}
-	// Verify gen_random_uuid() is available (built-in on PG 13+)
-	var uuidGeneratorExists bool
-	if err := tx.QueryRow(ctx, `SELECT to_regprocedure('gen_random_uuid()') IS NOT NULL`).Scan(&uuidGeneratorExists); err != nil {
-		return fmt.Errorf("accounts: check UUID generator: %w", err)
-	}
-	if !uuidGeneratorExists {
-		return ErrUUIDGeneratorMissing
-	}
-	if _, err := tx.Exec(ctx, migrationSQL, pgx.QueryExecModeSimpleProtocol); err != nil {
-		return fmt.Errorf("accounts: apply migrations: %w", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("accounts: commit migrations: %w", err)
-	}
-	return nil
-}
-
-// Migrate is an alias for RunMigrations for startup wiring.
-func (s *Store) Migrate(ctx context.Context) error {
-	return s.RunMigrations(ctx)
 }

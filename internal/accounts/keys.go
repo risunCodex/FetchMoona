@@ -28,7 +28,7 @@ func (s *Store) ResolveAPIKey(ctx context.Context, rawKey string) (ResolvedAPIKe
 		RETURNING key.id, key.user_id, key.name, key.scopes, key.rate_limit_override,
 		          key.created_at, key.last_used_at, key.revoked_at,
 		          u.id, u.email, u.username, u.role, u.plan, u.daily_quota_limit,
-		          u.status, u.created_at, u.updated_at`, keyHash))
+		          u.status, u.session_version, u.security_changed_at, u.created_at, u.updated_at`, keyHash))
 	if err == nil {
 		if statusErr := userStatusError(resolved.User.Status); statusErr != nil {
 			return ResolvedAPIKey{}, statusErr
@@ -272,7 +272,7 @@ func insertGeneratedAPIKey(ctx context.Context, tx pgx.Tx, userID, name string, 
 func lockUser(ctx context.Context, tx pgx.Tx, userID string) (User, error) {
 	user, err := scanUser(tx.QueryRow(ctx, `
 		SELECT id, email, username, password_hash, role, plan, daily_quota_limit, status,
-		       created_at, updated_at
+		       session_version, security_changed_at, created_at, updated_at
 		FROM users WHERE id = $1 FOR UPDATE`, userID))
 	if err == pgx.ErrNoRows {
 		return User{}, ErrUserNotFound
@@ -319,7 +319,8 @@ func scanResolvedAPIKey(row scanner) (ResolvedAPIKey, error) {
 		&resolved.CreatedAt, &resolved.LastUsedAt, &resolved.RevokedAt,
 		&resolved.User.ID, &resolved.User.Email, &resolved.User.Username,
 		&resolved.User.Role, &resolved.User.Plan, &resolved.User.DailyQuotaLimit,
-		&resolved.User.Status, &resolved.User.CreatedAt, &resolved.User.UpdatedAt,
+		&resolved.User.Status, &resolved.User.SessionVersion, &resolved.User.SecurityChangedAt,
+		&resolved.User.CreatedAt, &resolved.User.UpdatedAt,
 	); err != nil {
 		return ResolvedAPIKey{}, err
 	}

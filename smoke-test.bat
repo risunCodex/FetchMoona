@@ -20,7 +20,8 @@ set HOST=127.0.0.1
 set PORT=18080
 set APP_ENV=development
 set TELEGRAM_BOT_TOKEN=test:123
-set HMAC_SECRET=test-secret
+set HMAC_KEYRING={"active":"MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="}
+set HMAC_ACTIVE_KID=active
 set ACCOUNTS_ENABLED=false
 
 start /B fetchmoona-test.exe

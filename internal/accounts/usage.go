@@ -307,7 +307,7 @@ func (s *Store) GetDailyUsage(ctx context.Context, userID string) (DailyUsage, e
 
 	user, err := scanUser(s.pool.QueryRow(ctx, `
 		SELECT id, email, username, password_hash, role, plan, daily_quota_limit, status,
-		       created_at, updated_at
+		       session_version, security_changed_at, created_at, updated_at
 		FROM users WHERE id = $1`, userID))
 	if err == pgx.ErrNoRows {
 		return DailyUsage{}, ErrUserNotFound

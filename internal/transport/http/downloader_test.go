@@ -43,7 +43,9 @@ func TestRespondServiceErrorUnwrapsExtractorError(t *testing.T) {
 	if err := json.NewDecoder(recorder.Result().Body).Decode(&response); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if recorder.Code != http.StatusBadGateway || response.Error != string(downloader.KindUpstream) {
+	// The stable public code is provider_upstream; the raw extractor kind is
+	// never exposed to the client.
+	if recorder.Code != http.StatusBadGateway || response.Error != "provider_upstream" {
 		t.Fatalf("response = %#v, status = %d", response, recorder.Code)
 	}
 }
@@ -56,7 +58,8 @@ func TestRespondServiceErrorUsesConciseBadRequestMessage(t *testing.T) {
 	if err := json.NewDecoder(recorder.Result().Body).Decode(&response); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if recorder.Code != http.StatusBadRequest || response.Error != string(downloader.KindBadRequest) {
+	// Stable public code is invalid_request; the raw extractor kind is never exposed.
+	if recorder.Code != http.StatusBadRequest || response.Error != "invalid_request" {
 		t.Fatalf("response = %#v, status = %d", response, recorder.Code)
 	}
 	if strings.Contains(response.Message, "invalid request invalid") || len(response.Message) > 300 {

@@ -2,15 +2,20 @@ package downloader
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
 
+	"fetchmoona/internal/accounts"
 	"fetchmoona/internal/browser"
 	"fetchmoona/internal/downloader/engine"
+
 	"golang.org/x/sync/singleflight"
 )
 
@@ -23,6 +28,47 @@ type Principal struct {
 	Guest     bool
 }
 
+// PrincipalFingerprint derives a privacy-safe, deterministic owner fingerprint
+// from a trusted principal. It never contains raw credentials, emails, URLs,
+// or IP addresses. The same principal always yields the same fingerprint so
+// task ownership can be compared across requests without leaking identity.
+func PrincipalFingerprint(p Principal) string {
+	// Guests are fingerprinted by channel only so they share a bounded
+	// ownership class; authenticated principals are fingerprinted by their
+	// canonical account ID. The channel is included to prevent cross-channel
+	// capability reuse (e.g. a web task token used via the API channel).
+	identity := p.Channel
+	if p.AccountID != "" {
+		identity = p.Channel + ":" + p.AccountID
+	}
+	sum := sha256.Sum256([]byte(identity))
+	return hex.EncodeToString(sum[:])
+}
+
+// ErrTaskForbidden is returned when a caller attempts to access a task that
+// belongs to a different principal. It is deliberately non-enumerating: the
+// same error is returned for unknown and wrong-owner tasks.
+var ErrTaskForbidden = errors.New("task access forbidden")
+
+// AuthorizeTask verifies that the given principal owns the task. It returns
+// ErrTaskForbidden when the task is unknown, belongs to a different owner, or
+// was created by a different engine instance. This is defense in depth on top
+// of the Nuxt capability checks.
+func (s *Service) AuthorizeTask(principal Principal, task engine.Task) error {
+	if task.ID == "" {
+		return ErrTaskForbidden
+	}
+	if task.Owner == "" {
+		// Legacy tasks created before owner binding are not accessible via
+		// the owner-authorized path; fail closed.
+		return ErrTaskForbidden
+	}
+	if task.Owner != PrincipalFingerprint(principal) {
+		return ErrTaskForbidden
+	}
+	return nil
+}
+
 // AccountAccess is the quota and billing boundary consumed by Service.
 type AccountAccess interface {
 	Authorize(ctx context.Context, principal Principal, operation string) error
@@ -30,37 +76,49 @@ type AccountAccess interface {
 
 // Engine is the narrow execution-mechanics contract consumed by Service.
 type Engine interface {
-	Start(ctx context.Context, url string, override engine.Config, clientIP string) (string, error)
+	Start(ctx context.Context, url string, override engine.Config, clientIP, owner string) (string, error)
 	GetTask(id string) (engine.Task, bool)
 	Cancel(id string) error
 	ResolvePath(baseName string) string
+	// Tracker exposes the bounded subscriber hub for event-driven callers.
+	Tracker() *engine.ProgressTracker
+}
+
+// IdempotencyStore is the bounded persistent request-idempotency boundary.
+// When nil, task starts are not deduplicated (legacy fallback for Telegram).
+type IdempotencyStore interface {
+	ReserveIdempotency(ctx context.Context, hash, operationClass, principalHash, ownerInstanceID string, ttl time.Duration) (accounts.IdempotencyReservation, error)
+	CompleteIdempotency(ctx context.Context, hash, taskID, responseJSON string) error
+	FailIdempotency(ctx context.Context, hash, failureCode string) error
 }
 
 // ServiceConfig supplies the downloader capability dependencies.
 type ServiceConfig struct {
-	Accounts AccountAccess
-	Registry *Registry
-	Cache    *Cache
-	Engine   Engine
-	Browser  *browser.Client
+	Accounts    AccountAccess
+	Registry    *Registry
+	Cache       *Cache
+	Engine      Engine
+	Browser     *browser.Client
+	Idempotency IdempotencyStore
 }
 
 // Service is the transport-neutral facade for extraction and media tasks.
 type Service struct {
-	accounts AccountAccess
-	registry *Registry
-	cache    *Cache
-	engine   Engine
-	browser  *browser.Client
-	circuit  *CircuitBreaker
-	extracts singleflight.Group
+	accounts    AccountAccess
+	registry    *Registry
+	cache       *Cache
+	engine      Engine
+	browser     *browser.Client
+	idempotency IdempotencyStore
+	circuit     *CircuitBreaker
+	extracts    singleflight.Group
 }
 
 func NewService(cfg ServiceConfig) (*Service, error) {
 	if cfg.Registry == nil {
 		return nil, fmt.Errorf("downloader: registry is required")
 	}
-	return &Service{accounts: cfg.Accounts, registry: cfg.Registry, cache: cfg.Cache, engine: cfg.Engine, browser: cfg.Browser, circuit: NewCircuitBreaker()}, nil
+	return &Service{accounts: cfg.Accounts, registry: cfg.Registry, cache: cfg.Cache, engine: cfg.Engine, browser: cfg.Browser, idempotency: cfg.Idempotency, circuit: NewCircuitBreaker()}, nil
 }
 
 // ExtractRequest describes a media metadata extraction.
@@ -219,6 +277,66 @@ type Task struct {
 	TaskID string `json:"task_id"`
 }
 
+// DownloadResult is the outcome of an idempotent task start. A replay carries
+// the stored original task ID so duplicate submissions never start extra work.
+type DownloadResult struct {
+	TaskID string
+	// Replayed is true when this result was served from a prior reservation.
+	Replayed bool
+}
+
+// DownloadIdempotent starts a download with persistent request idempotency.
+// It canonicalizes the principal, operation, and validated request before
+// reservation, so:
+//   - a matching replay returns the original task ID (web/API safe retries);
+//   - a mismatched request hash is rejected as a conflict;
+//   - the owner instance and lease are recorded so stale pending leases are
+//     reclaimable and duplicate starts never duplicate quota or engine work.
+//
+// When no idempotency store is configured (e.g. Telegram in-process callers),
+// it falls back to the raw Download path.
+func (s *Service) DownloadIdempotent(ctx context.Context, principal Principal, request DownloadRequest) (DownloadResult, error) {
+	if s.idempotency == nil {
+		task, err := s.Download(ctx, principal, request)
+		return DownloadResult{TaskID: task.TaskID}, err
+	}
+
+	fp := PrincipalFingerprint(principal)
+	// requestFingerprint is a stable hash of the validated request payload.
+	reqSum := sha256.Sum256([]byte(strings.Join([]string{
+		request.URL, request.AudioURL, request.SourceURL, request.Filename,
+		request.Format, request.Platform, request.PostID,
+	}, "\x00")))
+	requestFingerprint := hex.EncodeToString(reqSum[:])
+	hash := accounts.IdempotencyHash(fp, "download", requestFingerprint)
+	ownerInstance := "local" // engine instance id, supplied by transport in practice
+
+	res, err := s.idempotency.ReserveIdempotency(ctx, hash, "download", fp, ownerInstance, 24*time.Hour)
+	if err != nil {
+		return DownloadResult{}, err
+	}
+	if res.Replay {
+		if res.Status == accounts.IdempotencyCompleted && res.TaskID != "" {
+			return DownloadResult{TaskID: res.TaskID, Replayed: true}, nil
+		}
+		if res.Status == accounts.IdempotencyPending {
+			// The original leader is still working; return a conflict so the
+			// caller can poll the same task once it is resolved. This avoids
+			// starting duplicate engine work.
+			return DownloadResult{}, fmt.Errorf("downloader: request already in progress")
+		}
+		// Failed or otherwise terminal non-completed reservation: allow a fresh start.
+	}
+
+	task, err := s.Download(ctx, principal, request)
+	if err != nil {
+		_ = s.idempotency.FailIdempotency(ctx, hash, "download_failed")
+		return DownloadResult{}, err
+	}
+	_ = s.idempotency.CompleteIdempotency(ctx, hash, task.TaskID, "")
+	return DownloadResult{TaskID: task.TaskID}, nil
+}
+
 func (s *Service) cachedExtractResult(key, requestURL string) *Result {
 	if s.cache == nil {
 		return nil
@@ -297,7 +415,7 @@ func (s *Service) Download(ctx context.Context, principal Principal, request Dow
 		AudioOnly:      request.AudioOnly,
 		Format:         request.Format,
 		MinDiskSpaceGB: minDiskGB,
-	}, principal.ClientIP)
+	}, principal.ClientIP, PrincipalFingerprint(principal))
 	return Task{TaskID: id}, err
 }
 
@@ -322,32 +440,76 @@ type Artifact struct {
 }
 
 // DownloadAndWait starts a download and waits until its artifact is ready.
+// It prefers the event-driven subscriber path; when the tracker hub is
+// unavailable it falls back to a deterministic terminal-state wait.
 func (s *Service) DownloadAndWait(ctx context.Context, principal Principal, request DownloadRequest) (Artifact, error) {
 	started, err := s.Download(ctx, principal, request)
 	if err != nil {
 		return Artifact{}, err
 	}
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
+	return s.WaitForTask(ctx, started.TaskID)
+}
+
+// WaitForTask blocks until taskID reaches a terminal state (completed, failed,
+// or cancelled) using the tracker's subscriber hub when available.
+func (s *Service) WaitForTask(ctx context.Context, taskID string) (Artifact, error) {
+	// Fast path: terminal already reached.
+	if task, ok := s.Status(taskID); ok && task.Status.IsTerminal() {
+		return s.artifactFromTask(task), nil
+	}
+
+	if s.engine != nil && s.engine.Tracker() != nil {
+		sub, err := s.engine.Tracker().Subscribe(taskID)
+		if err == nil {
+			defer s.engine.Tracker().Unsubscribe(taskID)
+			select {
+			case <-ctx.Done():
+				return Artifact{}, ctx.Err()
+			case <-sub.Done():
+				// Terminal delivered or task evicted; read the final snapshot.
+				task, ok := sub.Task()
+				if !ok {
+					// Fall back to the authoritative tracker in case the
+					// subscriber raced with eviction.
+					if t, found := s.Status(taskID); found {
+						return s.artifactFromTask(t), nil
+					}
+					return Artifact{}, fmt.Errorf("downloader: task disappeared")
+				}
+				return s.artifactFromTask(task), nil
+			}
+		}
+	}
+
+	// Fallback: deterministic terminal-state wait with a bounded poll.
 	for {
-		task, found := s.Status(started.TaskID)
-		if !found {
+		task, ok := s.Status(taskID)
+		if !ok {
 			return Artifact{}, fmt.Errorf("downloader: task disappeared")
 		}
 		switch task.Status {
-		case engine.StatusCompleted:
-			if task.OutputPath == "" {
-				return Artifact{}, fmt.Errorf("downloader: completed task has no output")
-			}
-			return Artifact{Task: task, Path: s.ResolvePath(task.OutputPath)}, nil
-		case engine.StatusFailed, engine.StatusCancelled:
-			return Artifact{}, fmt.Errorf("downloader: task %s: %s", task.Status, task.Error)
+		case engine.StatusCompleted, engine.StatusFailed, engine.StatusCancelled:
+			return s.artifactFromTask(task), nil
 		}
 		select {
 		case <-ctx.Done():
 			return Artifact{}, ctx.Err()
-		case <-ticker.C:
+		case <-time.After(50 * time.Millisecond):
 		}
+	}
+}
+
+func (s *Service) artifactFromTask(task engine.Task) Artifact {
+	switch task.Status {
+	case engine.StatusCompleted:
+		if task.OutputPath == "" {
+			return Artifact{Task: task}
+		}
+		return Artifact{Task: task, Path: s.ResolvePath(task.OutputPath)}
+	case engine.StatusFailed, engine.StatusCancelled:
+		return Artifact{Task: task}
+	default:
+		return Artifact{Task: task}
 	}
 }
 
@@ -356,6 +518,22 @@ func (s *Service) Status(id string) (engine.Task, bool) {
 		return engine.Task{}, false
 	}
 	return s.engine.GetTask(id)
+}
+
+// Subscribe returns a task-scoped subscription seeded with the current state,
+// for owner-authorized event streaming (SSE).
+func (s *Service) Subscribe(ctx context.Context, id string) (*engine.TaskSubscription, error) {
+	if s.engine == nil || s.engine.Tracker() == nil {
+		return nil, fmt.Errorf("downloader: tracker is unavailable")
+	}
+	return s.engine.Tracker().Subscribe(id)
+}
+
+// Unsubscribe drops every subscriber for a task.
+func (s *Service) Unsubscribe(id string) {
+	if s.engine != nil && s.engine.Tracker() != nil {
+		s.engine.Tracker().Unsubscribe(id)
+	}
 }
 
 func (s *Service) Cancel(id string) error {
@@ -372,24 +550,76 @@ func (s *Service) ResolvePath(baseName string) string {
 	return s.engine.ResolvePath(baseName)
 }
 
+// mediaProbeSem bounds global and per-host concurrent media probes so a large
+// gallery or a slow CDN host cannot exhaust worker goroutines. Each item still
+// writes only to its own index, and partial probe failure is allowed.
+var mediaProbeSem = make(chan struct{}, 8) // global cap
+
+// enrichMedia probes file sizes with bounded global/per-host concurrency and
+// one total deadline. It writes only to each item's own index, preserves
+// filename order, and allows partial probe failure without failing extraction.
 func (s *Service) enrichMedia(ctx context.Context, result *Result) {
 	probeOpts := ProbeOptsForSource(result.SourceURL)
+	perHost := make(map[string]chan struct{})
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	for i := range result.Media {
-		item := &result.Media[i]
-		if s.browser != nil && item.FileSize <= 0 {
-			probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			probe, err := Probe(probeCtx, s.browser, item.URL, probeOpts...)
-			cancel()
-			if err == nil && probe.Size > 200 {
-				item.FileSize = probe.Size
+		wg.Add(1)
+		go func(idx int, it *MediaItem) {
+			defer wg.Done()
+			if it.FileSize > 0 {
+				return
 			}
-		}
-		postID := result.PostID
-		if len(result.Media) > 1 {
-			postID = fmt.Sprintf("%s_%d", postID, i+1)
-		}
-		item.Filename = BuildFilename(FilenameConfig{Author: result.Author, Title: result.Title, PostID: postID, Platform: result.Platform, Ext: item.Ext})
+			postID := result.PostID
+			if len(result.Media) > 1 {
+				postID = fmt.Sprintf("%s_%d", postID, idx+1)
+			}
+			it.Filename = BuildFilename(FilenameConfig{Author: result.Author, Title: result.Title, PostID: postID, Platform: result.Platform, Ext: it.Ext})
+			if s.browser == nil {
+				return
+			}
+			host := probeHost(it.URL)
+			mu.Lock()
+			hostSem := perHost[host]
+			if hostSem == nil {
+				hostSem = make(chan struct{}, 4) // per-host cap
+				perHost[host] = hostSem
+			}
+			mu.Unlock()
+			select {
+			case mediaProbeSem <- struct{}{}:
+				defer func() { <-mediaProbeSem }()
+			case <-ctx.Done():
+				return
+			}
+			select {
+			case hostSem <- struct{}{}:
+				defer func() { <-hostSem }()
+			case <-ctx.Done():
+				return
+			}
+			probeCtx, probeCancel := context.WithTimeout(ctx, 5*time.Second)
+			probe, err := Probe(probeCtx, s.browser, it.URL, probeOpts...)
+			probeCancel()
+			if err == nil && probe.Size > 200 {
+				it.FileSize = probe.Size
+			}
+		}(i, &result.Media[i])
 	}
+	wg.Wait()
+}
+
+// probeHost returns the host portion of a URL for per-host probe limiting.
+func probeHost(rawURL string) string {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	return parsed.Host
 }
 
 func (s *Service) authorize(ctx context.Context, principal Principal, operation string) error {

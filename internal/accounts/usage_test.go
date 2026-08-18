@@ -34,7 +34,7 @@ func openTestStore(t *testing.T) (*Store, func()) {
 		pool.Close()
 		t.Fatalf("create test store: %v", err)
 	}
-	if err := store.Migrate(context.Background()); err != nil {
+	if err := RunMigrations(context.Background(), pool); err != nil {
 		store.Close()
 		pool.Close()
 		t.Fatalf("migrate test store: %v", err)
