@@ -21,6 +21,7 @@ import (
 
 	"fetchmoona/internal/downloader"
 
+	"github.com/google/uuid"
 	"gopkg.in/telebot.v4"
 )
 
@@ -585,6 +586,15 @@ type UpdateReserver interface {
 	ReserveTelegramUpdate(ctx context.Context, updateID int64, kind accounts.TelegramUpdateKind, ownerInstance string, leaseTTL time.Duration) (accounts.TelegramUpdateReserveOutcome, error)
 }
 
+// UpdateReservationFinalizer closes the durable processing lease after the
+// dispatcher finishes. Without this, every accepted update remains in
+// processing state until the ten-minute lease expires and Telegram retries
+// are acknowledged as replays.
+type UpdateReservationFinalizer interface {
+	CompleteTelegramUpdate(ctx context.Context, operationID uuid.UUID, outcomeCode string) error
+	FailTelegramUpdate(ctx context.Context, operationID uuid.UUID, outcomeCode string) error
+}
+
 // WebhookOption configures WebhookHandler construction.
 type WebhookOption func(*WebhookHandler)
 
@@ -679,6 +689,13 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+		if err := h.dispatchAndFinalize(r.Context(), update, outcome.OperationID); err != nil {
+			logWebhookDispatchError(update, err)
+			http.Error(w, "unable to process update", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
 	}
 	if err := h.dispatcher.DispatchTelegramUpdate(r.Context(), update); err != nil {
 		logWebhookDispatchError(update, err)
@@ -686,6 +703,21 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *WebhookHandler) dispatchAndFinalize(ctx context.Context, update Update, operationID uuid.UUID) error {
+	err := h.dispatcher.DispatchTelegramUpdate(ctx, update)
+	finalizer, ok := h.reserver.(UpdateReservationFinalizer)
+	if !ok || operationID == uuid.Nil {
+		return err
+	}
+	if err != nil {
+		if finalizeErr := finalizer.FailTelegramUpdate(ctx, operationID, err.Error()); finalizeErr != nil {
+			return errors.Join(err, finalizeErr)
+		}
+		return err
+	}
+	return finalizer.CompleteTelegramUpdate(ctx, operationID, "ok")
 }
 
 func logWebhookDispatchError(update Update, err error) {

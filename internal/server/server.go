@@ -31,6 +31,7 @@ import (
 	httptransport "fetchmoona/internal/transport/http"
 	telegramtransport "fetchmoona/internal/transport/telegram"
 
+	"github.com/google/uuid"
 	"github.com/lmittmann/tint"
 )
 
@@ -449,6 +450,14 @@ type telegramUpdateReserverAdapter struct {
 // ReserveTelegramUpdate delegates to accounts.Store.
 func (a telegramUpdateReserverAdapter) ReserveTelegramUpdate(ctx context.Context, updateID int64, kind accounts.TelegramUpdateKind, ownerInstance string, leaseTTL time.Duration) (accounts.TelegramUpdateReserveOutcome, error) {
 	return a.store.ReserveTelegramUpdate(ctx, updateID, kind, ownerInstance, leaseTTL)
+}
+
+func (a telegramUpdateReserverAdapter) CompleteTelegramUpdate(ctx context.Context, operationID uuid.UUID, outcomeCode string) error {
+	return a.store.CompleteTelegramUpdate(ctx, operationID, outcomeCode)
+}
+
+func (a telegramUpdateReserverAdapter) FailTelegramUpdate(ctx context.Context, operationID uuid.UUID, outcomeCode string) error {
+	return a.store.FailTelegramUpdate(ctx, operationID, outcomeCode)
 }
 // hostnameOrDefault returns a stable per-replica identifier used to
 // record ownership on update reservations. It is never user-visible.
