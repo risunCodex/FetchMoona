@@ -45,7 +45,7 @@ func TestRespondServiceErrorUnwrapsExtractorError(t *testing.T) {
 	}
 	// The stable public code is provider_upstream; the raw extractor kind is
 	// never exposed to the client.
-	if recorder.Code != http.StatusBadGateway || response.Error != "provider_upstream" {
+	if recorder.Code != http.StatusBadGateway || response.Error != "ERR_PROVIDER_UNAVAILABLE" {
 		t.Fatalf("response = %#v, status = %d", response, recorder.Code)
 	}
 }
@@ -59,7 +59,7 @@ func TestRespondServiceErrorUsesConciseBadRequestMessage(t *testing.T) {
 		t.Fatalf("decode response: %v", err)
 	}
 	// Stable public code is invalid_request; the raw extractor kind is never exposed.
-	if recorder.Code != http.StatusBadRequest || response.Error != "invalid_request" {
+	if recorder.Code != http.StatusBadRequest || response.Error != "ERR_BAD_REQUEST" {
 		t.Fatalf("response = %#v, status = %d", response, recorder.Code)
 	}
 	if strings.Contains(response.Message, "invalid request invalid") || len(response.Message) > 300 {

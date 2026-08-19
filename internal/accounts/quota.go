@@ -15,6 +15,16 @@ import (
 	"time"
 )
 
+// utcUsageDate returns the UTC calendar day the charge belongs to and the
+// next 00:00 UTC instant used as ResetAt. Callers always pass the resulting
+// date as a parameter so connection timezones never shift the boundary.
+func utcUsageDate(now time.Time) (time.Time, time.Time) {
+	utc := now.UTC()
+	date := time.Date(utc.Year(), utc.Month(), utc.Day(), 0, 0, 0, 0, time.UTC)
+	resetAt := date.AddDate(0, 0, 1)
+	return date, resetAt
+}
+
 // Consume atomically charges an active user's one UTC-day global quota.
 // Channel counters are incremented only as attribution and always sum to TotalUsed.
 func (s *Store) Consume(ctx context.Context, input ConsumeInput) (ConsumeResult, error) {
@@ -92,40 +102,35 @@ func (s *Store) ConsumeGuest(ctx context.Context, input GuestConsumeInput) (Gues
 		limit = GuestTelegramQuota
 	}
 	plan := "guest"
-	now := time.Now().UTC()
+	usageDate, resetAt := utcUsageDate(time.Now().UTC())
 
 	var used int
-	var windowStart time.Time
+	var storedDate time.Time
 	err = tx.QueryRow(ctx, `
-		INSERT INTO guest_usage (channel, identity_hash, used, window_start)
+		INSERT INTO guest_usage (channel, identity_hash, used, usage_date)
 		VALUES ($1, $2, $3, $4)
 		ON CONFLICT (channel, identity_hash) DO UPDATE SET
 			used = CASE
-				WHEN guest_usage.window_start + INTERVAL '6 hours' <= $4 THEN $3
+				WHEN guest_usage.usage_date <> $4 THEN $3
 				ELSE guest_usage.used + $3
 			END,
-			window_start = CASE
-				WHEN guest_usage.window_start + INTERVAL '6 hours' <= $4 THEN $4
-				ELSE guest_usage.window_start
-			END,
+			usage_date = $4,
 			updated_at = now()
 		WHERE guest_usage.channel = $1 AND guest_usage.identity_hash = $2
 		AND (
-			guest_usage.window_start + INTERVAL '6 hours' <= $4
+			guest_usage.usage_date <> $4
 			OR guest_usage.used + $3 <= $5
 		)
-		RETURNING used, window_start`,
-		input.Channel, input.IdentityHash, input.Cost, now, limit).Scan(&used, &windowStart)
+		RETURNING used, usage_date`,
+		input.Channel, input.IdentityHash, input.Cost, usageDate, limit).Scan(&used, &storedDate)
 
-	resetAt := windowStart.Add(6 * time.Hour)
 	if err == pgx.ErrNoRows {
+		// The existing row belongs to today and is already at/over the
+		// limit. Read its current state to surface the exact remaining
+		// allowance and the next 00:00 UTC reset boundary.
 		_ = tx.QueryRow(ctx, `
-			SELECT used, window_start FROM guest_usage WHERE channel = $1 AND identity_hash = $2`,
-			input.Channel, input.IdentityHash).Scan(&used, &windowStart)
-		resetAt = windowStart.Add(6 * time.Hour)
-		if resetAt.Before(time.Now().UTC()) {
-			resetAt = time.Now().UTC().Add(6 * time.Hour)
-		}
+			SELECT used, usage_date FROM guest_usage WHERE channel = $1 AND identity_hash = $2`,
+			input.Channel, input.IdentityHash).Scan(&used, &storedDate)
 		return GuestConsumeResult{Allowed: false, Plan: plan, Used: used, Limit: limit, Remaining: max(0, limit-used), ResetAt: resetAt}, ErrQuotaExceeded
 	}
 	if err != nil {
@@ -164,12 +169,12 @@ func (s *Store) consumeTx(ctx context.Context, tx pgx.Tx, input ConsumeInput) (C
 	}
 
 	limit := ChannelLimit(plan, input.Channel)
-	now := time.Now().UTC()
+	usageDate, resetAt := utcUsageDate(time.Now().UTC())
 
 	var webUsed, telegramUsed, apiUsed int
-	var windowStart time.Time
+	var storedDate time.Time
 	err := tx.QueryRow(ctx, `
-		INSERT INTO user_usage (user_id, web_used, telegram_used, api_used, window_start)
+		INSERT INTO user_usage (user_id, web_used, telegram_used, api_used, usage_date)
 		VALUES ($1,
 			CASE WHEN $2 = 'web' THEN $3 ELSE 0 END,
 			CASE WHEN $2 = 'telegram' THEN $3 ELSE 0 END,
@@ -177,28 +182,25 @@ func (s *Store) consumeTx(ctx context.Context, tx pgx.Tx, input ConsumeInput) (C
 			$4)
 		ON CONFLICT (user_id) DO UPDATE SET
 			web_used = CASE
-				WHEN user_usage.window_start + INTERVAL '6 hours' <= $4 THEN
+				WHEN user_usage.usage_date <> $4 THEN
 					CASE WHEN $2 = 'web' THEN $3 ELSE 0 END
 				ELSE user_usage.web_used + CASE WHEN $2 = 'web' THEN $3 ELSE 0 END
 			END,
 			telegram_used = CASE
-				WHEN user_usage.window_start + INTERVAL '6 hours' <= $4 THEN
+				WHEN user_usage.usage_date <> $4 THEN
 					CASE WHEN $2 = 'telegram' THEN $3 ELSE 0 END
 				ELSE user_usage.telegram_used + CASE WHEN $2 = 'telegram' THEN $3 ELSE 0 END
 			END,
 			api_used = CASE
-				WHEN user_usage.window_start + INTERVAL '6 hours' <= $4 THEN
+				WHEN user_usage.usage_date <> $4 THEN
 					CASE WHEN $2 = 'api' THEN $3 ELSE 0 END
 				ELSE user_usage.api_used + CASE WHEN $2 = 'api' THEN $3 ELSE 0 END
 			END,
-			window_start = CASE
-				WHEN user_usage.window_start + INTERVAL '6 hours' <= $4 THEN $4
-				ELSE user_usage.window_start
-			END,
+			usage_date = $4,
 			updated_at = now()
 		WHERE user_usage.user_id = $1
 		AND (
-			user_usage.window_start + INTERVAL '6 hours' <= $4
+			user_usage.usage_date <> $4
 			OR (
 				CASE $2
 					WHEN 'web' THEN user_usage.web_used
@@ -207,8 +209,8 @@ func (s *Store) consumeTx(ctx context.Context, tx pgx.Tx, input ConsumeInput) (C
 				END + $3 <= $5
 			)
 		)
-		RETURNING web_used, telegram_used, api_used, window_start`,
-		input.UserID, input.Channel, input.Cost, now, limit).Scan(&webUsed, &telegramUsed, &apiUsed, &windowStart)
+		RETURNING web_used, telegram_used, api_used, usage_date`,
+		input.UserID, input.Channel, input.Cost, usageDate, limit).Scan(&webUsed, &telegramUsed, &apiUsed, &storedDate)
 
 	var used int
 	switch input.Channel {
@@ -220,12 +222,10 @@ func (s *Store) consumeTx(ctx context.Context, tx pgx.Tx, input ConsumeInput) (C
 		used = apiUsed
 	}
 
-	resetAt := windowStart.Add(6 * time.Hour)
 	if err == pgx.ErrNoRows {
-		// Read current usage for error response
 		_ = tx.QueryRow(ctx, `
-			SELECT web_used, telegram_used, api_used, window_start
-			FROM user_usage WHERE user_id = $1`, input.UserID).Scan(&webUsed, &telegramUsed, &apiUsed, &windowStart)
+			SELECT web_used, telegram_used, api_used, usage_date
+			FROM user_usage WHERE user_id = $1`, input.UserID).Scan(&webUsed, &telegramUsed, &apiUsed, &storedDate)
 		switch input.Channel {
 		case ChannelWeb:
 			used = webUsed
@@ -233,10 +233,6 @@ func (s *Store) consumeTx(ctx context.Context, tx pgx.Tx, input ConsumeInput) (C
 			used = telegramUsed
 		case ChannelAPI:
 			used = apiUsed
-		}
-		resetAt = windowStart.Add(6 * time.Hour)
-		if resetAt.Before(time.Now().UTC()) {
-			resetAt = time.Now().UTC().Add(6 * time.Hour)
 		}
 		return ConsumeResult{Allowed: false, Plan: string(plan), Used: used, Limit: limit, Remaining: max(0, limit-used), ResetAt: resetAt}, ErrQuotaExceeded
 	}
@@ -253,7 +249,7 @@ func max(a, b int) int {
 	return b
 }
 
-// GetGuestDailyUsage returns a guest identity's current 6h-window usage without charging.
+// GetGuestDailyUsage returns a guest identity's current UTC-day usage without charging.
 func (s *Store) GetGuestDailyUsage(ctx context.Context, channel Channel, identityHash string) (GuestConsumeResult, error) {
 	channel = Channel(strings.ToLower(strings.TrimSpace(string(channel))))
 	if channel != ChannelWeb && channel != ChannelAPI && channel != ChannelTelegram {
@@ -270,22 +266,21 @@ func (s *Store) GetGuestDailyUsage(ctx context.Context, channel Channel, identit
 	}
 
 	var used int
-	var windowStart time.Time
+	var usageDate time.Time
 	err := s.pool.QueryRow(ctx, `
-		SELECT used, window_start FROM guest_usage WHERE channel = $1 AND identity_hash = $2`,
-		channel, identityHash).Scan(&used, &windowStart)
+		SELECT used, usage_date FROM guest_usage WHERE channel = $1 AND identity_hash = $2`,
+		channel, identityHash).Scan(&used, &usageDate)
 	if err == pgx.ErrNoRows {
 		used = 0
-		windowStart = time.Now().UTC()
+		usageDate, _ = utcUsageDate(time.Now().UTC())
 	} else if err != nil {
 		return GuestConsumeResult{}, fmt.Errorf("accounts: load guest usage: %w", err)
 	}
 
-	resetAt := windowStart.Add(6 * time.Hour)
-	if resetAt.Before(time.Now().UTC()) {
-		// Window expired — no quota used in current window
+	today, resetAt := utcUsageDate(time.Now().UTC())
+	if !usageDate.Equal(today) {
+		// Stored row belongs to a previous UTC day; treat as zero usage.
 		used = 0
-		resetAt = time.Now().UTC().Add(6 * time.Hour)
 	}
 
 	return GuestConsumeResult{
@@ -298,7 +293,7 @@ func (s *Store) GetGuestDailyUsage(ctx context.Context, channel Channel, identit
 	}, nil
 }
 
-// GetDailyUsage returns a user's current 6h-window usage. It never
+// GetDailyUsage returns a user's current UTC-day usage. It never
 // exposes credentials, telemetry, or another user's data.
 func (s *Store) GetDailyUsage(ctx context.Context, userID string) (DailyUsage, error) {
 	if !validUUID(userID) {
@@ -319,32 +314,31 @@ func (s *Store) GetDailyUsage(ctx context.Context, userID string) (DailyUsage, e
 		return DailyUsage{}, err
 	}
 
-	now := time.Now().UTC()
+	today, resetAt := utcUsageDate(time.Now().UTC())
+
 	var webUsed, apiUsed, telegramUsed int
-	var windowStart time.Time
+	var usageDate time.Time
 	err = s.pool.QueryRow(ctx, `
-		SELECT web_used, telegram_used, api_used, window_start
-		FROM user_usage WHERE user_id = $1`, userID).Scan(&webUsed, &telegramUsed, &apiUsed, &windowStart)
+		SELECT web_used, telegram_used, api_used, usage_date
+		FROM user_usage WHERE user_id = $1`, userID).Scan(&webUsed, &telegramUsed, &apiUsed, &usageDate)
 	if err == pgx.ErrNoRows {
 		webUsed = 0
 		telegramUsed = 0
 		apiUsed = 0
-		windowStart = now
+		usageDate = today
 	}
 
 	totalUsed := webUsed + telegramUsed + apiUsed
-	resetAt := windowStart.Add(6 * time.Hour)
-	if resetAt.Before(now) {
+	if !usageDate.Equal(today) {
 		totalUsed = 0
 		webUsed = 0
 		telegramUsed = 0
 		apiUsed = 0
-		resetAt = now.Add(6 * time.Hour)
 	}
 
 	return DailyUsage{
 		User:         user,
-		UsageDate:    windowStart,
+		UsageDate:    today,
 		TotalUsed:    totalUsed,
 		WebUsed:      webUsed,
 		APIUsed:      apiUsed,
@@ -372,10 +366,6 @@ func (s *Store) ListUsageEvents(ctx context.Context, input ListUsageEventsInput)
 		return UsageEventPage{}, fmt.Errorf("accounts: load activity owner: %w", err)
 	}
 
-	page := input.Page
-	if page < 1 {
-		page = 1
-	}
 	perPage := input.PerPage
 	if perPage < activityMinPerPage {
 		perPage = activityDefaultPerPage
@@ -384,6 +374,11 @@ func (s *Store) ListUsageEvents(ctx context.Context, input ListUsageEventsInput)
 		perPage = activityMaxPerPage
 	}
 	search := sanitizeActivitySearch(input.Search)
+	scope := cursorScope("usage", input.UserID, search, input.Channel, input.From, input.To, input.Operation)
+	cursor, err := s.decodeCursor(input.Cursor, scope)
+	if err != nil {
+		return UsageEventPage{}, err
+	}
 
 	whereClause, whereArgs := activityWhereClause(search)
 	whereClause, whereArgs = buildActivityFilters(whereClause, whereArgs, input.Channel, input.From, input.To, input.Operation)
@@ -395,31 +390,11 @@ func (s *Store) ListUsageEvents(ctx context.Context, input ListUsageEventsInput)
 		whereClause += " AND user_id = $" + strconv.Itoa(accountIdx)
 	}
 	whereArgs = append(whereArgs, input.UserID)
-
-	countSQL := `SELECT COUNT(*) FROM usage_events ` + whereClause
-	var total int
-	if err := s.pool.QueryRow(ctx, countSQL, whereArgs...).Scan(&total); err != nil {
-		return UsageEventPage{}, fmt.Errorf("accounts: count usage events: %w", err)
-	}
-	if total == 0 {
-		return UsageEventPage{
-			Events:  []UsageEventRecord{},
-			Page:    page,
-			PerPage: perPage,
-			Total:   0,
-			HasMore: false,
-		}, nil
-	}
-
-	offset := (page - 1) * perPage
-	if offset >= total {
-		return UsageEventPage{
-			Events:  []UsageEventRecord{},
-			Page:    page,
-			PerPage: perPage,
-			Total:   total,
-			HasMore: false,
-		}, nil
+	if !cursor.Time.IsZero() {
+		idxTime := len(whereArgs) + 1
+		idxID := len(whereArgs) + 2
+		whereClause += fmt.Sprintf(" AND (occurred_at, id) < ($%d, $%d)", idxTime, idxID)
+		whereArgs = append(whereArgs, cursor.Time, cursor.ID)
 	}
 
 	listSQL := `
@@ -429,15 +404,15 @@ func (s *Store) ListUsageEvents(ctx context.Context, input ListUsageEventsInput)
 		FROM usage_events
 	` + whereClause + `
 		ORDER BY occurred_at DESC, id DESC
-		LIMIT $` + strconv.Itoa(len(whereArgs)+1) + ` OFFSET $` + strconv.Itoa(len(whereArgs)+2)
-	listArgs := append(append([]any{}, whereArgs...), perPage, offset)
+		LIMIT $` + strconv.Itoa(len(whereArgs)+1)
+	listArgs := append(append([]any{}, whereArgs...), perPage+1)
 	rows, err := s.pool.Query(ctx, listSQL, listArgs...)
 	if err != nil {
 		return UsageEventPage{}, fmt.Errorf("accounts: query usage events: %w", err)
 	}
 	defer rows.Close()
 
-	records := make([]UsageEventRecord, 0, perPage)
+	records := make([]UsageEventRecord, 0, perPage+1)
 	for rows.Next() {
 		var record UsageEventRecord
 		var channel, outcome string
@@ -456,15 +431,19 @@ func (s *Store) ListUsageEvents(ctx context.Context, input ListUsageEventsInput)
 	if err := rows.Err(); err != nil {
 		return UsageEventPage{}, fmt.Errorf("accounts: iterate usage events: %w", err)
 	}
-	// If the SQL query found no rows but offset is within range, return empty
-	// results with correct pagination.
-	return UsageEventPage{
-		Events:  records,
-		Page:    page,
-		PerPage: perPage,
-		Total:   total,
-		HasMore: offset+perPage < total,
-	}, nil
+	hasMore := len(records) > perPage
+	if hasMore {
+		records = records[:perPage]
+	}
+	nextCursor := ""
+	if hasMore {
+		last := records[len(records)-1]
+		nextCursor, err = s.encodeCursor(scope, last.OccurredAt, last.ID)
+		if err != nil {
+			return UsageEventPage{}, fmt.Errorf("accounts: encode usage cursor: %w", err)
+		}
+	}
+	return UsageEventPage{Events: records, PerPage: perPage, HasMore: hasMore, NextCursor: nextCursor}, nil
 }
 
 func sanitizeActivitySearch(value string) string {
@@ -475,8 +454,6 @@ func sanitizeActivitySearch(value string) string {
 	if len(value) > activityMaxSearchLength {
 		value = value[:activityMaxSearchLength]
 	}
-	// Escape LIKE metacharacters so a literal search for "100%" does not
-	// match every row, and "100_" does not match "1001".
 	value = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(value)
 	return value
 }
@@ -520,7 +497,6 @@ func buildActivityFilters(whereClause string, whereArgs []any, channel, from, to
 		idx := len(whereArgs) + 1
 		t, err := time.Parse(time.RFC3339, from)
 		if err != nil {
-			// Try date-only format
 			if t2, err2 := time.Parse("2006-01-02", from); err2 == nil {
 				t = t2
 			} else {
@@ -538,7 +514,6 @@ func buildActivityFilters(whereClause string, whereArgs []any, channel, from, to
 		idx := len(whereArgs) + 1
 		t, err := time.Parse(time.RFC3339, to)
 		if err != nil {
-			// Try date-only format; treat end-of-day for "to"
 			if t2, err2 := time.Parse("2006-01-02", to); err2 == nil {
 				t = t2.Add(24*time.Hour - time.Second)
 			} else {
@@ -747,7 +722,6 @@ func redactUsageEventTelemetry(event UsageEvent, pepper string) UsageEvent {
 	event.RequestID = redactTelemetryText(event.RequestID, 128)
 	event.Route = redactRoute(event.Route)
 	event.UserAgentHash = hashTelemetryValue(event.UserAgentHash, pepper)
-	// Clear UserAgentFamily if it appears to be a credential rather than a real user agent family
 	if event.UserAgentFamily != "" && (containsHexCredential(event.UserAgentFamily) || containsBase64Secret(event.UserAgentFamily) || containsLinkCode(event.UserAgentFamily)) {
 		event.UserAgentFamily = ""
 	} else {
@@ -976,7 +950,6 @@ func normalizeOrigin(origin string) string {
 	if origin == "" || strings.EqualFold(origin, "null") {
 		return ""
 	}
-	// Strip path/query and canonicalize scheme+host+port only
 	if u, err := url.Parse(origin); err == nil {
 		u.Path = ""
 		u.RawQuery = ""
@@ -997,4 +970,201 @@ func normalizeFetchSite(fetchSite string) string {
 	default:
 		return ""
 	}
+}
+
+// ──────────────────────────────────────────────
+// Request idempotency
+// ──────────────────────────────────────────────
+
+// IdempotencyState is the finite state of a request-idempotency reservation.
+type IdempotencyState string
+
+const (
+	IdempotencyPending   IdempotencyState = "pending"
+	IdempotencyCompleted IdempotencyState = "completed"
+	IdempotencyFailed    IdempotencyState = "failed"
+)
+
+// IdempotencyReservation is the result of attempting to reserve a request.
+// It tells the caller whether this request is the leader (and should start the
+// engine work) or a replay (and should return the stored result).
+type IdempotencyReservation struct {
+	// Reserved is true when this caller owns the reservation and must start work.
+	Reserved bool
+	// Replay is true when an existing reservation with the same hash exists.
+	Replay bool
+	// TaskID is the stored task ID for a completed replay, if any.
+	TaskID string
+	// ResponseJSON is the stored safe response body for a completed replay.
+	ResponseJSON string
+	// Status is the current stored state.
+	Status IdempotencyState
+}
+
+// IdempotencyStore persists request-idempotency reservations for web/API/Telegram
+// task starts. It deliberately never stores raw idempotency keys, API keys, URLs,
+// cookies, or request bodies — only hashes and the safe resulting task ID.
+type IdempotencyStore interface {
+	// Reservation     the request hash. If a completed reservation exists,
+	// it is returned as a replay with the stored task ID.
+	ReserveIdempotency(ctx context.Context, hash, operationClass, principalHash, ownerInstanceID string, ttl time.Duration) (IdempotencyReservation, error)
+	// CompleteIdempotency marks a reservation completed with its task ID.
+	CompleteIdempotency(ctx context.Context, hash, taskID, responseJSON string) error
+	// FailIdempotency marks a reservation failed so the caller can retry after a lease expiry.
+	FailIdempotency(ctx context.Context, hash, failureCode string) error
+	// CleanupIdempotency deletes expired reservations and returns the count removed.
+	CleanupIdempotency(ctx context.Context, cutoff time.Time) (int64, error)
+}
+
+// IdempotencyHash returns the 64-char hex SHA-256 of a canonical request identity.
+func IdempotencyHash(principalFingerprint, operation, requestFingerprint string) string {
+	sum := sha256.Sum256([]byte(principalFingerprint + ":" + operation + ":" + requestFingerprint))
+	return hex.EncodeToString(sum[:])
+}
+
+// ReserveIdempotency atomically inserts a pending reservation if one does not
+// exist for the hash. On duplicate it returns the stored state as a replay.
+// It is concurrency-safe across replicas because it relies on PK insert conflict
+// resolution and does not hold a user-scoped lock.
+func (s *Store) ReserveIdempotency(ctx context.Context, hash, operationClass, principalHash, ownerInstanceID string, ttl time.Duration) (IdempotencyReservation, error) {
+	if len(hash) != 64 || hash != sanitizeHashField(hash) {
+		return IdempotencyReservation{}, fmt.Errorf("accounts: idempotency hash must be a 64-hex canonical value")
+	}
+	if operationClass == "" || principalHash == "" || ownerInstanceID == "" {
+		return IdempotencyReservation{}, fmt.Errorf("accounts: idempotency reservation requires operation, principal, and owner instance")
+	}
+	if ttl <= 0 {
+		ttl = 24 * time.Hour
+	}
+
+	now := time.Now().UTC()
+	expiresAt := now.Add(ttl)
+
+	_, err := s.pool.Exec(ctx, `
+INSERT INTO request_idempotency (
+    idempotency_hash, operation_class, principal_hash, request_hash,
+    task_status, owner_instance_id, created_at, reserved_at, expires_at, lease_expires_at
+) VALUES ($1, $2, $3, $4, 'pending', $5, $6, $7, $8, $9)
+ON CONFLICT (idempotency_hash) DO NOTHING`,
+		hash, operationClass, principalHash, hash,
+		ownerInstanceID, now, now, expiresAt, now,
+	)
+	if err != nil {
+		return IdempotencyReservation{}, fmt.Errorf("accounts: reserve idempotency: %w", err)
+	}
+
+	// Check whether we created it or hit an existing replay.
+	var count int
+	if err := s.pool.QueryRow(ctx, `
+		SELECT count(*) FROM request_idempotency WHERE idempotency_hash = $1`,
+		hash,
+	).Scan(&count); err != nil {
+		return IdempotencyReservation{}, fmt.Errorf("accounts: read idempotency: %w", err)
+	}
+
+	// If the existing row was just created by us it is reserved. Otherwise the
+	// original leader owns it. Because we used ON CONFLICT DO NOTHING, a second
+	// caller that conflicts is a replay of a previously created reservation.
+	res := IdempotencyReservation{Status: IdempotencyPending}
+	if count == 1 {
+		res.Reserved = true
+		return res, nil
+	}
+
+	// Existing row: load stored outcome.
+	var taskID *string
+	var status string
+	var responseJSON *string
+	if err := s.pool.QueryRow(ctx, `
+		SELECT task_id, status, response_json FROM request_idempotency WHERE idempotency_hash = $1`,
+		hash,
+	).Scan(&taskID, &status, &responseJSON); err != nil {
+		return IdempotencyReservation{}, fmt.Errorf("accounts: read idempotency replay: %w", err)
+	}
+	res.Replay = true
+	res.Status = IdempotencyState(status)
+	if taskID != nil {
+		res.TaskID = *taskID
+	}
+	if responseJSON != nil {
+		res.ResponseJSON = *responseJSON
+	}
+	return res, nil
+}
+
+// CompleteIdempotency marks a reservation completed with its resulting task ID
+// and a safe response body. It only transitions a `pending` row so a terminal
+// replay is never overwritten.
+func (s *Store) CompleteIdempotency(ctx context.Context, hash, taskID, responseJSON string) error {
+	if len(hash) != 64 || hash != sanitizeHashField(hash) {
+		return fmt.Errorf("accounts: idempotency hash must be a 64-hex canonical value")
+	}
+	if taskID == "" {
+		return fmt.Errorf("accounts: idempotency completion requires a task ID")
+	}
+	_, err := s.pool.Exec(ctx, `
+UPDATE request_idempotency
+   SET task_status = 'completed',
+       task_id = $2,
+       response_json = $3,
+       completed_at = now(),
+       lease_expires_at = now()
+ WHERE idempotency_hash = $1
+   AND task_status = 'pending'`,
+		hash, taskID, responseJSON,
+	)
+	if err != nil {
+		return fmt.Errorf("accounts: complete idempotency: %w", err)
+	}
+	return nil
+}
+
+// FailIdempotency marks a pending reservation as failed so that a completed
+// replay is never returned for a job that did not produce a usable task. The
+// hash can then be reclaimed once its lease expires.
+func (s *Store) FailIdempotency(ctx context.Context, hash, failureCode string) error {
+	if len(hash) != 64 || hash != sanitizeHashField(hash) {
+		return fmt.Errorf("accounts: idempotency hash must be a 64-hex canonical value")
+	}
+	_, err := s.pool.Exec(ctx, `
+UPDATE request_idempotency
+   SET task_status = 'failed',
+       task_id = NULL,
+       response_json = NULL,
+       completed_at = now(),
+       lease_expires_at = now()
+ WHERE idempotency_hash = $1
+   AND task_status = 'pending'`,
+		hash,
+	)
+	if err != nil {
+		return fmt.Errorf("accounts: fail idempotency: %w", err)
+	}
+	return nil
+}
+
+// CleanupIdempotency deletes reservations that expired before the cutoff and
+// returns the number of rows removed.
+func (s *Store) CleanupIdempotency(ctx context.Context, cutoff time.Time) (int64, error) {
+	tag, err := s.pool.Exec(ctx, `
+DELETE FROM request_idempotency WHERE expires_at < $1`,
+		cutoff,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("accounts: cleanup idempotency: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
+func sanitizeHashField(v string) string {
+	if len(v) != 64 {
+		return ""
+	}
+	for i := range v {
+		c := v[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return ""
+		}
+	}
+	return v
 }

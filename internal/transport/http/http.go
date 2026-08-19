@@ -900,6 +900,7 @@ type Server struct {
 	version   string
 	telegram  http.Handler
 	readiness *ReadinessDeps
+	stats     *accounts.StatFlusher
 }
 
 func New(cfg Config, log *slog.Logger, service *downloader.Service, store accounts.Repository, pool *browser.Pool, version string, telegram http.Handler, readiness *ReadinessDeps) (*Server, error) {
@@ -916,6 +917,11 @@ func New(cfg Config, log *slog.Logger, service *downloader.Service, store accoun
 		return nil, fmt.Errorf("http transport: browser cookie pool is required")
 	}
 	return &Server{cfg: cfg, log: log, service: service, store: store, pool: pool, version: version, telegram: telegram, readiness: readiness}, nil
+}
+
+// SetStatFlusher attaches the async stats flusher to the HTTP transport.
+func (s *Server) SetStatFlusher(f *accounts.StatFlusher) {
+	s.stats = f
 }
 func (s *Server) Handler(ctx context.Context) http.Handler {
 	media := &mediaHandler{service: s.service}
@@ -962,6 +968,10 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 	nuxt.Handle("GET /v1/internal/operator/users/{id}/activity", operatorAuth(TimedHandler(users.activity)))
 	nuxt.Handle("PATCH /v1/internal/operator/users/{id}/plan", operatorAuth(TimedHandler(users.setPlan)))
 	nuxt.Handle("PATCH /v1/internal/operator/users/{id}/status", operatorAuth(TimedHandler(users.setStatus)))
+	if accountStore, ok := s.store.(*accounts.Store); ok {
+		stats := &siteStatsHandler{store: accountStore}
+		nuxt.Handle("GET /v1/internal/stats", TimedHandler(stats.handleStats))
+	}
 	if runtimeStore, ok := s.store.(accounts.RuntimeTaskStore); ok {
 		rt := newOperatorRuntimeHandler(runtimeStore, s.log)
 		nuxt.Handle("GET /v1/internal/operator/runtime/tasks", operatorAuth(TimedHandler(rt.listTasks)))
@@ -970,6 +980,9 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 		nuxt.Handle("GET /v1/internal/operator/runtime/health", operatorAuth(TimedHandler(rt.health)))
 	}
 	nuxtHandler := Chain(nuxt, SecurityHeadersHardened(), Recover(s.log), RequestIDAssign(), Logger(s.log), Compress(), BodyLimit(s.cfg.BodySizeLimitMB), auth.InternalHMACAuth())
+	if s.stats != nil {
+		nuxtHandler = Chain(nuxtHandler, StatsMiddleware(s.stats, "web"))
+	}
 	root := http.NewServeMux()
 	root.HandleFunc("GET /health", health.legacyHealthHandler)
 	root.HandleFunc("GET /health/live", health.liveHandler)
@@ -987,13 +1000,20 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 	root.HandleFunc("DELETE /v1/cookies/{id}", internalOnly(TimedHandler(cookies.remove)))
 	registerPprof(root, s.log)
 	rootHandler := Chain(root, SecurityHeadersHardened(), Recover(s.log), RequestIDAssign(), Logger(s.log), Compress(), CORSHardened(s.cfg.AllowedOrigin), RateLimit(ctx, s.cfg.RateLimitRPM), BodyLimit(s.cfg.BodySizeLimitMB))
+	if s.stats != nil {
+		rootHandler = Chain(rootHandler, StatsMiddleware(s.stats, "api"))
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/webhook/telegram" && r.Method == http.MethodPost:
 			if s.telegram == nil {
 				http.Error(w, "Telegram webhook not configured", http.StatusServiceUnavailable)
 			} else {
-				Chain(s.telegram, SecurityHeadersHardened(), Recover(s.log), RequestIDAssign(), Logger(s.log), BodyLimitBytes(s.cfg.TelegramMaxBodyBytes)).ServeHTTP(w, r)
+				handler := Chain(s.telegram, SecurityHeadersHardened(), Recover(s.log), RequestIDAssign(), Logger(s.log), BodyLimitBytes(s.cfg.TelegramMaxBodyBytes))
+				if s.stats != nil {
+					handler = Chain(handler, StatsMiddleware(s.stats, "telegram"))
+				}
+				handler.ServeHTTP(w, r)
 			}
 		case strings.HasPrefix(r.URL.Path, "/v1/web/") || strings.HasPrefix(r.URL.Path, "/v1/internal/operator/"):
 			nuxtHandler.ServeHTTP(w, r)

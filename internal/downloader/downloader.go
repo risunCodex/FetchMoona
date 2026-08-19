@@ -82,6 +82,12 @@ type Engine interface {
 	ResolvePath(baseName string) string
 	// Tracker exposes the bounded subscriber hub for event-driven callers.
 	Tracker() *engine.ProgressTracker
+	// AcquireLease increments the lease counter for an artifact at fullPath
+	// so cleanup cannot remove it while it is being served.
+	AcquireLease(fullPath string) (string, error)
+	// ReleaseLease decrements the lease counter for fullPath. It is safe to
+	// call Release for a path that was never leased or is already at zero.
+	ReleaseLease(fullPath string) (string, int)
 }
 
 // IdempotencyStore is the bounded persistent request-idempotency boundary.
@@ -548,6 +554,24 @@ func (s *Service) ResolvePath(baseName string) string {
 		return ""
 	}
 	return s.engine.ResolvePath(baseName)
+}
+
+// AcquireLease increments the artifact lease counter for the resolved path
+// so attempt cleanup cannot reclaim the file while it is being served.
+func (s *Service) AcquireLease(fullPath string) (string, error) {
+	if s.engine == nil {
+		return "", engine.ErrLeasePathInvalid
+	}
+	return s.engine.AcquireLease(fullPath)
+}
+
+// ReleaseLease decrements the artifact lease counter for fullPath. Safe to
+// call multiple times and safe to call for a path that was never leased.
+func (s *Service) ReleaseLease(fullPath string) (string, int) {
+	if s.engine == nil {
+		return "", 0
+	}
+	return s.engine.ReleaseLease(fullPath)
 }
 
 // mediaProbeSem bounds global and per-host concurrent media probes so a large

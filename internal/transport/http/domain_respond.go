@@ -19,7 +19,9 @@ func WriteDomainError(r *http.Request, w http.ResponseWriter, err error) {
 	if de.RetryAfter > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(int(de.RetryAfter.Seconds())))
 	}
-	WriteErrorData(w, status, string(de.Code), de.SafeMessage, nil, elapsedFromCtx(r.Context()))
+	unified := UnifiedFor(de.Code)
+	_, message := Resolve(unified)
+	WriteErrorData(w, status, string(unified), message, nil, elapsedFromCtx(r.Context()))
 }
 
 func respondDomainErr(r *http.Request, w http.ResponseWriter, err error) {

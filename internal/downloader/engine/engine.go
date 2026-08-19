@@ -2,11 +2,12 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,18 +24,19 @@ import (
 type Status string
 
 const (
-	StatusQueued      Status = "queued"
-	StatusDownloading Status = "downloading"
-	StatusAssembling  Status = "assembling"
-	StatusCompleted   Status = "completed"
-	StatusFailed      Status = "failed"
-	StatusCancelled   Status = "cancelled"
+	StatusQueued       Status = "queued"
+	StatusDownloading  Status = "downloading"
+	StatusAssembling   Status = "assembling"
+	StatusDiskPressure Status = "disk_pressure"
+	StatusCompleted    Status = "completed"
+	StatusFailed       Status = "failed"
+	StatusCancelled    Status = "cancelled"
 )
 
 // IsTerminal reports whether the status is a final state.
 func (s Status) IsTerminal() bool {
 	switch s {
-	case StatusCompleted, StatusFailed, StatusCancelled:
+	case StatusDiskPressure, StatusCompleted, StatusFailed, StatusCancelled:
 		return true
 	default:
 		return false
@@ -80,6 +82,18 @@ type Config struct {
 	AudioOnly              bool              // if true, convert downloaded source to audio format
 	Format                 string            // target format for audio_only conversion (mp3, m4a, aac)
 	MinDiskSpaceGB         int               // minimum free disk space in GB (default 5)
+	// CompletedFileTTL bounds how long a finished artifact is kept on disk
+	// before Cleanup/CleanupOlderThan considers it stale. The default (35m)
+	// matches the design: long enough to serve a paused download, short
+	// enough to free disk for the next task.
+	CompletedFileTTL time.Duration
+	// PartialFileTTL bounds how long a .part / .dl_* / .merge_* / .convert_*
+	// orphan may remain before cleanup reclaims it. The default (5m) is
+	// short enough to avoid leaking chunk workspaces after a crashed task.
+	PartialFileTTL time.Duration
+	// LeaseCapacity caps the number of distinct paths the lease registry
+	// tracks concurrently. Zero falls back to the registry default (4096).
+	LeaseCapacity int
 }
 
 // DefaultConfig returns sensible download defaults.
@@ -93,6 +107,8 @@ func DefaultConfig() Config {
 		QueueTimeout:           10 * time.Second,
 		StaleTimeout:           100 * time.Second,
 		MaxFileSize:            892 * 1024 * 1024,
+		CompletedFileTTL:       35 * time.Minute,
+		PartialFileTTL:         5 * time.Minute,
 	}
 }
 
@@ -117,311 +133,14 @@ func (c Config) withDefaults() Config {
 	if c.MaxFileSize <= 0 {
 		c.MaxFileSize = d.MaxFileSize
 	}
+	if c.CompletedFileTTL <= 0 {
+		c.CompletedFileTTL = d.CompletedFileTTL
+	}
+	if c.PartialFileTTL <= 0 {
+		c.PartialFileTTL = d.PartialFileTTL
+	}
 	return c
 }
-
-// ProgressEvent represents the current state of a download task.
-type ProgressEvent struct {
-	TaskID     string  `json:"task_id"`
-	Downloaded int64   `json:"downloaded"`
-	TotalSize  int64   `json:"total_size"`
-	Speed      float64 `json:"speed_bps"`
-	ChunksDone int     `json:"chunks_done"`
-	Status     Status  `json:"status"`
-}
-
-// trackerEntry holds a task and its rate state.
-// Uses atomic values for frequently updated fields to reduce lock contention.
-type trackerEntry struct {
-	task       Task
-	downloaded atomic.Int64 // atomic: updated frequently by chunks
-	chunksDone atomic.Int32 // atomic: updated frequently by chunks
-	status     atomic.Int32 // atomic: status as int32
-	lastBytes  atomic.Int64 // atomic: for speed calculation
-	lastTime   time.Time
-	speed      float64
-	mu         sync.Mutex // only for speed calculation and time updates
-}
-
-// ProgressTracker stores task state and evicts old tasks.
-type ProgressTracker struct {
-	mu      sync.RWMutex
-	entries map[string]*trackerEntry
-	hub     *TaskSubscriberHub
-}
-
-// NewTracker creates an empty progress tracker.
-func NewTracker() *ProgressTracker {
-	return &ProgressTracker{entries: make(map[string]*trackerEntry), hub: NewSubscriberHub()}
-}
-
-// Subscribe returns a task-scoped subscription seeded with the current state.
-// Callers use it to observe progress and terminal delivery without polling.
-func (t *ProgressTracker) Subscribe(id string) (*TaskSubscription, error) {
-	task, ok := t.GetTask(id)
-	if !ok {
-		return nil, fmt.Errorf("tracker: task not found: %s", id)
-	}
-	return t.hub.Subscribe(id, task)
-}
-
-// Unsubscribe drops every subscriber for a task.
-func (t *ProgressTracker) Unsubscribe(id string) {
-	t.hub.Unsubscribe(id)
-}
-
-// publish emits the current snapshot to all subscribers of id.
-func (t *ProgressTracker) publish(id string) {
-	task, ok := t.GetTask(id)
-	if !ok {
-		return
-	}
-	t.hub.Publish(id, task)
-}
-
-// Register adds a new task to the tracker.
-func (t *ProgressTracker) Register(task Task) {
-	e := &trackerEntry{
-		task:     task,
-		lastTime: time.Now(),
-	}
-	e.downloaded.Store(0)
-	e.chunksDone.Store(0)
-	e.status.Store(statusToInt(task.Status))
-	e.lastBytes.Store(0)
-
-	t.mu.Lock()
-	t.entries[task.ID] = e
-	t.mu.Unlock()
-}
-
-// Update records new progress for a task.
-// Uses atomic operations to avoid lock contention.
-func (t *ProgressTracker) Update(id string, downloaded int64, chunksDone int) {
-	t.mu.RLock()
-	e, ok := t.entries[id]
-	t.mu.RUnlock()
-	if !ok {
-		return
-	}
-
-	// Atomic updates - no lock needed
-	e.downloaded.Store(downloaded)
-	e.chunksDone.Store(int32(chunksDone))
-	e.status.Store(statusToInt(StatusDownloading))
-
-	// Update sync fields (task struct) with lock
-	e.task.Downloaded = downloaded
-	e.task.ChunksDone = chunksDone
-	e.task.Status = StatusDownloading
-
-	// Speed calculation with minimal lock
-	e.mu.Lock()
-	now := time.Now()
-	lastBytes := e.lastBytes.Load()
-	if dt := now.Sub(e.lastTime).Seconds(); dt > 0 {
-		instSpeed := float64(downloaded-lastBytes) / dt
-		if e.speed == 0 {
-			e.speed = instSpeed
-		} else {
-			// Exponential moving average to smooth the reported speed.
-			e.speed = 0.7*e.speed + 0.3*instSpeed
-		}
-	}
-	e.lastBytes.Store(downloaded)
-	e.lastTime = now
-	e.mu.Unlock()
-
-	t.publish(id)
-}
-
-// SetTotal records the total size and chunk count once known.
-func (t *ProgressTracker) SetTotal(id string, total int64, chunksTotal int) {
-	t.mu.RLock()
-	e, ok := t.entries[id]
-	t.mu.RUnlock()
-	if ok {
-		e.task.TotalSize = total
-		e.task.ChunksTotal = chunksTotal
-		t.publish(id)
-	}
-}
-
-// SetStatus updates a task's status.
-func (t *ProgressTracker) SetStatus(id string, status Status) {
-	t.mu.RLock()
-	e, ok := t.entries[id]
-	t.mu.RUnlock()
-	if ok {
-		e.status.Store(statusToInt(status))
-		e.task.Status = status
-		t.publish(id)
-	}
-}
-
-// Complete marks a task as completed.
-func (t *ProgressTracker) Complete(id, outputPath string) {
-	t.finish(id, StatusCompleted, outputPath, "")
-}
-
-// Fail marks a task as failed with an error message.
-func (t *ProgressTracker) Fail(id, errMsg string) {
-	t.finish(id, StatusFailed, "", errMsg)
-}
-
-// Cancel marks a task as cancelled. Returns an error if the task is unknown.
-func (t *ProgressTracker) Cancel(id string) error {
-	t.mu.RLock()
-	_, ok := t.entries[id]
-	t.mu.RUnlock()
-	if !ok {
-		return fmt.Errorf("task not found: %s", id)
-	}
-	t.finish(id, StatusCancelled, "", "")
-	return nil
-}
-
-// finish applies a terminal status to a task.
-func (t *ProgressTracker) finish(id string, status Status, outputPath, errMsg string) {
-	t.mu.RLock()
-	e, ok := t.entries[id]
-	t.mu.RUnlock()
-	if !ok {
-		return
-	}
-
-	e.status.Store(statusToInt(status))
-	e.task.Status = status
-	e.task.CompletedAt = time.Now()
-	if outputPath != "" {
-		// Store only the base filename — never expose absolute server paths
-		// in API responses (the file handler resolves base→full internally).
-		e.task.OutputPath = filepath.Base(outputPath)
-	}
-	if errMsg != "" {
-		e.task.Error = errMsg
-	}
-	t.publish(id)
-}
-
-// GetTask returns a copy of a task's current state.
-// Uses atomic reads for frequently updated fields.
-func (t *ProgressTracker) GetTask(id string) (Task, bool) {
-	t.mu.RLock()
-	e, ok := t.entries[id]
-	t.mu.RUnlock()
-	if !ok {
-		return Task{}, false
-	}
-
-	// Return task with atomic values for consistency
-	task := e.task
-	task.Downloaded = e.downloaded.Load()
-	task.ChunksDone = int(e.chunksDone.Load())
-	task.Status = intToStatus(e.status.Load())
-	return task, true
-}
-
-// DownloadStats holds aggregate download statistics for the health endpoint.
-type DownloadStats struct {
-	Active    int     `json:"active"`
-	Queued    int     `json:"queued"`
-	Completed int     `json:"completed"`
-	Failed    int     `json:"failed"`
-	TotalDone int     `json:"total_done"`
-	SpeedBPS  float64 `json:"speed_bps"`
-}
-
-// Stats returns aggregate download statistics.
-func (t *ProgressTracker) Stats() DownloadStats {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-
-	var s DownloadStats
-	for _, e := range t.entries {
-		status := intToStatus(e.status.Load())
-		switch status {
-		case StatusDownloading, StatusAssembling:
-			s.Active++
-			e.mu.Lock()
-			s.SpeedBPS += e.speed
-			e.mu.Unlock()
-		case StatusQueued:
-			s.Queued++
-		case StatusCompleted:
-			s.Completed++
-		case StatusFailed:
-			s.Failed++
-		}
-	}
-	s.TotalDone = s.Completed + s.Failed
-	return s
-}
-
-// EvictExpired removes terminal tasks older than ttl and closes their
-// subscribers. Returns the count evicted.
-func (t *ProgressTracker) EvictExpired(ttl time.Duration) int {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	cutoff := time.Now().Add(-ttl)
-	evicted := 0
-	for id, e := range t.entries {
-		status := intToStatus(e.status.Load())
-		if status.IsTerminal() && !e.task.CompletedAt.IsZero() && e.task.CompletedAt.Before(cutoff) {
-			delete(t.entries, id)
-			evicted++
-		}
-	}
-	if evicted > 0 {
-		for id := range t.entries {
-			t.hub.Unsubscribe(id)
-		}
-	}
-	return evicted
-}
-
-// EvictOverflow keeps the tracker under max entries by removing the oldest
-// completed tasks first. Returns the count evicted.
-func (t *ProgressTracker) EvictOverflow(max int) int {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	if len(t.entries) <= max {
-		return 0
-	}
-
-	type ref struct {
-		id   string
-		when time.Time
-	}
-	var terminal []ref
-	for id, e := range t.entries {
-		status := intToStatus(e.status.Load())
-		if status.IsTerminal() {
-			terminal = append(terminal, ref{id: id, when: e.task.CompletedAt})
-		}
-	}
-	sort.Slice(terminal, func(i, j int) bool {
-		return terminal[i].when.Before(terminal[j].when)
-	})
-
-	evicted := 0
-	for _, r := range terminal {
-		if len(t.entries) <= max {
-			break
-		}
-		delete(t.entries, r.id)
-		evicted++
-	}
-	if evicted > 0 {
-		for id := range t.entries {
-			t.hub.Unsubscribe(id)
-		}
-	}
-	return evicted
-}
-
 // Helper functions to convert between Status and int32 for atomic operations
 func statusToInt(s Status) int32 {
 	switch s {
@@ -431,6 +150,8 @@ func statusToInt(s Status) int32 {
 		return 1
 	case StatusAssembling:
 		return 2
+	case StatusDiskPressure:
+		return 6
 	case StatusCompleted:
 		return 3
 	case StatusFailed:
@@ -450,6 +171,8 @@ func intToStatus(i int32) Status {
 		return StatusDownloading
 	case 2:
 		return StatusAssembling
+	case 6:
+		return StatusDiskPressure
 	case 3:
 		return StatusCompleted
 	case 4:
@@ -723,9 +446,7 @@ func mapDownloadStatus(s Status) accounts.TaskStatus {
 	switch s {
 	case StatusQueued:
 		return accounts.TaskStatusQueued
-	case StatusDownloading:
-		return accounts.TaskStatusActive
-	case StatusAssembling:
+	case StatusDownloading, StatusAssembling, StatusDiskPressure:
 		return accounts.TaskStatusActive
 	case StatusCompleted:
 		return accounts.TaskStatusCompleted
@@ -747,9 +468,15 @@ type Engine struct {
 	slots        chan struct{} // server-wide download concurrency limiter
 	diskChecker  DiskSpaceChecker
 	artifactRoot string
+	// leases tracks reference-counted serves on completed artifacts so cleanup
+	// cannot delete a file while it is being served. The registry is rooted at
+	// artifactRoot and rejects paths that escape it.
+	leases *LeaseRegistry
 
-	mu      sync.Mutex
-	cancels map[string]context.CancelFunc
+	mu           sync.Mutex
+	cancels      map[string]context.CancelFunc
+	shuttingDown bool
+	wg           sync.WaitGroup
 
 	// Per-IP download limiter
 	ipTrackerMu sync.RWMutex
@@ -779,10 +506,11 @@ func NewEngine(client *browser.Client, cfg Config, artifactRoot string) *Engine 
 	if maxPerIP <= 0 {
 		maxPerIP = 3
 	}
+	resolved := cfg.withDefaults()
 	return &Engine{
 		client:         client,
 		tracker:        NewTracker(),
-		config:         cfg.withDefaults(),
+		config:         resolved,
 		log:            slog.Default(),
 		slots:          make(chan struct{}, maxDL),
 		cancels:        make(map[string]context.CancelFunc),
@@ -791,6 +519,7 @@ func NewEngine(client *browser.Client, cfg Config, artifactRoot string) *Engine 
 		minDiskSpaceGB: cfg.MinDiskSpaceGB,
 		diskChecker:    &DefaultDiskSpaceChecker{},
 		artifactRoot:   artifactRoot,
+		leases:         NewLeaseRegistry(artifactRoot, resolved.LeaseCapacity),
 		instanceID:     uuid.NewString(),
 	}
 }
@@ -807,6 +536,44 @@ func (e *Engine) GetTask(id string) (Task, bool) { return e.tracker.GetTask(id) 
 // ResolvePath resolves a base filename to its full path within the engine's output directory.
 func (e *Engine) ResolvePath(baseName string) string {
 	return filepath.Join(e.config.OutputDir, filepath.Base(baseName))
+}
+
+// Leases exposes the artifact lease registry so callers (file handler,
+// external tests) can acquire and release serve-side references.
+func (e *Engine) Leases() *LeaseRegistry { return e.leases }
+
+// Config returns the resolved engine configuration. The returned value is a
+// copy of the internal config; callers may not mutate it to change engine
+// behaviour. It is read by the server maintenance loop to apply coordinated
+// TTL cleanup.
+func (e *Engine) Config() Config { return e.config }
+
+// AcquireLease increments the lease counter for an artifact at fullPath.
+// The path must be confined to the engine's artifact root; otherwise the
+// call fails closed with ErrLeasePathInvalid.
+func (e *Engine) AcquireLease(fullPath string) (string, error) {
+	if e.leases == nil {
+		return "", ErrLeasePathInvalid
+	}
+	return e.leases.Acquire(fullPath)
+}
+
+// ReleaseLease decrements the lease counter for fullPath and is safe to
+// call multiple times. The release path is normalised identically to the
+// acquire path so callers may pass any equivalent representation.
+func (e *Engine) ReleaseLease(fullPath string) (string, int) {
+	if e.leases == nil {
+		return "", 0
+	}
+	return e.leases.Release(fullPath)
+}
+
+// IsLeased reports whether fullPath currently holds a non-zero lease.
+func (e *Engine) IsLeased(fullPath string) bool {
+	if e.leases == nil {
+		return false
+	}
+	return e.leases.Leased(fullPath)
 }
 
 // Stats returns aggregate download statistics.
@@ -827,11 +594,51 @@ func (e *Engine) Cancel(id string) error {
 // CancelAll aborts all running downloads. Used during graceful shutdown.
 func (e *Engine) CancelAll() {
 	e.mu.Lock()
+	cancels := make(map[string]context.CancelFunc, len(e.cancels))
 	for id, cancel := range e.cancels {
-		cancel()
-		delete(e.cancels, id)
+		cancels[id] = cancel
 	}
 	e.mu.Unlock()
+	for id, cancel := range cancels {
+		cancel()
+		_ = e.tracker.Cancel(id)
+	}
+}
+
+// ErrShuttingDown is returned when new work is submitted after shutdown starts.
+var ErrShuttingDown = errors.New("engine: shutting down")
+
+// Shutdown rejects new work, cancels every queued or running task, closes task
+// subscribers, waits for child goroutines, then removes temporary artifacts.
+func (e *Engine) Shutdown(ctx context.Context) error {
+	e.mu.Lock()
+	if !e.shuttingDown {
+		e.shuttingDown = true
+	}
+	cancels := make(map[string]context.CancelFunc, len(e.cancels))
+	for id, cancel := range e.cancels {
+		cancels[id] = cancel
+	}
+	e.mu.Unlock()
+
+	for id, cancel := range cancels {
+		cancel()
+		_ = e.tracker.Cancel(id)
+	}
+	e.tracker.CloseSubscribers()
+
+	done := make(chan struct{})
+	go func() {
+		e.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-done:
+	}
+	_, err := e.Cleanup()
+	return err
 }
 
 // acquireIPSlot checks and increments the per-IP download counter.
@@ -892,31 +699,59 @@ func (e *Engine) GetActiveIPCount(ip string) int {
 type DiskSpaceError struct {
 	AvailableBytes int64
 	RequiredGB     int
+	RequiredBytes  int64
+	ProjectedBytes int64
+	Path           string
 }
 
 func (e *DiskSpaceError) Error() string {
-	return fmt.Sprintf("insufficient disk space: %.2fGB available, need %dGB",
-		float64(e.AvailableBytes)/(1024*1024*1024), e.RequiredGB)
+	return fmt.Sprintf("insufficient disk space: %.2fGB available, need %.2fGB",
+		float64(e.AvailableBytes)/(1024*1024*1024),
+		float64(e.RequiredBytes)/(1024*1024*1024))
 }
 
 // checkDiskSpace verifies free disk space before starting a download.
 // minGB <= 0 disables the check for this start.
 func (e *Engine) checkDiskSpace(minGB int) error {
-	if minGB <= 0 {
-		return nil
-	}
+	return e.checkDiskAdmission(e.config.OutputDir, minGB, 0)
+}
 
-	available, err := e.diskChecker.GetAvailableSpace(e.config.OutputDir)
+// checkDiskAdmission preserves the configured free-space floor after reserving
+// enough room for the projected artifact and its temporary transfer copy.
+func (e *Engine) checkDiskAdmission(path string, minGB int, projectedBytes int64) error {
+	if minGB <= 0 {
+		minGB = 0
+	}
+	available, err := e.diskChecker.GetAvailableSpace(path)
 	if err != nil {
 		return fmt.Errorf("failed to check disk space: %w", err)
 	}
-
-	minBytes := int64(minGB) * 1024 * 1024 * 1024
-	if available < minBytes {
-		return &DiskSpaceError{AvailableBytes: available, RequiredGB: minGB}
+	floorBytes := int64(minGB) * 1024 * 1024 * 1024
+	required := floorBytes
+	if projectedBytes > 0 {
+		if projectedBytes > (math.MaxInt64-floorBytes)/2 {
+			required = math.MaxInt64
+		} else {
+			required += projectedBytes * 2
+		}
 	}
-
+	if available < required {
+		return &DiskSpaceError{
+			AvailableBytes: available,
+			RequiredGB:     minGB,
+			RequiredBytes:  required,
+			ProjectedBytes: projectedBytes,
+			Path:           path,
+		}
+	}
 	return nil
+}
+
+// SetDiskSpaceChecker replaces the filesystem probe for deterministic tests.
+func (e *Engine) SetDiskSpaceChecker(checker DiskSpaceChecker) {
+	if checker != nil {
+		e.diskChecker = checker
+	}
 }
 
 // Start begins an async download and returns its task ID immediately.
@@ -945,7 +780,7 @@ func (e *Engine) Start(ctx context.Context, url string, override Config, clientI
 	if minGB <= 0 {
 		minGB = e.minDiskSpaceGB
 	}
-	if err := e.checkDiskSpace(minGB); err != nil {
+	if err := e.checkDiskAdmission(cfg.OutputDir, minGB, 0); err != nil {
 		if clientIP != "" {
 			e.releaseIPSlot(clientIP)
 		}
@@ -961,15 +796,24 @@ func (e *Engine) Start(ctx context.Context, url string, override Config, clientI
 		Owner:      owner,
 		InstanceID: e.instanceID,
 	}
-	e.tracker.Register(task)
-
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	e.mu.Lock()
+	if e.shuttingDown {
+		e.mu.Unlock()
+		cancel()
+		if clientIP != "" {
+			e.releaseIPSlot(clientIP)
+		}
+		return "", ErrShuttingDown
+	}
+	e.tracker.Register(task)
 	e.cancels[id] = cancel
+	e.wg.Add(1)
 	e.mu.Unlock()
 
 	go func() {
 		defer func() {
+			e.wg.Done()
 			if rec := recover(); rec != nil {
 				e.log.Error("download goroutine panic recovered",
 					slog.String("task", id), slog.Any("panic", rec))
@@ -1005,6 +849,11 @@ func (e *Engine) Start(ctx context.Context, url string, override Config, clientI
 		if err := e.run(runCtx, id, url, cfg); err != nil {
 			if runCtx.Err() != nil {
 				e.log.Info("download cancelled", slog.String("task", id))
+				return
+			}
+				var pressure *DiskSpaceError
+				if errors.As(err, &pressure) {
+					e.log.Warn("download rejected by disk pressure", slog.String("task", id))
 				return
 			}
 			e.log.Warn("download failed", slog.String("task", id), slog.String("error", err.Error()))
@@ -1089,6 +938,15 @@ func (e *Engine) run(ctx context.Context, id, url string, cfg Config) error {
 
 	if cfg.MaxFileSize > 0 && size > cfg.MaxFileSize {
 		return fmt.Errorf("file too large: %d bytes (max %d)", size, cfg.MaxFileSize)
+	}
+	if size > 0 {
+		if err := e.checkDiskAdmission(cfg.OutputDir, cfg.MinDiskSpaceGB, size); err != nil {
+			var pressure *DiskSpaceError
+			if errors.As(err, &pressure) {
+				e.tracker.DiskPressure(id, pressure.Error())
+			}
+			return err
+		}
 	}
 
 	// Use probe filename as fallback if no explicit filename set.

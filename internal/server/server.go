@@ -165,6 +165,7 @@ type Server struct {
 	telegramClosers []func()
 	http            *http.Server
 	readiness       *httptransport.ReadinessDeps
+	statFlusher     *accounts.StatFlusher
 	closeOnce       sync.Once
 }
 
@@ -191,6 +192,8 @@ func New(cfg Config) (*Server, error) {
 			store.Close()
 			return nil, err
 		}
+		coalescer := accounts.NewAPIKeyLastSeenCoalescer(store, accounts.APIKeyCoalescerConfig{})
+		store.SetKeyCoalescer(coalescer)
 	} else {
 		return nil, fmt.Errorf("server: account store is required; set ACCOUNTS_ENABLED=true and DATABASE_URL")
 	}
@@ -268,6 +271,11 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		s.closeTelegram()
 		return fail(err)
+	}
+	if store != nil {
+		flusher := accounts.NewStatFlusher(store, accounts.StatFlusherConfig{})
+		s.statFlusher = flusher
+		httpRuntime.SetStatFlusher(flusher)
 	}
 	s.http = &http.Server{Handler: httpRuntime.Handler(context.Background()), ReadHeaderTimeout: cfg.ReadHeaderTimeout, ReadTimeout: cfg.ReadTimeout, WriteTimeout: cfg.WriteTimeout, IdleTimeout: cfg.IdleTimeout, MaxHeaderBytes: 1 << 20}
 	return s, nil
@@ -351,7 +359,15 @@ func (s *Server) newTelegram(ctx context.Context) (*telegramtransport.Runtime, [
 	if err != nil {
 		return nil, nil, err
 	}
-	runtime, err := telegramtransport.NewRuntime(telegramtransport.Config{Environment: s.cfg.Environment, BotToken: s.cfg.TelegramBotToken, WebhookURL: s.cfg.TelegramWebhookURL, WebhookSecret: s.cfg.TelegramWebhookSecret, RedisURL: s.cfg.TelegramRedisURL, AdminUserIDs: s.cfg.TelegramAdminIDs, MaxBodyBytes: s.cfg.TelegramMaxBodyBytes, ShutdownTimeout: s.cfg.ShutdownTimeout}, telegramtransport.Dependencies{Accounts: quota, Downloader: s.service, Callbacks: callbacks, Ready: &s.readiness.BotTelegramReachable})
+	// Wire durable Telegram update reservations when accounts are
+	// enabled. The accounts.Store satisfies the narrow UpdateReserver
+	// contract, so no second persistence path is introduced.
+	var updateReserver telegramtransport.UpdateReserver
+	if s.store != nil {
+		updateReserver = telegramUpdateReserverAdapter{store: s.store}
+	}
+	instanceID := hostnameOrDefault()
+	runtime, err := telegramtransport.NewRuntime(telegramtransport.Config{Environment: s.cfg.Environment, BotToken: s.cfg.TelegramBotToken, WebhookURL: s.cfg.TelegramWebhookURL, WebhookSecret: s.cfg.TelegramWebhookSecret, RedisURL: s.cfg.TelegramRedisURL, AdminUserIDs: s.cfg.TelegramAdminIDs, MaxBodyBytes: s.cfg.TelegramMaxBodyBytes, ShutdownTimeout: s.cfg.ShutdownTimeout}, telegramtransport.Dependencies{Accounts: quota, Downloader: s.service, Callbacks: callbacks, Ready: &s.readiness.BotTelegramReachable, UpdateReserver: updateReserver, InstanceID: instanceID, UpdateLeaseTTL: telegramtransport.DefaultTelegramUpdateLeaseTTL})
 	if err != nil {
 		for _, closeFn := range closers {
 			closeFn()
@@ -410,7 +426,29 @@ func envOr(k, d string) string {
 	}
 	return d
 }
+// telegramUpdateReserverAdapter narrows the accounts.Store to the
+// telegram.UpdateReserver contract used by the webhook ingress. Method
+// promotion keeps the durable reservation logic in the canonical
+// accounts package.
+type telegramUpdateReserverAdapter struct {
+	store *accounts.Store
+}
 
+// ReserveTelegramUpdate delegates to accounts.Store.
+func (a telegramUpdateReserverAdapter) ReserveTelegramUpdate(ctx context.Context, updateID int64, kind accounts.TelegramUpdateKind, ownerInstance string, leaseTTL time.Duration) (accounts.TelegramUpdateReserveOutcome, error) {
+	return a.store.ReserveTelegramUpdate(ctx, updateID, kind, ownerInstance, leaseTTL)
+}
+// hostnameOrDefault returns a stable per-replica identifier used to
+// record ownership on update reservations. It is never user-visible.
+func hostnameOrDefault() string {
+	if host, err := os.Hostname(); err == nil {
+		host = strings.TrimSpace(host)
+		if host != "" {
+			return "fetchmoona-telegram:" + host
+		}
+	}
+	return "fetchmoona-telegram"
+}
 // resolveDownloadDir picks an explicit DOWNLOAD_DIR when set, otherwise the first
 // writable candidate among /tmp/fetchmoona, OS temp, and ./.fetchmoona.
 func resolveDownloadDir(configured string) (string, error) {

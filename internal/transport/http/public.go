@@ -42,10 +42,19 @@ type accountBilling struct {
 	store           accountBillingStore
 	log             *slog.Logger
 	telemetryPepper string
+	keyToucher      keyToucher
+}
+
+type keyToucher interface {
+	Touch(keyID string)
 }
 
 func newAccountBilling(store accountBillingStore, log *slog.Logger, telemetryPepper string) *accountBilling {
-	return &accountBilling{store: store, log: log, telemetryPepper: telemetryPepper}
+	var toucher keyToucher
+	if t, ok := store.(keyToucher); ok {
+		toucher = t
+	}
+	return &accountBilling{store: store, log: log, telemetryPepper: telemetryPepper, keyToucher: toucher}
 }
 
 // PublicIdentity enforces authentication on the public root /v1/* API
@@ -138,6 +147,9 @@ func (b *accountBilling) resolvePublicAPIKey(w http.ResponseWriter, r *http.Requ
 	}
 	resolved, err := b.store.ResolveAPIKey(r.Context(), values[0])
 	if err == nil {
+		if b.keyToucher != nil {
+			b.keyToucher.Touch(resolved.APIKey.ID)
+		}
 		return accountAttribution{userID: resolved.User.ID, apiKeyID: resolved.APIKey.ID}, true
 	}
 	if errors.Is(err, accounts.ErrInvalidAPIKey) || errors.Is(err, accounts.ErrAPIKeyRevoked) ||

@@ -20,14 +20,40 @@ hop.
 
 ```text
 cmd/fetchmoona → internal/server composition root
-├── accounts/              PostgreSQL users, plans, API keys, quota, links, audits
+├── accounts/              identity, auth, quota, API keys, Telegram integration, runtime projections
+│   ├── types.go           shared domain types, validation errors, pure utilities
+│   ├── store.go           Store struct, pool config, migrations, cursor signing, user CRUD
+│   ├── auth.go            registration, OAuth, login, session authority, user list
+│   ├── apikeys.go         API key CRUD + last-seen write coalescer
+│   ├── quota.go           quota consumption, usage events, idempotency
+│   ├── telegram.go        Telegram callbacks, identities, link codes, update reservations
+│   └── retention.go       bounded batch cleanup sweeps
 ├── browser/               tls-client and server-owned cookie pool
-├── downloader/            transport-neutral media service, cache, policy
-│   └── engine/            transfers, artifacts, ffmpeg process operations
+├── downloader/            extraction cache/singleflight, SSRF validation, provider executor, billing
+│   └── engine/            task lifecycle, HTTP/Range transfer, FFmpeg, artifacts, leases
+│       ├── engine.go      core Engine struct, Start, Shutdown, disk admission
+│       ├── tracker.go     ProgressTracker, subscriber hub, stats, eviction
+│       ├── transfer.go    HTTP range download, chunk planning, assembly
+│       ├── ffmpeg.go      merge/convert via ffmpeg subprocess
+│       └── artifact.go    artifact leases, cleanup, resource limits
 ├── providers/             seven native providers + universal yt-dlp fallback
 └── transport/
     ├── http/              public API, HMAC web/operator ingress, health, cookies
+    │   ├── http.go        handler registration, middleware chain
+    │   ├── public.go      public ingest endpoints
+    │   ├── accounts.go    account self-serve routes
+    │   ├── internal.go    operator/admin routes
+    │   ├── downloader.go  download/status/SSE routes
+    │   ├── hmac.go        HMAC verification middleware
+    │   ├── auth.go        rate limiting, request auth, ingress hardening
+    │   ├── strict_decode.go   generic strict JSON decoder
+    │   └── typed_errors.go    domain error types
     └── telegram/          Telebot v4 webhook/polling and media delivery
+        ├── transport.go   Runtime, webhook setup, Run loop
+        ├── adapter.go     Actor, Account, Quota, domain model, delivery adapters
+        ├── commands.go    command dispatch: /start, /help, /status, /link, /download
+        ├── delivery.go    sendPhoto, sendDocument, sendMediaGroup, message editing
+        └── helpers.go     retry with backoff, progress coalescing, message formatting
 ```
 
 ```text
@@ -90,7 +116,7 @@ Plans are `free|premium|max`. Active API-key limits are free `0`, premium `2`,
 max `5`.
 
 Usage channels are independent: `web`, `api`, and `telegram`. Each has a
-rolling six-hour window from first use. A successful **cache miss** extraction
+rolling UTC calendar day that resets at `00:00 UTC`. A successful **cache miss** extraction
 charges one unit only after usable media exists. A valid extraction cache hit
 returns locally cached metadata, does not re-contact the source URL, and must
 not charge quota. Failed, unsupported, no-media, download, status/file, merge,
@@ -146,7 +172,10 @@ Telegram runs in the unified binary.
   callbacks and guest quota are in memory (guest limit 3).
 - `APP_ENV=production`: secret-verified HTTPS webhook at `/webhook/telegram`;
   PostgreSQL persists opaque callback actions (10-minute lifetime) and Redis
-  stores guest quota (30 per rolling six-hour window).
+  persists the unlinked-Telegram guest quota (30 per six-hour rolling TTL).
+  The user/global PostgreSQL quota (`user_usage`, `guest_usage`) is keyed on
+  a `usage_date DATE` column and resets at `00:00 UTC`; production must
+  use that schema, not the previous six-hour window.
 - Redis callback stores exist as an implementation option but are not used by
   the production composition root. `TELEGRAM_REDIS_URL`, not `REDIS_URL`, is
   the endpoint used by production Telegram guest quota.

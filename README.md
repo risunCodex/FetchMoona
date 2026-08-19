@@ -15,8 +15,8 @@ Telegram → FetchMoona telegram transport → shared downloader.Service
 
 - Native extraction for Facebook, Instagram, Pinterest, Pixiv, Threads,
   TikTok, and Twitter/X, with yt-dlp fallback for YouTube and other sites.
-- PostgreSQL accounts, API keys, Telegram links, and independent six-hour
-  `web`, `api`, and `telegram` quota windows.
+- PostgreSQL accounts, API keys, Telegram links, and a shared
+  `user_usage` / `guest_usage` UTC calendar-day quota that resets at `00:00 UTC`.
 - Valid extraction-cache hits return locally without source re-requests or
   quota deduction.
 - Download tasks, split-stream merging, format conversion, bounded artifacts,

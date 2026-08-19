@@ -1,12 +1,6 @@
 # ============================================================
-# FetchMoona-go — Multi-stage Docker build
+# FetchMoona-go — Reproducible & Verifiable Multi-stage Docker build
 # ============================================================
-
-# ============================================================
-# FetchMoona-go — Multi-stage Docker build
-# ============================================================
-# Builds the unified fetchmoona binary (API server + Telegram webhook).
-# Shares runtime dependencies (ffmpeg, yt-dlp, curl_cffi).
 
 # --- Stage 1: Build Go binary ---
 FROM golang:1.24-bookworm AS builder
@@ -22,7 +16,13 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
 # --- Stage 2: Runtime ---
 FROM debian:bookworm-slim
 
-# Install runtime deps: ffmpeg, python3, pip, ca-certs, deno (for yt-dlp YouTube)
+# Pinned runtime tool versions and checksums
+ARG DENO_VERSION=v2.2.3
+ARG DENO_SHA256=1e1b21ba370ea8ea46ce78d8a7c2b3e5cb6e952674e2d33451fc70a1a0cfc4eb
+ARG YTDLP_VERSION=2025.02.19
+ARG CURL_CFFI_VERSION=0.13.0
+
+# Install runtime dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     python3 \
@@ -32,15 +32,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     unzip \
     && rm -rf /var/lib/apt/lists/*
 
-# Install deno (required by yt-dlp for YouTube signature decryption)
-RUN curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh
+# Install checksum-verified Deno binary
+RUN curl -fsSL "https://github.com/denoland/deno/releases/download/${DENO_VERSION}/deno-x86_64-unknown-linux-gnu.zip" -o /tmp/deno.zip \
+    && echo "${DENO_SHA256}  /tmp/deno.zip" | sha256sum -c - \
+    && unzip -q /tmp/deno.zip -d /usr/local/bin \
+    && rm /tmp/deno.zip \
+    && chmod +x /usr/local/bin/deno
 
-# Install yt-dlp (nightly for latest YouTube fixes) + curl_cffi (for browser impersonation)
+# Install pinned Python dependencies
 RUN pip3 install --no-cache-dir --break-system-packages \
-    "yt-dlp @ https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/yt-dlp.tar.gz" \
-    "curl_cffi>=0.10,<0.15"
+    "yt-dlp==${YTDLP_VERSION}" \
+    "curl_cffi==${CURL_CFFI_VERSION}"
 
-# Copy binary from builder
+# Copy binary from builder stage
 COPY --from=builder /fetchmoona /usr/local/bin/
 
 # Create non-root user
@@ -48,10 +52,10 @@ RUN useradd -m -s /bin/bash fetchmoona
 USER fetchmoona
 WORKDIR /home/fetchmoona
 
-# Create workspace dirs
+# Create confined workspace dirs
 RUN mkdir -p /home/fetchmoona/data
 
-# Environment defaults (override via docker-compose or .env)
+# Environment defaults
 ENV HOST=0.0.0.0 \
     PORT=8080 \
     DOWNLOAD_DIR=/home/fetchmoona/data \
@@ -61,5 +65,8 @@ ENV HOST=0.0.0.0 \
 
 EXPOSE 8080
 
-# Default entrypoint (unified API + Telegram webhook)
+# Container readiness healthcheck
+HEALTHCHECK --interval=15s --timeout=5s --start-period=5s --retries=3 \
+    CMD curl -f http://127.0.0.1:8080/health/ready || exit 1
+
 ENTRYPOINT ["fetchmoona"]

@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"fetchmoona/internal/accounts"
+
 	"fetchmoona/internal/downloader"
 
 	"gopkg.in/telebot.v4"
@@ -30,6 +32,10 @@ const (
 	telegramDocLimit       = int64(50 << 20)
 	telegramPhotoLimit     = int64(10 << 20)
 	telegramAlbumLimit     = 10
+	// DefaultTelegramUpdateLeaseTTL bounds the processing lease for one
+	// admitted Telegram update. Re-exported so server composition can
+	// pass a sensible default without importing accounts internals.
+	DefaultTelegramUpdateLeaseTTL = 10 * time.Minute
 )
 
 // Config is the Telegram runtime configuration.
@@ -567,9 +573,36 @@ type WebhookHandler struct {
 	secretDigest [sha256.Size]byte
 	maxBodyBytes int64
 	dispatcher   Dispatcher
+	reserver      UpdateReserver
+	leaseTTL      time.Duration
+	ownerInstance string
 }
 
-func NewWebhookHandler(secret string, maxBodyBytes int64, dispatcher Dispatcher) (*WebhookHandler, error) {
+// UpdateReserver is the narrow dependency WebhookHandler needs to reserve
+// Telegram updates durably. accounts.Store satisfies it through method
+// promotion; tests inject an in-memory fake.
+type UpdateReserver interface {
+	ReserveTelegramUpdate(ctx context.Context, updateID int64, kind accounts.TelegramUpdateKind, ownerInstance string, leaseTTL time.Duration) (accounts.TelegramUpdateReserveOutcome, error)
+}
+
+// WebhookOption configures WebhookHandler construction.
+type WebhookOption func(*WebhookHandler)
+
+// WithUpdateReserver installs a durable update reserver. The owner
+// instance tag identifies the current bot replica; leaseTTL bounds the
+// processing lease for a single admission. A non-positive leaseTTL
+// falls back to the accounts package default.
+func WithUpdateReserver(reserver UpdateReserver, ownerInstance string, leaseTTL time.Duration) WebhookOption {
+	return func(h *WebhookHandler) {
+		h.reserver = reserver
+		h.ownerInstance = strings.TrimSpace(ownerInstance)
+		if leaseTTL > 0 {
+			h.leaseTTL = leaseTTL
+		}
+	}
+}
+
+func NewWebhookHandler(secret string, maxBodyBytes int64, dispatcher Dispatcher, options ...WebhookOption) (*WebhookHandler, error) {
 	if strings.TrimSpace(secret) == "" {
 		return nil, fmt.Errorf("telegram: webhook secret is required")
 	}
@@ -579,7 +612,15 @@ func NewWebhookHandler(secret string, maxBodyBytes int64, dispatcher Dispatcher)
 	if dispatcher == nil {
 		return nil, fmt.Errorf("telegram: webhook dispatcher is required")
 	}
-	return &WebhookHandler{secretDigest: sha256.Sum256([]byte(secret)), maxBodyBytes: maxBodyBytes, dispatcher: dispatcher}, nil
+	h := &WebhookHandler{
+		secretDigest: sha256.Sum256([]byte(secret)),
+		maxBodyBytes: maxBodyBytes,
+		dispatcher:   dispatcher,
+	}
+	for _, opt := range options {
+		opt(h)
+	}
+	return h, nil
 }
 
 func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -614,6 +655,31 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid update", http.StatusBadRequest)
 		return
 	}
+	// Durable update reservation short-circuits Telegram retries before
+	// dispatch. When no reserver is configured (e.g. unit tests), the
+	// legacy dispatch path runs unchanged.
+	if h.reserver != nil {
+		kind := accounts.TelegramUpdateKindUnknown
+		switch {
+		case update.Message != nil:
+			kind = accounts.TelegramUpdateMessage
+		case update.CallbackQuery != nil:
+			kind = accounts.TelegramUpdateCallback
+		}
+		outcome, err := h.reserver.ReserveTelegramUpdate(r.Context(), update.UpdateID, kind, h.ownerInstance, h.leaseTTL)
+		if err != nil {
+			logWebhookReservationError(update, err)
+			http.Error(w, "unable to reserve update", http.StatusServiceUnavailable)
+			return
+		}
+		if outcome.Replay {
+			// Either an active duplicate lease or a terminal record.
+			// In both cases Telegram expects a 204 acknowledgement so
+			// it stops retrying, and we MUST NOT dispatch again.
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+	}
 	if err := h.dispatcher.DispatchTelegramUpdate(r.Context(), update); err != nil {
 		logWebhookDispatchError(update, err)
 		http.Error(w, "unable to process update", http.StatusInternalServerError)
@@ -635,6 +701,19 @@ func logWebhookDispatchError(update Update, err error) {
 		attrs = append(attrs, slog.Int64("chat_id", update.CallbackQuery.Message.Chat.ID))
 	}
 	slog.LogAttrs(context.Background(), slog.LevelError, "telegram webhook dispatch failed", attrs...)
+}
+
+func logWebhookReservationError(update Update, err error) {
+	attrs := []slog.Attr{
+		slog.Int64("update_id", update.UpdateID),
+		slog.String("error", err.Error()),
+	}
+	if update.Message != nil {
+		attrs = append(attrs, slog.Int64("chat_id", update.Message.Chat.ID))
+	} else if update.CallbackQuery != nil && update.CallbackQuery.Message != nil {
+		attrs = append(attrs, slog.Int64("chat_id", update.CallbackQuery.Message.Chat.ID))
+	}
+	slog.LogAttrs(context.Background(), slog.LevelError, "telegram webhook reservation failed", attrs...)
 }
 
 func (h *WebhookHandler) validSecret(got string) bool {
@@ -688,6 +767,16 @@ type Dependencies struct {
 	Callbacks  CallbackStore
 	API        TelegramAPI
 	Ready      *atomic.Bool
+	// UpdateReserver, when non-nil, enforces durable Telegram update
+	// reservations in the webhook ingress. Production wires this to the
+	// shared accounts.Store; nil leaves the legacy dispatch path.
+	UpdateReserver UpdateReserver
+	// InstanceID identifies this bot replica in the reservation store.
+	// An empty value falls back to a process-local placeholder.
+	InstanceID string
+	// UpdateLeaseTTL bounds the processing lease per update. A non-
+	// positive value uses the accounts package default.
+	UpdateLeaseTTL time.Duration
 }
 
 // Runtime owns the Telegram trust boundary.
@@ -696,6 +785,9 @@ type Runtime struct {
 	api        TelegramAPI
 	dispatcher *CommandDispatcher
 	ready      *atomic.Bool
+	reserver   UpdateReserver
+	instanceID string
+	leaseTTL   time.Duration
 }
 
 func NewRuntime(config Config, deps Dependencies) (*Runtime, error) {
@@ -733,7 +825,19 @@ func NewRuntime(config Config, deps Dependencies) (*Runtime, error) {
 	if ready == nil {
 		ready = &atomic.Bool{}
 	}
-	return &Runtime{config: config, api: api, dispatcher: dispatcher, ready: ready}, nil
+	instanceID := strings.TrimSpace(deps.InstanceID)
+	if instanceID == "" {
+		instanceID = "telegram-runtime"
+	}
+	return &Runtime{
+		config:     config,
+		api:        api,
+		dispatcher: dispatcher,
+		ready:      ready,
+		reserver:   deps.UpdateReserver,
+		instanceID: instanceID,
+		leaseTTL:   deps.UpdateLeaseTTL,
+	}, nil
 }
 
 // Handler exposes the webhook ingress for mounting on an external server.
@@ -743,7 +847,11 @@ func (r *Runtime) Handler() (http.Handler, error) {
 			http.Error(w, "Telegram webhook not available in development mode", http.StatusServiceUnavailable)
 		}), nil
 	}
-	return NewWebhookHandler(r.config.WebhookSecret, r.config.MaxBodyBytes, r.dispatcher)
+	options := []WebhookOption{}
+	if r.reserver != nil {
+		options = append(options, WithUpdateReserver(r.reserver, r.instanceID, r.leaseTTL))
+	}
+	return NewWebhookHandler(r.config.WebhookSecret, r.config.MaxBodyBytes, r.dispatcher, options...)
 }
 
 // SyncCommandMenu refreshes every command scope once during server startup.
@@ -810,7 +918,7 @@ func commandsForLocale(locale Locale) []BotCommand {
 		LocaleIndonesian: {
 			{Command: "start", Description: "Mulai DownAria Bot"},
 			{Command: "help", Description: "Daftar perintah & cara pakai"},
-			{Command: "status", Description: "Cek plan & sisa kuota (reset 6 jam)"},
+			{Command: "status", Description: "Cek plan & sisa kuota (reset tengah malam UTC)"},
 			{Command: "link", Description: "Hubungkan akun (naikkan kuota ke 50)"},
 			{Command: "unlink", Description: "Lepas akun & kembali ke kuota tamu"},
 			{Command: "sd", Description: "Unduh kualitas rendah otomatis"},
@@ -819,7 +927,7 @@ func commandsForLocale(locale Locale) []BotCommand {
 		LocaleEnglish: {
 			{Command: "start", Description: "Start DownAria Bot"},
 			{Command: "help", Description: "Show commands & how to use"},
-			{Command: "status", Description: "Check plan & remaining quota (6h reset)"},
+			{Command: "status", Description: "Check plan & remaining quota (UTC midnight reset)"},
 			{Command: "link", Description: "Link account (boost quota to 50)"},
 			{Command: "unlink", Description: "Unlink account & return to guest quota"},
 			{Command: "sd", Description: "Automatically download low quality"},

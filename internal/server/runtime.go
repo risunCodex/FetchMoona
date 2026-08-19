@@ -12,9 +12,11 @@ import (
 // Run binds the HTTP listener, starts Telegram only after the listener is
 // accepting connections, and drains every owned resource on shutdown.
 func (s *Server) Run(ctx context.Context) error {
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
 	listener, err := net.Listen("tcp", s.cfg.Addr())
 	if err != nil {
-		s.close()
+		_ = s.close(context.Background())
 		return fmt.Errorf("server: listen on %s: %w", s.cfg.Addr(), err)
 	}
 
@@ -24,10 +26,16 @@ func (s *Server) Run(ctx context.Context) error {
 			errCh <- fmt.Errorf("server: serve: %w", serveErr)
 		}
 	}()
-	go s.maintenanceLoop(ctx)
+	go s.maintenanceLoop(runCtx)
+	if s.store != nil && s.store.KeyCoalescer() != nil {
+		go s.store.KeyCoalescer().Start(runCtx)
+	}
+	if s.statFlusher != nil {
+		go s.statFlusher.Start(runCtx)
+	}
 	if s.telegram != nil {
 		go func() {
-			if telegramErr := s.telegram.Run(ctx); telegramErr != nil && ctx.Err() == nil {
+			if telegramErr := s.telegram.Run(runCtx); telegramErr != nil && runCtx.Err() == nil {
 				errCh <- fmt.Errorf("server: telegram: %w", telegramErr)
 			}
 		}()
@@ -40,33 +48,40 @@ func (s *Server) Run(ctx context.Context) error {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), s.cfg.ShutdownTimeout)
 		defer cancel()
 		_ = s.http.Shutdown(shutdownCtx)
-		s.close()
+		cancelRun()
+		_ = s.close(shutdownCtx)
 		return runErr
 	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), s.cfg.ShutdownTimeout)
 	defer cancel()
 	shutdownErr := s.http.Shutdown(shutdownCtx)
-	s.close()
+	cancelRun()
+	closeErr := s.close(shutdownCtx)
 	if shutdownErr != nil {
 		return fmt.Errorf("server: shutdown: %w", shutdownErr)
 	}
-	return nil
+	return closeErr
 }
 
-func (s *Server) close() {
+func (s *Server) close(ctx context.Context) error {
+	var closeErr error
 	s.closeOnce.Do(func() {
 		if s.engine != nil {
-			s.engine.CancelAll()
-			if _, err := s.engine.Cleanup(); err != nil {
-				s.log.Warn("artifact cleanup failed", "error", err)
+			if err := s.engine.Shutdown(ctx); err != nil {
+				closeErr = fmt.Errorf("server: engine shutdown: %w", err)
+				s.log.Warn("engine shutdown failed", "error", err)
 			}
 		}
 		s.closeTelegram()
+		if s.statFlusher != nil {
+			s.statFlusher.Close(ctx)
+		}
 		if s.store != nil {
 			s.store.Close()
 		}
 	})
+	return closeErr
 }
 
 // maintenanceLoop reclaims abandoned callback rows and bounds in-memory task
@@ -106,5 +121,24 @@ func (s *Server) runMaintenance(ctx context.Context) {
 		if expired > 0 || overflow > 0 {
 			s.log.Info("download tracker reclaimed", "expired", expired, "overflow", overflow)
 		}
+		// Coordinated artifact cleanup: every task TTL tick also sweeps the
+		// artifact root for stale completed files, but only files older than
+		// the engine's CompletedFileTTL. Cleanup is lease-aware so a served
+		// file is preserved until the next tick.
+		cfg := s.engine.Config()
+		partialTTL := cfg.PartialFileTTL
+		if partialTTL <= 0 {
+			partialTTL = 5 * time.Minute
+		}
+		if removed, err := s.engine.CleanupOlderThan(".", partialTTL); err != nil {
+			s.log.Warn("partial artifact cleanup failed", "error", err)
+		} else if removed > 0 {
+			s.log.Info("partial artifacts reclaimed", "count", removed)
+		}
+			if removed, err := s.engine.CleanupBatch(128); err != nil {
+				s.log.Warn("orphan artifact cleanup failed", "error", err)
+		} else if removed > 0 {
+				s.log.Info("orphan artifacts reclaimed", "count", removed)
 	}
+		}
 }

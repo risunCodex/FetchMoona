@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS user_api_keys (
 CREATE INDEX IF NOT EXISTS user_api_keys_active_user_idx
     ON user_api_keys(user_id) WHERE revoked_at IS NULL;
 
--- ── 3: User usage (6-hour rolling window, replaces user_daily_usage) ──
+-- ── 3: User usage (UTC calendar day quota, reset at 00:00 UTC) ──
 CREATE TABLE IF NOT EXISTS user_usage (
     user_id       UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
     web_used      INTEGER NOT NULL DEFAULT 0 CHECK (web_used >= 0),
@@ -48,7 +48,7 @@ CREATE TABLE IF NOT EXISTS user_usage (
     updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- ── 4: Guest usage (6-hour rolling window, replaces guest_daily_usage) ──
+-- ── 4: Guest usage (UTC calendar day quota, reset at 00:00 UTC) ──
 CREATE TABLE IF NOT EXISTS guest_usage (
     channel       TEXT NOT NULL CHECK (channel IN ('web', 'telegram', 'api')),
     identity_hash CHAR(64) NOT NULL CHECK (identity_hash ~ '^[0-9a-f]{64}$'),

@@ -5,30 +5,39 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+// ──────────────────────────────────────────────
+// API key CRUD
+// ──────────────────────────────────────────────
+
 // ResolveAPIKey resolves a raw client credential to its active user-bound
 // key. The key is hashed before the query; raw credentials are never persisted.
+// This is a read-only indexed lookup on the unique key_hash index. Successful
+// resolutions do NOT mutate last_used_at; the last-seen coalescer flushes
+// bounded batches out of band so authentication stays free of per-request
+// write amplification.
 func (s *Store) ResolveAPIKey(ctx context.Context, rawKey string) (ResolvedAPIKey, error) {
 	if !validRawAPIKey(rawKey) {
 		return ResolvedAPIKey{}, ErrInvalidAPIKey
 	}
 	keyHash := HashCredential(rawKey)
 	resolved, err := scanResolvedAPIKey(s.pool.QueryRow(ctx, `
-		UPDATE user_api_keys AS key
-		SET last_used_at = now()
-		FROM users AS u
+		SELECT key.id, key.user_id, key.name, key.scopes, key.rate_limit_override,
+		       key.created_at, key.last_used_at, key.revoked_at,
+		       u.id, u.email, u.username, u.role, u.plan, u.daily_quota_limit,
+		       u.status, u.session_version, u.security_changed_at, u.created_at, u.updated_at
+		FROM user_api_keys AS key
+		JOIN users AS u ON u.id = key.user_id
 		WHERE key.key_hash = $1
 		  AND key.revoked_at IS NULL
-		  AND u.id = key.user_id
-		  AND u.status = 'active'
-		RETURNING key.id, key.user_id, key.name, key.scopes, key.rate_limit_override,
-		          key.created_at, key.last_used_at, key.revoked_at,
-		          u.id, u.email, u.username, u.role, u.plan, u.daily_quota_limit,
-		          u.status, u.session_version, u.security_changed_at, u.created_at, u.updated_at`, keyHash))
+		  AND u.status = 'active'`, keyHash))
 	if err == nil {
 		if statusErr := userStatusError(resolved.User.Status); statusErr != nil {
 			return ResolvedAPIKey{}, statusErr
@@ -244,6 +253,10 @@ func (s *Store) ListAPIKeys(ctx context.Context, userID string) ([]APIKey, error
 	return keys, nil
 }
 
+// ──────────────────────────────────────────────
+// Internal helpers
+// ──────────────────────────────────────────────
+
 func insertGeneratedAPIKey(ctx context.Context, tx pgx.Tx, userID, name string, scopes []string, override json.RawMessage) (CreatedAPIKey, error) {
 	scopesJSON, err := json.Marshal(scopes)
 	if err != nil {
@@ -373,4 +386,140 @@ func auditActorKind(auditorUserID string) string {
 		return "user"
 	}
 	return "system"
+}
+
+// ──────────────────────────────────────────────
+// Last-seen write coalescer
+// ──────────────────────────────────────────────
+
+// APIKeyLastSeenCoalescer bounds writes to user_api_keys.last_used_at by
+// deduplicating key IDs in memory and writing timestamps in periodic batches.
+type APIKeyLastSeenCoalescer struct {
+	store     *Store
+	interval  time.Duration
+	precision time.Duration
+	capacity  int
+
+	mu      sync.Mutex
+	pending map[string]time.Time
+	closed  bool
+}
+
+// APIKeyCoalescerConfig configures the last-seen write coalescer.
+type APIKeyCoalescerConfig struct {
+	Interval  time.Duration
+	Precision time.Duration
+	Capacity  int
+}
+
+func (c APIKeyCoalescerConfig) withDefaults() APIKeyCoalescerConfig {
+	if c.Interval <= 0 {
+		c.Interval = 5 * time.Second
+	}
+	if c.Precision <= 0 {
+		c.Precision = time.Minute
+	}
+	if c.Capacity <= 0 {
+		c.Capacity = 2048
+	}
+	return c
+}
+
+// NewAPIKeyLastSeenCoalescer creates a bounded last-seen coalescer.
+func NewAPIKeyLastSeenCoalescer(store *Store, cfg APIKeyCoalescerConfig) *APIKeyLastSeenCoalescer {
+	resolved := cfg.withDefaults()
+	return &APIKeyLastSeenCoalescer{
+		store:     store,
+		interval:  resolved.Interval,
+		precision: resolved.Precision,
+		capacity:  resolved.Capacity,
+		pending:   make(map[string]time.Time),
+	}
+}
+
+// Touch records an API key usage. If the pending buffer is at capacity, the
+// update is dropped to avoid blocking authentication or allocating unbounded memory.
+func (c *APIKeyLastSeenCoalescer) Touch(keyID string) {
+	if c == nil || keyID == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	if len(c.pending) >= c.capacity {
+		return
+	}
+	c.pending[keyID] = time.Now().UTC()
+}
+
+// Flush writes every currently pending last-seen timestamp to PostgreSQL.
+func (c *APIKeyLastSeenCoalescer) Flush(ctx context.Context) (int, error) {
+	if c == nil || c.store == nil {
+		return 0, nil
+	}
+	c.mu.Lock()
+	if len(c.pending) == 0 {
+		c.mu.Unlock()
+		return 0, nil
+	}
+	batch := c.pending
+	c.pending = make(map[string]time.Time, len(batch))
+	c.mu.Unlock()
+
+	ids := make([]uuid.UUID, 0, len(batch))
+	for idStr := range batch {
+		if u, err := uuid.Parse(idStr); err == nil {
+			ids = append(ids, u)
+		}
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+
+	now := time.Now().UTC()
+	staleBefore := now.Add(-c.precision)
+	tag, err := c.store.pool.Exec(ctx, `
+		UPDATE user_api_keys
+		SET last_used_at = $1
+		WHERE id = ANY($2)
+		  AND (last_used_at IS NULL OR last_used_at < $3)
+	`, now, ids, staleBefore)
+	if err != nil {
+		return 0, fmt.Errorf("accounts: flush api-key last-seen batch: %w", err)
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+// Start begins the background coalescing loop until ctx is cancelled.
+func (c *APIKeyLastSeenCoalescer) Start(ctx context.Context) {
+	if c == nil {
+		return
+	}
+	ticker := time.NewTicker(c.interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, _ = c.Flush(shutdownCtx)
+			cancel()
+			return
+		case <-ticker.C:
+			_, _ = c.Flush(ctx)
+		}
+	}
+}
+
+// Close marks the coalescer as closed and flushes remaining pending items.
+func (c *APIKeyLastSeenCoalescer) Close(ctx context.Context) error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	_, err := c.Flush(ctx)
+	return err
 }

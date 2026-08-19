@@ -185,12 +185,9 @@ func TestConsumeAndWriteUsageAllowedChargeWithEvent(t *testing.T) {
 	}
 
 	// Verify usage event was persisted.
-	page, err := store.ListUsageEvents(ctx, ListUsageEventsInput{UserID: user.ID, Page: 1, PerPage: 10})
+	page, err := store.ListUsageEvents(ctx, ListUsageEventsInput{UserID: user.ID, PerPage: 10})
 	if err != nil {
 		t.Fatalf("ListUsageEvents: %v", err)
-	}
-	if page.Total != 1 {
-		t.Fatalf("Total events = %d, want 1", page.Total)
 	}
 	if len(page.Events) < 1 || page.Events[0].Operation != "extract" {
 		t.Fatalf("event operation = %v, want extract", page.Events)
@@ -504,5 +501,172 @@ func TestConsumeGuestConcurrentNoOversell(t *testing.T) {
 	}
 	if usage.Used != GuestWebQuota {
 		t.Fatalf("Used=%d, want exact limit %d", usage.Used, GuestWebQuota)
+	}
+}
+
+// ---- UTC calendar-day semantics ----
+
+func TestUtcUsageDateReturnsMidnightAndReset(t *testing.T) {
+	now := time.Date(2026, time.August, 19, 14, 32, 17, 0, time.FixedZone("WIB", 7*3600))
+	date, resetAt := utcUsageDate(now)
+	if got, want := date.Format(time.RFC3339), "2026-08-19T00:00:00Z"; got != want {
+		t.Errorf("date = %s, want %s", got, want)
+	}
+	if got, want := resetAt.Format(time.RFC3339), "2026-08-20T00:00:00Z"; got != want {
+		t.Errorf("resetAt = %s, want %s", got, want)
+	}
+}
+
+func TestConsumeUTCDateRow(t *testing.T) {
+	store, cleanup := openTestStore(t)
+	defer cleanup()
+	ctx := context.Background()
+	user, _ := makeTestUser(ctx, t, store)
+
+	if _, err := store.Consume(ctx, ConsumeInput{UserID: user.ID, Channel: ChannelWeb, Operation: "extract"}); err != nil {
+		t.Fatalf("Consume: %v", err)
+	}
+
+	var date time.Time
+	if err := store.pool.QueryRow(ctx, "SELECT usage_date FROM user_usage WHERE user_id = $1", user.ID).Scan(&date); err != nil {
+		t.Fatalf("read usage_date: %v", err)
+	}
+	now := time.Now().UTC()
+	if date.Year() != now.Year() || date.Month() != now.Month() || date.Day() != now.Day() {
+		t.Errorf("usage_date = %s, want today UTC date", date.Format(time.RFC3339))
+	}
+}
+
+func TestGetDailyUsageResetAtIsMidnightUTC(t *testing.T) {
+	store, cleanup := openTestStore(t)
+	defer cleanup()
+	ctx := context.Background()
+	user, _ := makeTestUser(ctx, t, store)
+
+	if _, err := store.Consume(ctx, ConsumeInput{UserID: user.ID, Channel: ChannelWeb, Operation: "extract"}); err != nil {
+		t.Fatalf("Consume: %v", err)
+	}
+	usage, err := store.GetDailyUsage(ctx, user.ID)
+	if err != nil {
+		t.Fatalf("GetDailyUsage: %v", err)
+	}
+	if usage.ResetAt.Location().String() != "UTC" {
+		t.Errorf("ResetAt location = %s, want UTC", usage.ResetAt.Location())
+	}
+	if usage.ResetAt.Hour() != 0 || usage.ResetAt.Minute() != 0 || usage.ResetAt.Second() != 0 {
+		t.Errorf("ResetAt = %s, want 00:00:00 UTC", usage.ResetAt.Format(time.RFC3339))
+	}
+}
+
+func TestConsumeAcrossUTCDateReset(t *testing.T) {
+	store, cleanup := openTestStore(t)
+	defer cleanup()
+	ctx := context.Background()
+	user, _ := makeTestUser(ctx, t, store)
+
+	if _, err := store.pool.Exec(ctx, `INSERT INTO user_usage (user_id, web_used, telegram_used, api_used, usage_date) VALUES ($1, 12, 0, 0, (now() AT TIME ZONE 'UTC')::date - 1)`, user.ID); err != nil {
+		t.Fatalf("seed previous-day usage: %v", err)
+	}
+
+	if _, err := store.Consume(ctx, ConsumeInput{UserID: user.ID, Channel: ChannelWeb, Operation: "extract"}); err != nil {
+		t.Fatalf("Consume after midnight reset: %v", err)
+	}
+	usage, err := store.GetDailyUsage(ctx, user.ID)
+	if err != nil {
+		t.Fatalf("GetDailyUsage: %v", err)
+	}
+	if usage.TotalUsed != 1 {
+		t.Errorf("TotalUsed = %d, want 1 (previous-day usage must reset)", usage.TotalUsed)
+	}
+}
+
+func TestMigrationBackfillsUsageDateAndZerosLegacyCounters(t *testing.T) {
+	pool := openMigrationTestPool(t)
+	ctx := context.Background()
+	migrations := embeddedMigrationsForTest(t)
+	if len(migrations) < 1 {
+		t.Fatalf("no embedded migrations")
+	}
+	if _, err := pool.Exec(ctx, migrations[0].sql, pgx.QueryExecModeSimpleProtocol); err != nil {
+		t.Fatalf("apply baseline: %v", err)
+	}
+
+	const userID = "00000000-0000-0000-0000-000000000140"
+	if _, err := pool.Exec(ctx, `INSERT INTO users (id, email, username, password_hash) VALUES ($1, 'utc-mig@example.com', 'utc_mig', 'sentinel-hash')`, userID); err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO user_usage (user_id, web_used, telegram_used, api_used, window_start) VALUES ($1, 4, 2, 1, now() - INTERVAL '2 hours')`, userID); err != nil {
+		t.Fatalf("seed user_usage: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO guest_usage (channel, identity_hash, used, window_start) VALUES ('web', repeat('a', 64), 3, now() - INTERVAL '2 hours')`); err != nil {
+		t.Fatalf("seed guest_usage: %v", err)
+	}
+
+	if err := RunMigrations(ctx, pool); err != nil {
+		t.Fatalf("RunMigrations: %v", err)
+	}
+
+	var webUsed, telegramUsed, apiUsed int
+	var usageDate time.Time
+	if err := pool.QueryRow(ctx, `SELECT web_used, telegram_used, api_used, usage_date FROM user_usage WHERE user_id = $1`, userID).Scan(&webUsed, &telegramUsed, &apiUsed, &usageDate); err != nil {
+		t.Fatalf("read user_usage: %v", err)
+	}
+	if webUsed != 0 || telegramUsed != 0 || apiUsed != 0 {
+		t.Errorf("legacy counters not zeroed: web=%d telegram=%d api=%d", webUsed, telegramUsed, apiUsed)
+	}
+	if usageDate.IsZero() {
+		t.Error("usage_date not backfilled")
+	}
+
+	var guestUsed int
+	if err := pool.QueryRow(ctx, "SELECT used FROM guest_usage").Scan(&guestUsed); err != nil {
+		t.Fatalf("read guest_usage: %v", err)
+	}
+	if guestUsed != 0 {
+		t.Errorf("legacy guest counter not zeroed: used=%d", guestUsed)
+	}
+}
+
+func TestConsumeUTCDateConcurrentNoOversellAcrossDayBoundary(t *testing.T) {
+	store, cleanup := openTestStore(t)
+	defer cleanup()
+	ctx := context.Background()
+	user, _ := makeTestUser(ctx, t, store)
+
+	if _, err := store.pool.Exec(ctx, `INSERT INTO user_usage (user_id, web_used, telegram_used, api_used, usage_date) VALUES ($1, $2, 0, 0, (now() AT TIME ZONE 'UTC')::date - 1) ON CONFLICT (user_id) DO UPDATE SET web_used = EXCLUDED.web_used, usage_date = EXCLUDED.usage_date`, user.ID, 25); err != nil {
+		t.Fatalf("seed previous-day usage: %v", err)
+	}
+
+	limit := 25
+	var wg sync.WaitGroup
+	results := make(chan error, limit*2)
+	for i := 0; i < limit; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := store.Consume(ctx, ConsumeInput{UserID: user.ID, Channel: ChannelWeb, Operation: "extract"})
+			results <- err
+		}()
+	}
+	wg.Wait()
+	close(results)
+
+	allowed := 0
+	for err := range results {
+		if err == nil {
+			allowed++
+		} else if !errors.Is(err, ErrQuotaExceeded) {
+			t.Errorf("unexpected error: %v", err)
+		}
+	}
+	if allowed != limit {
+		t.Errorf("allowed=%d, want %d (counter must reset atomically)", allowed, limit)
+	}
+	usage, err := store.GetDailyUsage(ctx, user.ID)
+	if err != nil {
+		t.Fatalf("GetDailyUsage: %v", err)
+	}
+	if usage.TotalUsed != limit {
+		t.Errorf("TotalUsed=%d, want %d", usage.TotalUsed, limit)
 	}
 }

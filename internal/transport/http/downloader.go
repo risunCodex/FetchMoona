@@ -273,6 +273,15 @@ func (h *mediaHandler) file(w http.ResponseWriter, r *http.Request) {
 		respondDomainErr(r, w, NewDomainError(ErrorCodeNotFound, http.StatusNotFound, "file not found", nil, 0))
 		return
 	}
+	// Acquire a lease around the serve so concurrent cleanup cannot delete
+	// the file while http.ServeFile is streaming it. The lease is released
+	// after the response completes regardless of the outcome.
+	leasePath, err := h.service.AcquireLease(path)
+	if err != nil {
+		respondDomainErr(r, w, NewDomainError(ErrorCodeNotFound, http.StatusNotFound, "file not found", nil, 0))
+		return
+	}
+	defer h.service.ReleaseLease(leasePath)
 	w.Header().Set("Content-Disposition", `attachment; filename="`+filepath.Base(path)+`"`)
 	http.ServeFile(w, r, path)
 }

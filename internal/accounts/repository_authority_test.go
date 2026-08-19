@@ -50,7 +50,7 @@ func TestUserRepositoryRetrievalsIncludeSessionAuthority(t *testing.T) {
 	}
 	assertUserAuthority(t, usage.User, 11, securityChangedAt)
 
-	page, err := store.ListUsers(ctx, ListUsersInput{Page: 1, PerPage: 20})
+	page, err := store.ListUsers(ctx, ListUsersInput{PerPage: 20})
 	if err != nil {
 		t.Fatalf("ListUsers: %v", err)
 	}

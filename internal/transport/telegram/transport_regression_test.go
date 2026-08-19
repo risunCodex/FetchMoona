@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -64,6 +65,41 @@ func (*commandSyncFake) SendQualityButtons(context.Context, int64, string, []Cal
 	return nil
 }
 func (*commandSyncFake) AnswerCallback(context.Context, string, string) error { return nil }
+
+func TestRuntimeRunStopsOnShutdownContext(t *testing.T) {
+	ready := &atomic.Bool{}
+	runtime := &Runtime{
+		config: Config{
+			Environment:   EnvironmentProduction,
+			WebhookURL:    "https://example.com/webhook",
+			WebhookSecret: "secret",
+		},
+		api:   &commandSyncFake{},
+		ready: ready,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- runtime.Run(ctx) }()
+	deadline := time.Now().Add(time.Second)
+	for !ready.Load() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !ready.Load() {
+		t.Fatal("runtime did not become ready")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Telegram runtime did not terminate on shutdown")
+	}
+	if ready.Load() {
+		t.Fatal("runtime remained ready after shutdown")
+	}
+}
 
 type durableCallbackRecord struct {
 	owner  int64

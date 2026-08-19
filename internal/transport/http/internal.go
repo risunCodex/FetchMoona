@@ -706,7 +706,7 @@ func newOperatorUsersHandler(store operatorUserStore, log *slog.Logger) *operato
 func (h *operatorUsersHandler) list(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	page, err := h.store.ListUsers(r.Context(), accounts.ListUsersInput{
-		Page: parseIntParam(q.Get("page"), 1), PerPage: parseIntParam(q.Get("perPage"), 20),
+		Cursor: q.Get("cursor"), PerPage: parseIntParam(q.Get("perPage"), 20),
 		Search: q.Get("search"), Plan: accounts.Plan(q.Get("plan")), Status: accounts.UserStatus(q.Get("status")),
 	})
 	if err != nil {
@@ -721,7 +721,7 @@ func (h *operatorUsersHandler) list(w http.ResponseWriter, r *http.Request) {
 		}
 		users = append(users, toOperatorUser(user, usage.TotalUsed))
 	}
-	respondOK(r, w, map[string]any{"users": users, "page": page.Page, "perPage": page.PerPage, "total": page.Total, "hasMore": page.HasMore})
+	respondOK(r, w, map[string]any{"users": users, "perPage": page.PerPage, "hasMore": page.HasMore, "nextCursor": page.NextCursor})
 }
 
 func (h *operatorUsersHandler) detail(w http.ResponseWriter, r *http.Request) {
@@ -750,7 +750,7 @@ func (h *operatorUsersHandler) detail(w http.ResponseWriter, r *http.Request) {
 
 func (h *operatorUsersHandler) activity(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	page, err := h.store.ListUsageEvents(r.Context(), accounts.ListUsageEventsInput{UserID: r.PathValue("id"), Page: parseIntParam(q.Get("page"), 1), PerPage: parseIntParam(q.Get("perPage"), 20), Search: q.Get("search")})
+	page, err := h.store.ListUsageEvents(r.Context(), accounts.ListUsageEventsInput{UserID: r.PathValue("id"), Cursor: q.Get("cursor"), PerPage: parseIntParam(q.Get("perPage"), 20), Search: q.Get("search")})
 	if err != nil {
 		h.respondError(r, w, err)
 		return

@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"fetchmoona/internal/downloader"
@@ -381,35 +382,59 @@ func (d *CommandDispatcher) downloadGallery(ctx context.Context, actor Actor, pr
 }
 
 func (d *CommandDispatcher) downloadGalleryBatch(ctx context.Context, actor Actor, principal downloader.Principal, result *downloader.Result, items []downloader.MediaItem, statusID int64) error {
-	uploads := make([]MediaAlbumItem, 0, len(items))
-	paths := make([]string, 0, len(items))
+	uploads := make([]MediaAlbumItem, len(items))
+	paths := make([]string, len(items))
+	var mu sync.Mutex
 	defer func() {
+		mu.Lock()
+		defer mu.Unlock()
 		for _, path := range paths {
-			cleanupArtifact(path)
+			if path != "" {
+				cleanupArtifact(path)
+			}
 		}
 	}()
 
-	for _, item := range items {
-		filename := item.Filename
-		if filename == "" {
-			filename = downloader.BuildFilename(downloader.FilenameConfig{Author: result.Author, Title: result.Title, PostID: result.PostID, Platform: result.Platform, Ext: item.Ext})
-		}
-		artifact, err := d.downloader.DownloadAndWait(ctx, principal, downloader.DownloadRequest{URL: item.URL, AudioURL: item.AudioURL, SourceURL: result.SourceURL, Filename: filename, Author: result.Author, Title: result.Title, Platform: result.Platform, PostID: result.PostID, Ext: item.Ext})
-		if err != nil {
-			d.invalidateExpiredExtractCache(result, err)
+	sem := make(chan struct{}, 3) // Bound concurrent gallery downloads
+	errCh := make(chan error, len(items))
+
+	for idx, item := range items {
+		sem <- struct{}{}
+		go func(i int, itm downloader.MediaItem) {
+			defer func() { <-sem }()
+			filename := itm.Filename
+			if filename == "" {
+				filename = downloader.BuildFilename(downloader.FilenameConfig{Author: result.Author, Title: result.Title, PostID: result.PostID, Platform: result.Platform, Ext: itm.Ext})
+			}
+			artifact, err := d.downloader.DownloadAndWait(ctx, principal, downloader.DownloadRequest{URL: itm.URL, AudioURL: itm.AudioURL, SourceURL: result.SourceURL, Filename: filename, Author: result.Author, Title: result.Title, Platform: result.Platform, PostID: result.PostID, Ext: itm.Ext})
+			if err != nil {
+				d.invalidateExpiredExtractCache(result, err)
+				errCh <- fmt.Errorf("download failed: %w", err)
+				return
+			}
+			mu.Lock()
+			paths[i] = artifact.Path
+			mu.Unlock()
+			info, err := os.Lstat(artifact.Path)
+			if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > telegramDocLimit {
+				errCh <- fmt.Errorf("file too large or invalid")
+				return
+			}
+			identity, err := downloader.IdentifyMediaFile(artifact.Path, itm.Ext)
+			if err != nil || identity.Category != downloader.Image {
+				d.logMediaIdentificationFailure("gallery", result, itm, artifact.Path, identity, err)
+				errCh <- fmt.Errorf("invalid format")
+				return
+			}
+			uploads[i] = MediaAlbumItem{DocumentUpload: DocumentUpload{Filename: downloader.SafeFilename(filepath.Base(artifact.Path)), ContentType: identity.MIME, SizeBytes: info.Size(), Path: artifact.Path}, Kind: MediaKindPhoto}
+			errCh <- nil
+		}(idx, item)
+	}
+
+	for range items {
+		if err := <-errCh; err != nil {
 			return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyDownloadFailed))
 		}
-		paths = append(paths, artifact.Path)
-		info, err := os.Lstat(artifact.Path)
-		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > telegramDocLimit {
-			return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyFileTooLarge))
-		}
-		identity, err := downloader.IdentifyMediaFile(artifact.Path, item.Ext)
-		if err != nil || identity.Category != downloader.Image {
-			d.logMediaIdentificationFailure("gallery", result, item, artifact.Path, identity, err)
-			return d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyNoFormats))
-		}
-		uploads = append(uploads, MediaAlbumItem{DocumentUpload: DocumentUpload{Filename: downloader.SafeFilename(filepath.Base(artifact.Path)), ContentType: identity.MIME, SizeBytes: info.Size(), Path: artifact.Path}, Kind: MediaKindPhoto})
 	}
 
 	if len(uploads) == 1 {

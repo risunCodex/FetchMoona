@@ -111,7 +111,7 @@ CREATE TABLE IF NOT EXISTS user_usage (
     web_used      INTEGER NOT NULL DEFAULT 0 CHECK (web_used >= 0),
     telegram_used INTEGER NOT NULL DEFAULT 0 CHECK (telegram_used >= 0),
     api_used      INTEGER NOT NULL DEFAULT 0 CHECK (api_used >= 0),
-    window_start  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    usage_date    DATE NOT NULL,
     updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
@@ -119,7 +119,7 @@ CREATE TABLE IF NOT EXISTS guest_usage (
     channel       TEXT NOT NULL CHECK (channel IN ('web', 'telegram', 'api')),
     identity_hash CHAR(64) NOT NULL CHECK (identity_hash ~ '^[0-9a-f]{64}$'),
     used          INTEGER NOT NULL DEFAULT 0 CHECK (used >= 0),
-    window_start  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    usage_date    DATE NOT NULL,
     updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (channel, identity_hash)
 );

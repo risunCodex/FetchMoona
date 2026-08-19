@@ -172,6 +172,17 @@ func (h *TaskSubscriberHub) Unsubscribe(taskID string) {
 	delete(h.entries, taskID)
 }
 
+// CloseAll terminates and removes every active subscription.
+func (h *TaskSubscriberHub) CloseAll() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for sub := range h.subs {
+		sub.Close()
+	}
+	clear(h.entries)
+	clear(h.subs)
+}
+
 // EvictExpired is advisory and always returns 0: terminal tasks are pruned in
 // Publish, and the ProgressTracker owns eviction via Unsubscribe.
 func (h *TaskSubscriberHub) EvictExpired(time.Time) int { return 0 }

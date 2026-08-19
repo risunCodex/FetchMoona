@@ -619,6 +619,7 @@ func assertMigrationTablesExist(t *testing.T, pool *pgxpool.Pool) {
 		"telegram_identities",
 		"telegram_link_codes",
 		"telegram_callback_actions",
+		"telegram_update_reservations",
 		"usage_events",
 		"audit_events",
 		"runtime_tasks",

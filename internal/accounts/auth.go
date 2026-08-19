@@ -306,8 +306,8 @@ func (s *Store) VerifyOAuthIdentity(ctx context.Context, userID string, input OA
 
 // ListUsersInput defines the bounded operator user query.
 type ListUsersInput struct {
-	Page    int
 	PerPage int
+	Cursor  string
 	Search  string
 	Plan    Plan
 	Status  UserStatus
@@ -315,11 +315,10 @@ type ListUsersInput struct {
 
 // UserPage is a paginated operator user projection.
 type UserPage struct {
-	Users   []User `json:"users"`
-	Page    int    `json:"page"`
-	PerPage int    `json:"perPage"`
-	Total   int    `json:"total"`
-	HasMore bool   `json:"hasMore"`
+	Users      []User `json:"users"`
+	PerPage    int    `json:"perPage"`
+	HasMore    bool   `json:"hasMore"`
+	NextCursor string `json:"nextCursor,omitempty"`
 }
 
 // AuditEventRecord is the safe operator-visible audit projection.
@@ -333,10 +332,6 @@ type AuditEventRecord struct {
 
 // ListUsers returns a bounded, filtered user page for trusted operators.
 func (s *Store) ListUsers(ctx context.Context, input ListUsersInput) (UserPage, error) {
-	page := input.Page
-	if page < 1 {
-		page = 1
-	}
 	perPage := input.PerPage
 	if perPage < 1 {
 		perPage = 20
@@ -367,23 +362,30 @@ func (s *Store) ListUsers(ctx context.Context, input ListUsersInput) (UserPage, 
 		args = append(args, input.Status)
 		conditions = append(conditions, fmt.Sprintf("status = $%d", len(args)))
 	}
+	scope := cursorScope("users", strings.TrimSpace(input.Search), string(input.Plan), string(input.Status))
+	cursor, err := s.decodeCursor(input.Cursor, scope)
+	if err != nil {
+		return UserPage{}, err
+	}
+	if !cursor.Time.IsZero() {
+		args = append(args, cursor.Time, cursor.ID)
+		timeArg := len(args) - 1
+		idArg := len(args)
+		conditions = append(conditions, fmt.Sprintf("(created_at, id) < ($%d, $%d)", timeArg, idArg))
+	}
 	where := ""
 	if len(conditions) > 0 {
 		where = " WHERE " + strings.Join(conditions, " AND ")
 	}
 
-	var total int
-	if err := s.pool.QueryRow(ctx, "SELECT count(*) FROM users"+where, args...).Scan(&total); err != nil {
-		return UserPage{}, fmt.Errorf("accounts: count operator users: %w", err)
-	}
-	args = append(args, perPage, (page-1)*perPage)
+	args = append(args, perPage+1)
 	rows, err := s.pool.Query(ctx, `SELECT id, email, username, password_hash, role, plan, daily_quota_limit, status,
-		session_version, security_changed_at, created_at, updated_at FROM users`+where+fmt.Sprintf(" ORDER BY created_at DESC LIMIT $%d OFFSET $%d", len(args)-1, len(args)), args...)
+		session_version, security_changed_at, created_at, updated_at FROM users`+where+fmt.Sprintf(" ORDER BY created_at DESC, id DESC LIMIT $%d", len(args)), args...)
 	if err != nil {
 		return UserPage{}, fmt.Errorf("accounts: list operator users: %w", err)
 	}
 	defer rows.Close()
-	users := make([]User, 0, perPage)
+	users := make([]User, 0, perPage+1)
 	for rows.Next() {
 		user, err := scanUser(rows)
 		if err != nil {
@@ -395,7 +397,19 @@ func (s *Store) ListUsers(ctx context.Context, input ListUsersInput) (UserPage, 
 	if err := rows.Err(); err != nil {
 		return UserPage{}, fmt.Errorf("accounts: iterate operator users: %w", err)
 	}
-	return UserPage{Users: users, Page: page, PerPage: perPage, Total: total, HasMore: page*perPage < total}, nil
+	hasMore := len(users) > perPage
+	if hasMore {
+		users = users[:perPage]
+	}
+	nextCursor := ""
+	if hasMore {
+		last := users[len(users)-1]
+		nextCursor, err = s.encodeCursor(scope, last.CreatedAt, last.ID)
+		if err != nil {
+			return UserPage{}, fmt.Errorf("accounts: encode user cursor: %w", err)
+		}
+	}
+	return UserPage{Users: users, PerPage: perPage, HasMore: hasMore, NextCursor: nextCursor}, nil
 }
 
 // SetUserPlan atomically changes a user's entitlement and default quota.

@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/google/uuid"
 	"strings"
 	"time"
 )
@@ -1043,4 +1045,374 @@ func nullString(s string) *string {
 		return nil
 	}
 	return &s
+}
+
+// ──────────────────────────────────────────────
+// Telegram update reservations
+// ──────────────────────────────────────────────
+
+// Telegram update reservation state. Mirrors the CHECK constraint on the
+// `state` column of `telegram_update_reservations`.
+type TelegramUpdateState string
+
+const (
+	// TelegramUpdateProcessing is the lease-active state. A worker holds
+	// the reservation while dispatching; a crashed worker forfeits its
+	// lease once `lease_expires_at` passes.
+	TelegramUpdateProcessing TelegramUpdateState = "processing"
+	// TelegramUpdateCompleted marks an update whose dispatch finished
+	// successfully. Telegram retries against a completed update return
+	// success without re-dispatching.
+	TelegramUpdateCompleted TelegramUpdateState = "completed"
+	// TelegramUpdateFailed marks an update whose dispatch is
+	// unrecoverable. Telegram retries against a failed update return
+	// success without re-dispatching, mirroring the completed branch.
+	TelegramUpdateFailed TelegramUpdateState = "failed"
+)
+
+// Telegram update payload kind. Tracked so logs/metrics can reason about
+// duplicates without inspecting the full Update DTO. Defaults to
+// `unknown` when the caller cannot classify the update before reserving.
+type TelegramUpdateKind string
+
+const (
+	TelegramUpdateMessage      TelegramUpdateKind = "message"
+	TelegramUpdateCallback     TelegramUpdateKind = "callback_query"
+	TelegramUpdateKindUnknown  TelegramUpdateKind = "unknown"
+)
+
+// IsValid reports whether the kind is a known value.
+func (k TelegramUpdateKind) IsValid() bool {
+	switch k {
+	case TelegramUpdateMessage, TelegramUpdateCallback, TelegramUpdateKindUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValid reports whether the state is one of the three bounded values.
+func (s TelegramUpdateState) IsValid() bool {
+	switch s {
+	case TelegramUpdateProcessing, TelegramUpdateCompleted, TelegramUpdateFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsTerminal reports whether the reservation has reached a final state
+// and no further dispatch may occur for this update.
+func (s TelegramUpdateState) IsTerminal() bool {
+	return s == TelegramUpdateCompleted || s == TelegramUpdateFailed
+}
+
+// TelegramUpdateReservation is the durable record for one Telegram update
+// after it has been admitted by the webhook ingress. It carries the
+// stable operation ID that downstream quota/download/delivery code uses
+// to dedupe retries.
+type TelegramUpdateReservation struct {
+	UpdateID       int64
+	OperationID    uuid.UUID
+	State          TelegramUpdateState
+	UpdateKind     TelegramUpdateKind
+	OwnerInstance  string
+	LeaseExpiresAt time.Time
+	ExpiresAt      time.Time
+	AdmittedAt     time.Time
+	CompletedAt    *time.Time
+	OutcomeCode    string
+}
+
+// TelegramUpdateReserveOutcome describes the result of attempting to
+// reserve an update ID. The reservation is the durable authority that
+// allows the caller to dispatch work; webhook ingress uses it to
+// short-circuit Telegram retries.
+type TelegramUpdateReserveOutcome struct {
+	// Reserved is true when this caller is the leader for the update.
+	// Only the leader may dispatch.
+	Reserved bool
+	// Replay is true when an existing reservation short-circuited this
+	// admission. The reservation's State tells the caller whether the
+	// prior dispatch finished; in either terminal case the caller must
+	// NOT dispatch again.
+	Replay bool
+	// Reclaimed is true when this caller won the race to reclaim a
+	// previously crashed lease. The caller is then the leader.
+	Reclaimed bool
+	// OperationID is always populated. On replay/reclaim it matches the
+	// pre-existing reservation; on a fresh admission it is the newly
+	// minted UUID for this update.
+	OperationID uuid.UUID
+	// State mirrors the stored state after the call returns.
+	State TelegramUpdateState
+}
+
+// TelegramUpdateStore is the persistence boundary for Telegram webhook
+// update reservations. It deliberately never stores the Telegram update
+// body, chat identifiers, or message text — only the update_id and the
+// safe operational metadata.
+type TelegramUpdateStore interface {
+	// ReserveTelegramUpdate admits an update_id for dispatch. If the
+	// update_id is unseen, a fresh `processing` reservation is created.
+	// If a prior reservation is still in `processing` with an unexpired
+	// lease, the caller is told the reservation is a replay and must
+	// not dispatch. If the prior lease has expired, the caller wins the
+	// reclaim race and is the leader. If the prior reservation is
+	// `completed` or `failed`, the caller is a replay against a terminal
+	// record and must not dispatch.
+	ReserveTelegramUpdate(ctx context.Context, updateID int64, kind TelegramUpdateKind, ownerInstance string, leaseTTL time.Duration) (TelegramUpdateReserveOutcome, error)
+	// CompleteTelegramUpdate transitions a `processing` reservation to
+	// `completed`. Calling on a terminal reservation is a no-op.
+	CompleteTelegramUpdate(ctx context.Context, operationID uuid.UUID, outcomeCode string) error
+	// FailTelegramUpdate transitions a `processing` reservation to
+	// `failed`. Calling on a terminal reservation is a no-op.
+	FailTelegramUpdate(ctx context.Context, operationID uuid.UUID, outcomeCode string) error
+	// CleanupExpiredTelegramUpdates deletes reservations whose
+	// `expires_at` precedes the cutoff and returns the row count.
+	CleanupExpiredTelegramUpdates(ctx context.Context, cutoff time.Time) (int64, error)
+}
+
+// Compile-time interface check.
+var _ TelegramUpdateStore = (*Store)(nil)
+
+// Default lease TTL when callers pass a non-positive duration. Long
+// enough that a healthy webhook dispatch finishes well within it, but
+// short enough that a crashed worker is reclaimable within a reasonable
+// retry window.
+const defaultTelegramUpdateLeaseTTL = 10 * time.Minute
+
+// Default hard expiration when callers pass a non-positive TTL. This is
+// the absolute lifetime of a reservation regardless of state.
+const defaultTelegramUpdateRecordTTL = 24 * time.Hour
+
+// ErrInvalidTelegramUpdate is returned for arguments that fail
+// validation before touching the database.
+var ErrInvalidTelegramUpdate = errors.New("accounts: invalid Telegram update")
+
+// ReserveTelegramUpdate implements TelegramUpdateStore.
+func (s *Store) ReserveTelegramUpdate(ctx context.Context, updateID int64, kind TelegramUpdateKind, ownerInstance string, leaseTTL time.Duration) (TelegramUpdateReserveOutcome, error) {
+	if updateID <= 0 {
+		return TelegramUpdateReserveOutcome{}, fmt.Errorf("%w: update_id must be positive", ErrInvalidTelegramUpdate)
+	}
+	if !kind.IsValid() {
+		return TelegramUpdateReserveOutcome{}, fmt.Errorf("%w: update_kind %q is unknown", ErrInvalidTelegramUpdate, kind)
+	}
+	if strings.TrimSpace(ownerInstance) == "" {
+		return TelegramUpdateReserveOutcome{}, fmt.Errorf("%w: owner_instance is required", ErrInvalidTelegramUpdate)
+	}
+	if leaseTTL <= 0 {
+		leaseTTL = defaultTelegramUpdateLeaseTTL
+	}
+	now := time.Now().UTC()
+	expiresAt := now.Add(defaultTelegramUpdateRecordTTL)
+	leaseExpiresAt := now.Add(leaseTTL)
+
+	// Atomically admit a fresh reservation. ON CONFLICT DO NOTHING means a
+	// concurrent caller observing an existing row takes the replay path
+	// below instead of overwriting it.
+	if _, err := s.pool.Exec(ctx, `
+INSERT INTO telegram_update_reservations (
+    update_id, operation_id, state, owner_instance, update_kind,
+    lease_expires_at, expires_at, admitted_at, updated_at
+) VALUES ($1, $2, 'processing', $3, $4, $5, $6, $7, $7)
+ON CONFLICT (update_id) DO NOTHING`,
+		updateID, uuid.New(), ownerInstance, string(kind),
+		leaseExpiresAt, expiresAt, now,
+	); err != nil {
+		return TelegramUpdateReserveOutcome{}, fmt.Errorf("accounts: reserve Telegram update: %w", err)
+	}
+
+	// Read whatever row exists now. The first branch handles the leader
+	// path (row count == 1 means we just inserted). The remainder handles
+	// replay, reclaim, and terminal cases.
+	var (
+		storedOpID    uuid.UUID
+		storedState   string
+		storedLease   time.Time
+		storedExpires time.Time
+	)
+	err := s.pool.QueryRow(ctx, `
+SELECT operation_id, state, lease_expires_at, expires_at
+  FROM telegram_update_reservations
+ WHERE update_id = $1`,
+		updateID,
+	).Scan(&storedOpID, &storedState, &storedLease, &storedExpires)
+	if err != nil {
+		return TelegramUpdateReserveOutcome{}, fmt.Errorf("accounts: read Telegram update reservation: %w", err)
+	}
+
+	state := TelegramUpdateState(storedState)
+	if !state.IsValid() {
+		return TelegramUpdateReserveOutcome{}, fmt.Errorf("accounts: Telegram update reservation has unknown state %q", storedState)
+	}
+
+	// Hard-expired reservation: treat as gone and admit a fresh one.
+	// We delete the dead row first to keep the table tidy; a concurrent
+	// caller that also deletes will simply observe no row and fall into
+	// the leader branch on its next attempt.
+	if !storedExpires.After(now) {
+		if _, delErr := s.pool.Exec(ctx, `DELETE FROM telegram_update_reservations WHERE update_id = $1 AND expires_at <= $2`, updateID, now); delErr != nil {
+			return TelegramUpdateReserveOutcome{}, fmt.Errorf("accounts: evict expired Telegram update reservation: %w", delErr)
+		}
+		newOpID := uuid.New()
+		if _, err := s.pool.Exec(ctx, `
+INSERT INTO telegram_update_reservations (
+    update_id, operation_id, state, owner_instance, update_kind,
+    lease_expires_at, expires_at, admitted_at, updated_at
+) VALUES ($1, $2, 'processing', $3, $4, $5, $6, $7, $7)`,
+			updateID, newOpID, ownerInstance, string(kind),
+			leaseExpiresAt, expiresAt, now,
+		); err != nil {
+			return TelegramUpdateReserveOutcome{}, fmt.Errorf("accounts: re-reserve expired Telegram update: %w", err)
+		}
+		return TelegramUpdateReserveOutcome{
+			Reserved:    true,
+			OperationID: newOpID,
+			State:       TelegramUpdateProcessing,
+		}, nil
+	}
+
+	// Terminal state: caller is a replay against a finished record. Webhook
+	// ingress MUST NOT dispatch a second time.
+	if state.IsTerminal() {
+		return TelegramUpdateReserveOutcome{
+			Replay:      true,
+			OperationID: storedOpID,
+			State:       state,
+		}, nil
+	}
+
+	// Active lease held by another worker that is still alive. Caller
+	// must NOT dispatch; the original leader is expected to complete or
+	// fail.
+	if storedLease.After(now) {
+		return TelegramUpdateReserveOutcome{
+			Replay:      true,
+			OperationID: storedOpID,
+			State:       TelegramUpdateProcessing,
+		}, nil
+	}
+
+	// Lease has expired and the state is still `processing`. This is the
+	// reclaim path: the original worker crashed before completing. The
+	// UPDATE is conditional on the lease timestamp so only one caller
+	// wins the race; everyone else falls through to the replay branch.
+	var updatedOpID uuid.UUID
+	err = s.pool.QueryRow(ctx, `
+UPDATE telegram_update_reservations
+   SET lease_expires_at = $2,
+       owner_instance = $3,
+       updated_at = now()
+ WHERE update_id = $1
+   AND state = 'processing'
+   AND lease_expires_at <= $4
+   AND expires_at > $4
+ RETURNING operation_id`,
+		updateID, leaseExpiresAt, ownerInstance, now,
+	).Scan(&updatedOpID)
+	if err == nil {
+		return TelegramUpdateReserveOutcome{
+			Reclaimed:    true,
+			OperationID: updatedOpID,
+			State:       TelegramUpdateProcessing,
+		}, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return TelegramUpdateReserveOutcome{}, fmt.Errorf("accounts: reclaim Telegram update lease: %w", err)
+	}
+
+	// Lost the race; another worker reclaimed the lease. Re-read state
+	// so the caller gets an accurate picture.
+	var currentState string
+	if err := s.pool.QueryRow(ctx, `SELECT state FROM telegram_update_reservations WHERE update_id = $1`, updateID).Scan(&currentState); err != nil {
+		return TelegramUpdateReserveOutcome{}, fmt.Errorf("accounts: re-read Telegram update reservation: %w", err)
+	}
+	return TelegramUpdateReserveOutcome{
+		Replay:      true,
+		OperationID: storedOpID,
+		State:       TelegramUpdateState(currentState),
+	}, nil
+}
+
+// CompleteTelegramUpdate marks the reservation completed.
+func (s *Store) CompleteTelegramUpdate(ctx context.Context, operationID uuid.UUID, outcomeCode string) error {
+	if operationID == uuid.Nil {
+		return fmt.Errorf("%w: operation_id must be non-zero", ErrInvalidTelegramUpdate)
+	}
+	if _, err := s.pool.Exec(ctx, `
+UPDATE telegram_update_reservations
+   SET state = 'completed',
+       outcome_code = NULLIF($2, ''),
+       completed_at = now(),
+       updated_at = now(),
+       lease_expires_at = now()
+ WHERE operation_id = $1
+   AND state = 'processing'`,
+		operationID, outcomeCode,
+	); err != nil {
+		return fmt.Errorf("accounts: complete Telegram update reservation: %w", err)
+	}
+	return nil
+}
+
+// FailTelegramUpdate marks the reservation failed.
+func (s *Store) FailTelegramUpdate(ctx context.Context, operationID uuid.UUID, outcomeCode string) error {
+	if operationID == uuid.Nil {
+		return fmt.Errorf("%w: operation_id must be non-zero", ErrInvalidTelegramUpdate)
+	}
+	if _, err := s.pool.Exec(ctx, `
+UPDATE telegram_update_reservations
+   SET state = 'failed',
+       outcome_code = NULLIF($2, ''),
+       completed_at = now(),
+       updated_at = now(),
+       lease_expires_at = now()
+ WHERE operation_id = $1
+   AND state = 'processing'`,
+		operationID, outcomeCode,
+	); err != nil {
+		return fmt.Errorf("accounts: fail Telegram update reservation: %w", err)
+	}
+	return nil
+}
+
+// CleanupExpiredTelegramUpdates removes reservations whose hard
+// expiration has passed.
+func (s *Store) CleanupExpiredTelegramUpdates(ctx context.Context, cutoff time.Time) (int64, error) {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM telegram_update_reservations WHERE expires_at <= $1`, cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("accounts: cleanup expired Telegram update reservations: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
+// LoadTelegramUpdateReservation is a small helper used by tests and by
+// future operations that need to inspect the stored state for an
+// operation. It returns pgx.ErrNoRows when no such reservation exists.
+func (s *Store) LoadTelegramUpdateReservation(ctx context.Context, updateID int64) (TelegramUpdateReservation, error) {
+	if updateID <= 0 {
+		return TelegramUpdateReservation{}, fmt.Errorf("%w: update_id must be positive", ErrInvalidTelegramUpdate)
+	}
+	var (
+		res       TelegramUpdateReservation
+		kind      string
+		completed *time.Time
+	)
+	err := s.pool.QueryRow(ctx, `
+SELECT update_id, operation_id, state, owner_instance, update_kind,
+       lease_expires_at, expires_at, admitted_at, completed_at, outcome_code
+  FROM telegram_update_reservations
+ WHERE update_id = $1`,
+		updateID,
+	).Scan(
+		&res.UpdateID, &res.OperationID, &res.State, &res.OwnerInstance, &kind,
+		&res.LeaseExpiresAt, &res.ExpiresAt, &res.AdmittedAt, &completed, &res.OutcomeCode,
+	)
+	if err != nil {
+		return TelegramUpdateReservation{}, err
+	}
+	res.UpdateKind = TelegramUpdateKind(kind)
+	res.CompletedAt = completed
+	return res, nil
 }

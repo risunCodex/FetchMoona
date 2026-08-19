@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fetchmoona/internal/accounts"
 	"fmt"
@@ -779,16 +778,11 @@ func (h *webAccountHandler) activity(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	q := r.URL.Query()
 	input := accounts.ListUsageEventsInput{
 		UserID:  userID,
-		Page:    1,
 		PerPage: 20,
-	}
-	q := r.URL.Query()
-	if v := q.Get("page"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			input.Page = n
-		}
+		Cursor:  q.Get("cursor"),
 	}
 	if v := q.Get("perPage"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
@@ -809,21 +803,6 @@ func (h *webAccountHandler) activity(w http.ResponseWriter, r *http.Request) {
 	}
 	if v := q.Get("search"); v != "" {
 		input.Search = v
-	}
-	// Body fallback for compatibility with older clients
-	if r.Body != nil && r.Body != http.NoBody {
-		var bodyInput accounts.ListUsageEventsInput
-		if err := json.NewDecoder(r.Body).Decode(&bodyInput); err == nil {
-			if input.Page == 1 && bodyInput.Page > 0 {
-				input.Page = bodyInput.Page
-			}
-			if input.PerPage == 20 && bodyInput.PerPage > 0 {
-				input.PerPage = bodyInput.PerPage
-			}
-			if input.Search == "" && bodyInput.Search != "" {
-				input.Search = bodyInput.Search
-			}
-		}
 	}
 	input.UserID = userID
 
