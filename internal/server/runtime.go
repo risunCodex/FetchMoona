@@ -126,11 +126,11 @@ func (s *Server) runMaintenance(ctx context.Context) {
 		// the engine's CompletedFileTTL. Cleanup is lease-aware so a served
 		// file is preserved until the next tick.
 		cfg := s.engine.Config()
-		partialTTL := cfg.PartialFileTTL
-		if partialTTL <= 0 {
-			partialTTL = 5 * time.Minute
+		completedTTL := cfg.CompletedFileTTL
+		if completedTTL <= 0 {
+			completedTTL = 35 * time.Minute
 		}
-		if removed, err := s.engine.CleanupOlderThan(".", partialTTL); err != nil {
+		if removed, err := s.engine.CleanupOlderThan(".", completedTTL); err != nil {
 			s.log.Warn("partial artifact cleanup failed", "error", err)
 		} else if removed > 0 {
 			s.log.Info("partial artifacts reclaimed", "count", removed)

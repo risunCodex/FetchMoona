@@ -244,22 +244,6 @@ func (c *Client) SendMedia(ctx context.Context, chatID int64, upload MediaUpload
 	default:
 		return fmt.Errorf("telegram: unsupported media kind %q", upload.Kind)
 	}
-	if err != nil {
-		// Telegram may reject a valid Facebook artifact as video/audio when its
-		// codec or container is not one of Telegram's playable formats. A
-		// document upload preserves the original file and is accepted for the
-		// complete 50 MB bot upload limit.
-		_, fallbackErr := c.bot.Send(c.chat(chatID), &telebot.Document{
-			File:    telebot.FromDisk(upload.Path),
-			Caption: upload.Caption,
-			FileName: filename,
-			MIME:    upload.ContentType,
-		}, options)
-		if fallbackErr == nil {
-			return nil
-		}
-		return fmt.Errorf("telegram: media upload failed: %w; document fallback failed: %v", err, fallbackErr)
-	}
 	return err
 }
 

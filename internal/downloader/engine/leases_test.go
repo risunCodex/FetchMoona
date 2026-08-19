@@ -336,7 +336,11 @@ func TestCleanupHandlesEmptyArtifact(t *testing.T) {
 // TestCleanupOlderThanPreservesLeased verifies the age-based TTL passes
 // skip currently-leased entries.
 func TestCleanupOlderThanPreservesLeased(t *testing.T) {
-	root, file := makeTempArtifact(t)
+	root := t.TempDir()
+	file := filepath.Join(root, ".dl_video.mp4")
+	if err := os.WriteFile(file, []byte("hello artifact"), 0o600); err != nil {
+		t.Fatalf("write artifact: %v", err)
+	}
 	eng := NewEngine(nil, Config{OutputDir: root, CompletedFileTTL: 5 * time.Minute}, root)
 
 	// Backdate the file so it is older than the TTL window.

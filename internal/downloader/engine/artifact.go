@@ -124,6 +124,9 @@ func (e *Engine) CleanupOlderThan(subdir string, maxAge time.Duration) (int, err
 	cutoff := time.Now().Add(-maxAge)
 	removed := 0
 	for _, entry := range entries {
+		if !isOrphanArtifactName(entry.Name()) {
+			continue
+		}
 		info, err := entry.Info()
 		if err != nil {
 			continue

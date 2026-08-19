@@ -461,7 +461,7 @@ func (s *Service) DownloadAndWait(ctx context.Context, principal Principal, requ
 func (s *Service) WaitForTask(ctx context.Context, taskID string) (Artifact, error) {
 	// Fast path: terminal already reached.
 	if task, ok := s.Status(taskID); ok && task.Status.IsTerminal() {
-		return s.artifactFromTask(task), nil
+		return s.artifactFromTask(task)
 	}
 
 	if s.engine != nil && s.engine.Tracker() != nil {
@@ -478,11 +478,11 @@ func (s *Service) WaitForTask(ctx context.Context, taskID string) (Artifact, err
 					// Fall back to the authoritative tracker in case the
 					// subscriber raced with eviction.
 					if t, found := s.Status(taskID); found {
-						return s.artifactFromTask(t), nil
+						return s.artifactFromTask(t)
 					}
 					return Artifact{}, fmt.Errorf("downloader: task disappeared")
 				}
-				return s.artifactFromTask(task), nil
+				return s.artifactFromTask(task)
 			}
 		}
 	}
@@ -495,7 +495,7 @@ func (s *Service) WaitForTask(ctx context.Context, taskID string) (Artifact, err
 		}
 		switch task.Status {
 		case engine.StatusCompleted, engine.StatusFailed, engine.StatusCancelled:
-			return s.artifactFromTask(task), nil
+			return s.artifactFromTask(task)
 		}
 		select {
 		case <-ctx.Done():
@@ -505,17 +505,17 @@ func (s *Service) WaitForTask(ctx context.Context, taskID string) (Artifact, err
 	}
 }
 
-func (s *Service) artifactFromTask(task engine.Task) Artifact {
+func (s *Service) artifactFromTask(task engine.Task) (Artifact, error) {
 	switch task.Status {
 	case engine.StatusCompleted:
 		if task.OutputPath == "" {
-			return Artifact{Task: task}
+			return Artifact{Task: task}, fmt.Errorf("downloader: task %s completed without an output path", task.ID)
 		}
-		return Artifact{Task: task, Path: s.ResolvePath(task.OutputPath)}
+		return Artifact{Task: task, Path: s.ResolvePath(task.OutputPath)}, nil
 	case engine.StatusFailed, engine.StatusCancelled:
-		return Artifact{Task: task}
+		return Artifact{Task: task}, fmt.Errorf("downloader: task %s: %s", task.Status, task.Error)
 	default:
-		return Artifact{Task: task}
+		return Artifact{Task: task}, fmt.Errorf("downloader: task %s reached unexpected status %q", task.ID, task.Status)
 	}
 }
 
