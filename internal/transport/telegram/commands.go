@@ -490,11 +490,13 @@ func (d *CommandDispatcher) downloadItem(ctx context.Context, actor Actor, princ
 	})
 	if err != nil {
 		d.invalidateExpiredExtractCache(result, err)
+		slog.Error("telegram download failed", "platform", result.Platform, "url", item.URL, "ext", item.Ext, "error", err)
 		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyDownloadFailed))
 		return false, false
 	}
 	info, err := os.Lstat(artifact.Path)
 	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		slog.Error("telegram artifact invalid", "platform", result.Platform, "path", artifact.Path, "lstat_error", err, "task_status", artifact.Task.Status, "task_error", artifact.Task.Error)
 		cleanupArtifact(artifact.Path)
 		_ = d.editOrSend(ctx, actor, statusID, localized(actor.Locale, copyDownloadFailed))
 		return false, false
