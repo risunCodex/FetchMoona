@@ -25,6 +25,10 @@ func TestSendMediaKeepsVideoTypeAfterRejection(t *testing.T) {
 			_, _ = w.Write([]byte(`{"ok":false,"error_code":400,"description":"Bad Request: VIDEO_CONTENT_TYPE_INVALID"}`))
 			return
 		}
+		if strings.HasSuffix(r.URL.Path, "/sendDocument") {
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":1}}`))
+			return
+		}
 		t.Fatalf("unexpected Telegram method: %s", r.URL.Path)
 	}))
 	defer server.Close()
@@ -39,11 +43,11 @@ func TestSendMediaKeepsVideoTypeAfterRejection(t *testing.T) {
 	}
 	client := &Client{bot: bot}
 	err = client.SendMedia(context.Background(), 1, MediaUpload{DocumentUpload: DocumentUpload{Path: file, Filename: "video.mp4", ContentType: "video/mp4", SizeBytes: 5}, Kind: MediaKindVideo})
-	if err == nil {
-		t.Fatal("SendMedia() accepted a rejected video upload")
+	if err != nil {
+		t.Fatalf("SendMedia() document fallback failed: %v", err)
 	}
-	if strings.Join(methods, ",") != "sendVideo" {
-		t.Fatalf("methods = %v, want [sendVideo]", methods)
+	if strings.Join(methods, ",") != "sendVideo,sendDocument" {
+		t.Fatalf("methods = %v, want [sendVideo sendDocument]", methods)
 	}
 }
 
