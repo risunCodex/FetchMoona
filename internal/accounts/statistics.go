@@ -272,6 +272,11 @@ func (s *Store) GetSiteStats(ctx context.Context) (SiteStats, error) {
 		&stats.ErrorsToday, &stats.ErrorsTotal,
 	)
 	if err != nil {
+		// Table might not exist yet if migration 0007 hasn't run.
+		// Return zeros so the homepage doesn't show "Backend Offline".
+		if strings.Contains(err.Error(), "does not exist") || strings.Contains(err.Error(), "42P01") {
+			return SiteStats{}, nil
+		}
 		return SiteStats{}, fmt.Errorf("accounts: get site stats: %w", err)
 	}
 	return stats, nil
