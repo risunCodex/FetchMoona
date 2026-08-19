@@ -27,4 +27,4 @@ CREATE INDEX IF NOT EXISTS idx_telegram_updates_expiry
     ON telegram_update_reservations (expires_at);
 
 CREATE INDEX IF NOT EXISTS idx_guest_daily_usage_date
-    ON guest_daily_usage (usage_date);
+    ON guest_usage (usage_date);
