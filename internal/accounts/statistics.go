@@ -168,13 +168,33 @@ func (f *StatFlusher) flush(ctx context.Context) {
 }
 
 func (f *StatFlusher) insertBatch(ctx context.Context, records []StatRecord) {
+	// Deduplicate visitor records by IP prefix: one visitor per IP per UTC day.
+	// The unique index idx_stats_visitor_dedup enforces this; pre-filter avoids
+	// batch INSERT failure that would lose all events in the batch.
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	seen := map[string]bool{}
+	filtered := make([]StatRecord, 0, len(records))
+	for _, rec := range records {
+		if rec.EventType == StatVisitor {
+			key := extractIPPrefix(rec.IP)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+		}
+		filtered = append(filtered, rec)
+	}
+	if len(filtered) == 0 {
+		return
+	}
+
 	// Build multi-row INSERT
 	query := `INSERT INTO site_statistics
 		(event_type, ip_prefix, user_agent_hash, client_type, tls_version, http_version,
 		 method, route, status_code, platform, error_code, error_reason, response_ms, channel)
 		VALUES `
-	args := make([]any, 0, len(records)*14)
-	for i, rec := range records {
+	args := make([]any, 0, len(filtered)*14)
+	for i, rec := range filtered {
 		if i > 0 {
 			query += ","
 		}
@@ -190,8 +210,7 @@ func (f *StatFlusher) insertBatch(ctx context.Context, records []StatRecord) {
 	}
 
 	if _, err := f.store.pool.Exec(ctx, query, args...); err != nil {
-		// Log but don't crash — stat loss is acceptable
-		fmt.Printf("stats: batch insert failed: %v\n", err)
+		fmt.Printf("stats: raw insert failed (non-fatal): %v\n", err)
 	}
 
 	// Aggregate into daily rollup (single batched UPSERT)
@@ -200,9 +219,8 @@ func (f *StatFlusher) insertBatch(ctx context.Context, records []StatRecord) {
 		ClientType string
 		Channel    string
 	}
-	today := time.Now().UTC().Truncate(24 * time.Hour)
 	rollup := map[rollupKey]struct{ count, errors int }{}
-	for _, rec := range records {
+	for _, rec := range filtered {
 		key := rollupKey{string(rec.EventType), string(classifyClient(rec.UserAgent)), rec.Channel}
 		val := rollup[key]
 		val.count++
