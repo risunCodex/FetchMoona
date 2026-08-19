@@ -372,15 +372,10 @@ func (s *Server) newTelegram(ctx context.Context) (*telegramtransport.Runtime, [
 	if err != nil {
 		return nil, nil, err
 	}
-	// Wire durable Telegram update reservations when accounts are
-	// enabled. The accounts.Store satisfies the narrow UpdateReserver
-	// contract, so no second persistence path is introduced.
-	var updateReserver telegramtransport.UpdateReserver
-	if s.store != nil {
-		updateReserver = telegramUpdateReserverAdapter{store: s.store}
-	}
-	instanceID := hostnameOrDefault()
-	runtime, err := telegramtransport.NewRuntime(telegramtransport.Config{Environment: s.cfg.Environment, BotToken: s.cfg.TelegramBotToken, WebhookURL: s.cfg.TelegramWebhookURL, WebhookSecret: s.cfg.TelegramWebhookSecret, RedisURL: s.cfg.TelegramRedisURL, AdminUserIDs: s.cfg.TelegramAdminIDs, MaxBodyBytes: s.cfg.TelegramMaxBodyBytes, ShutdownTimeout: s.cfg.ShutdownTimeout}, telegramtransport.Dependencies{Accounts: quota, Downloader: s.service, Callbacks: callbacks, Ready: &s.readiness.BotTelegramReachable, UpdateReserver: updateReserver, InstanceID: instanceID, UpdateLeaseTTL: telegramtransport.DefaultTelegramUpdateLeaseTTL})
+	// Keep webhook dispatch identical to the original Telegram runtime.
+	// Durable update reservations were introduced during the enhancement but
+	// can acknowledge a valid update as a replay before the bot replies.
+	runtime, err := telegramtransport.NewRuntime(telegramtransport.Config{Environment: s.cfg.Environment, BotToken: s.cfg.TelegramBotToken, WebhookURL: s.cfg.TelegramWebhookURL, WebhookSecret: s.cfg.TelegramWebhookSecret, RedisURL: s.cfg.TelegramRedisURL, AdminUserIDs: s.cfg.TelegramAdminIDs, MaxBodyBytes: s.cfg.TelegramMaxBodyBytes, ShutdownTimeout: s.cfg.ShutdownTimeout}, telegramtransport.Dependencies{Accounts: quota, Downloader: s.service, Callbacks: callbacks, Ready: &s.readiness.BotTelegramReachable})
 	if err != nil {
 		for _, closeFn := range closers {
 			closeFn()
