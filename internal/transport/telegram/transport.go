@@ -684,6 +684,7 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if outcome.Replay {
+			slog.Info("telegram webhook replay skipped", "update_id", update.UpdateID, "update_type", telegramUpdateType(update), "operation_id", outcome.OperationID.String(), "state", outcome.State)
 			// Either an active duplicate lease or a terminal record.
 			// In both cases Telegram expects a 204 acknowledgement so
 			// it stops retrying, and we MUST NOT dispatch again.
