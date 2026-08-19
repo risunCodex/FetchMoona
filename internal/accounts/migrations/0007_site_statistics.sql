@@ -48,7 +48,7 @@ CREATE INDEX IF NOT EXISTS idx_stats_channel
 
 -- Visitor dedup: one visitor per IP prefix per UTC day
 CREATE UNIQUE INDEX IF NOT EXISTS idx_stats_visitor_dedup
-    ON site_statistics (event_type, ip_prefix, (occurred_at AT TIME ZONE 'UTC')::date)
+    ON site_statistics (event_type, ip_prefix, CAST(occurred_at AT TIME ZONE 'UTC' AS date))
     WHERE event_type = 'visitor';
 
 -- Retention: rows older than 30 days auto-cleaned by maintenance loop
