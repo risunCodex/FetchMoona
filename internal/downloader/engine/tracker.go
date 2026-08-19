@@ -258,12 +258,8 @@ func (t *ProgressTracker) EvictExpired(ttl time.Duration) int {
 		status := intToStatus(e.status.Load())
 		if status.IsTerminal() && !e.task.CompletedAt.IsZero() && e.task.CompletedAt.Before(cutoff) {
 			delete(t.entries, id)
-			evicted++
-		}
-	}
-	if evicted > 0 {
-		for id := range t.entries {
 			t.hub.Unsubscribe(id)
+			evicted++
 		}
 	}
 	return evicted

@@ -478,11 +478,21 @@ func (s *Service) WaitForTask(ctx context.Context, taskID string) (Artifact, err
 					// Fall back to the authoritative tracker in case the
 					// subscriber raced with eviction.
 					if t, found := s.Status(taskID); found {
+						if t.Status.IsTerminal() {
 						return s.artifactFromTask(t)
+					}
+						// Non-terminal wake (e.g. subscription closed by
+						// maintenance). Fall through to the poll path so
+						// WaitForTask keeps waiting for the actual terminal
+						// state.
+						break
 					}
 					return Artifact{}, fmt.Errorf("downloader: task disappeared")
 				}
+				if task.Status.IsTerminal() {
 				return s.artifactFromTask(task)
+				}
+				// Non-terminal snapshot (should be rare). Fall through to poll.
 			}
 		}
 	}
