@@ -283,7 +283,11 @@ func (d *CommandDispatcher) download(ctx context.Context, actor Actor, rawURL st
 		return d.messenger.SendMessage(ctx, actor.ChatID, localized(actor.Locale, copyLinkUsage))
 	}
 
-	statusID, _ := d.messenger.SendMessageID(ctx, actor.ChatID, localized(actor.Locale, copyExtracting))
+	statusID, sendErr := d.messenger.SendMessageID(ctx, actor.ChatID, localized(actor.Locale, copyExtracting))
+	if sendErr != nil {
+		slog.Error("telegram: send initial message failed", "chat_id", actor.ChatID, "user_id", actor.TelegramUserID, "error", sendErr)
+		return sendErr
+	}
 	_ = d.messenger.EditMessage(ctx, actor.ChatID, statusID, progressText(localized(actor.Locale, copyExtractingSource), 2, 8))
 
 	account, quota, err := d.accounts.Status(ctx, actor)
