@@ -477,7 +477,13 @@ func (d *CommandDispatcher) downloadItem(ctx context.Context, actor Actor, princ
 			Ext:      item.Ext,
 		})
 	}
-	artifact, err := d.downloader.DownloadAndWait(ctx, principal, downloader.DownloadRequest{
+	// Detach from the webhook request context: Railway/Telegram may cancel
+	// the request context after the HTTP response is written, but the engine
+	// download goroutine survives via context.WithoutCancel. Use a bounded
+	// background context so WaitForTask can observe the terminal state.
+	dlCtx, dlCancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer dlCancel()
+	artifact, err := d.downloader.DownloadAndWait(dlCtx, principal, downloader.DownloadRequest{
 		URL:       item.URL,
 		AudioURL:  item.AudioURL,
 		SourceURL: result.SourceURL,
