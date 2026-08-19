@@ -3,6 +3,7 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -101,6 +102,9 @@ func Load() (Config, error) {
 		Environment: envOr("APP_ENV", ""), TelegramBotToken: envOr("TELEGRAM_BOT_TOKEN", ""), TelegramWebhookURL: envOr("TELEGRAM_WEBHOOK_URL", ""), TelegramWebhookSecret: envOr("TELEGRAM_WEBHOOK_SECRET", ""), TelegramRedisURL: envOr("TELEGRAM_REDIS_URL", ""), TelegramAdminIDs: envInt64List("TELEGRAM_ADMIN_IDS"), TelegramMaxBodyBytes: int64(envIntClamped("TELEGRAM_MAX_BODY_BYTES", 1048576, 1, 4194304)),
 		RedisURL: envOr("REDIS_URL", ""), RedisMaxConns: envIntClamped("REDIS_MAX_CONNS", 10, 1, 100), RedisMinConns: envIntClamped("REDIS_MIN_CONNS", 0, 0, 100), HMACKeyring: hmacKeyring, HMACActiveKID: strings.TrimSpace(os.Getenv("HMAC_ACTIVE_KID")), AllowedOrigin: envOr("ALLOWED_ORIGIN", ""), HMACMaxAge: envDuration("HMAC_MAX_AGE", 5*time.Minute), ReadHeaderTimeout: envDuration("READ_HEADER_TIMEOUT", 10*time.Second), ReadTimeout: envDuration("READ_TIMEOUT", 30*time.Second), WriteTimeout: envDuration("WRITE_TIMEOUT", 60*time.Second), IdleTimeout: envDuration("IDLE_TIMEOUT", 60*time.Second),
 	}
+	if err := ensureHMACKeyring(&cfg); err != nil {
+		return Config{}, err
+	}
 	if err := cfg.validate(); err != nil {
 		return Config{}, err
 	}
@@ -108,6 +112,27 @@ func Load() (Config, error) {
 }
 
 func (c Config) Addr() string { return net.JoinHostPort(c.Host, c.Port) }
+func ensureHMACKeyring(cfg *Config) error {
+	keyringErr := httptransport.ValidateHMACKeyring(cfg.HMACKeyring, cfg.HMACActiveKID)
+	if len(cfg.HMACKeyring) > 0 && keyringErr != nil {
+		return fmt.Errorf("server: invalid HMAC_KEYRING: %w", keyringErr)
+	}
+	if len(cfg.HMACKeyring) == 0 && cfg.HMACActiveKID != "" {
+		return fmt.Errorf("server: HMAC_ACTIVE_KID requires HMAC_KEYRING")
+	}
+	if len(cfg.HMACKeyring) == 0 {
+		// Auto-generate a runtime HMAC key for BFF ↔ Go communication.
+		// Safe because HMAC is only used for same-container Nuxt ↔ Go calls.
+		runtimeKey := make([]byte, 32)
+		if _, err := rand.Read(runtimeKey); err != nil {
+			return fmt.Errorf("server: generate runtime HMAC key: %w", err)
+		}
+		cfg.HMACKeyring = map[string][]byte{"runtime": runtimeKey}
+		cfg.HMACActiveKID = "runtime"
+	}
+	return nil
+}
+
 func (c Config) validate() error {
 	keyringErr := httptransport.ValidateHMACKeyring(c.HMACKeyring, c.HMACActiveKID)
 	if len(c.HMACKeyring) > 0 && keyringErr != nil {
@@ -170,6 +195,9 @@ type Server struct {
 }
 
 func New(cfg Config) (*Server, error) {
+	if err := ensureHMACKeyring(&cfg); err != nil {
+		return nil, err
+	}
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
