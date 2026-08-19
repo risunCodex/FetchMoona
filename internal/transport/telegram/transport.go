@@ -33,7 +33,7 @@ const (
 	telegramDocLimit       = int64(50 << 20)
 	telegramPhotoLimit     = int64(10 << 20)
 	telegramAlbumLimit     = 10
-	telegramDispatchTimeout = 10 * time.Minute
+
 	// DefaultTelegramUpdateLeaseTTL bounds the processing lease for one
 	// admitted Telegram update. Re-exported so server composition can
 	// pass a sensible default without importing accounts internals.
@@ -684,15 +684,14 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if outcome.Replay {
-			slog.Info("telegram webhook replay skipped", "update_id", update.UpdateID, "update_type", telegramUpdateType(update), "operation_id", outcome.OperationID.String(), "state", outcome.State)
-			// Either an active duplicate lease or a terminal record.
-			// In both cases Telegram expects a 204 acknowledgement so
-			// it stops retrying, and we MUST NOT dispatch again.
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		slog.Info("telegram webhook accepted", "update_id", update.UpdateID, "update_type", telegramUpdateType(update), "operation_id", outcome.OperationID.String())
-		go h.dispatchInBackground(update, outcome.OperationID)
+		if err := h.dispatchAndFinalize(r.Context(), update, outcome.OperationID); err != nil {
+			logWebhookDispatchError(update, err)
+			http.Error(w, "unable to process update", http.StatusInternalServerError)
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -702,32 +701,6 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
-}
-
-func (h *WebhookHandler) dispatchInBackground(update Update, operationID uuid.UUID) {
-	// Never use the webhook request context: Telegram/Railway cancels it as
-	// soon as the immediate 204 response is written.
-	timeout := h.leaseTTL
-	if timeout <= 0 {
-		timeout = telegramDispatchTimeout
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	if err := h.dispatchAndFinalize(ctx, update, operationID); err != nil {
-		logWebhookDispatchError(update, err)
-		return
-	}
-	slog.Info("telegram webhook completed", "update_id", update.UpdateID, "operation_id", operationID.String())
-}
-
-func telegramUpdateType(update Update) string {
-	if update.Message != nil {
-		return "message"
-	}
-	if update.CallbackQuery != nil {
-		return "callback_query"
-	}
-	return "unknown"
 }
 
 func (h *WebhookHandler) dispatchAndFinalize(ctx context.Context, update Update, operationID uuid.UUID) error {
