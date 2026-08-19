@@ -215,7 +215,7 @@ Telegram runs in the unified binary.
 ## Runtime configuration
 
 Production validates `ACCOUNTS_ENABLED=true`, `DATABASE_URL`,
-`ACCOUNT_TELEMETRY_PEPPER`, `HMAC_KEYRING`, `HMAC_ACTIVE_KID`, and `REDIS_URL`. Enabling Telegram
+`ACCOUNT_TELEMETRY_PEPPER`, `HMAC_SECRET`, and `REDIS_URL`. Enabling Telegram
 in production additionally requires `TELEGRAM_REDIS_URL`, an absolute HTTPS
 `TELEGRAM_WEBHOOK_URL`, and a 32–256 URL-safe `TELEGRAM_WEBHOOK_SECRET`.
 

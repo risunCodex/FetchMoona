@@ -4,8 +4,7 @@ package server
 import (
 	"context"
 	"crypto/rand"
-	"encoding/base64"
-	"encoding/json"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"net"
@@ -32,7 +31,6 @@ import (
 	httptransport "fetchmoona/internal/transport/http"
 	telegramtransport "fetchmoona/internal/transport/telegram"
 
-	"github.com/joho/godotenv"
 	"github.com/lmittmann/tint"
 )
 
@@ -64,34 +62,26 @@ type Config struct {
 	ReadHeaderTimeout, ReadTimeout, WriteTimeout, IdleTimeout                                  time.Duration
 }
 
-func loadHMACKeyring(raw string) (map[string][]byte, error) {
+// loadHMACSecret reads a hex-encoded HMAC_SECRET and wraps it into the
+// internal keyring map with a single "active" kid. Returns (nil, "", nil)
+// when the env var is empty, which triggers runtime auto-generation.
+func loadHMACSecret(raw string) (map[string][]byte, string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return nil, nil
+		return nil, "", nil
 	}
-	var encoded map[string]string
-	if err := json.Unmarshal([]byte(raw), &encoded); err != nil {
-		return nil, fmt.Errorf("server: parse HMAC_KEYRING: %w", err)
+	secret, err := hex.DecodeString(raw)
+	if err != nil {
+		return nil, "", fmt.Errorf("server: HMAC_SECRET is not valid hex: %w", err)
 	}
-	keyring := make(map[string][]byte, len(encoded))
-	for kid, value := range encoded {
-		secret, err := base64.RawURLEncoding.DecodeString(value)
-		if err != nil {
-			secret, err = base64.URLEncoding.DecodeString(value)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("server: decode HMAC_KEYRING key %q: %w", kid, err)
-		}
-		keyring[kid] = secret
+	if len(secret) < 32 {
+		return nil, "", fmt.Errorf("server: HMAC_SECRET must be at least 32 bytes, got %d", len(secret))
 	}
-	return keyring, nil
+	return map[string][]byte{"active": secret}, "active", nil
 }
 
 func Load() (Config, error) {
-	if err := godotenv.Load(".env"); err != nil && !os.IsNotExist(err) {
-		return Config{}, fmt.Errorf("server: load .env: %w", err)
-	}
-	hmacKeyring, err := loadHMACKeyring(os.Getenv("HMAC_KEYRING"))
+	hmacKeyring, hmacKID, err := loadHMACSecret(os.Getenv("HMAC_SECRET"))
 	if err != nil {
 		return Config{}, err
 	}
@@ -100,9 +90,9 @@ func Load() (Config, error) {
 		ExtractTimeout: envDuration("EXTRACT_TIMEOUT", 60*time.Second), DownloadStaleTimeout: envDuration("DOWNLOAD_STALE_TIMEOUT", 100*time.Second), DownloadConcurrency: envIntClamped("DOWNLOAD_CONCURRENCY", 8, 1, 64), MaxConcurrentDownloads: envIntClamped("MAX_CONCURRENT_DOWNLOADS", 20, 1, 100), MaxConcurrentPerIP: envIntClamped("MAX_CONCURRENT_PER_IP", 3, 1, 20), DownloadQueueTimeout: envDuration("DOWNLOAD_QUEUE_TIMEOUT", 10*time.Second), MaxFileSizeMB: envIntClamped("MAX_FILE_SIZE_MB", 892, 0, 10240), RateLimitRPM: envIntClamped("RATE_LIMIT_RPM", 60, 0, 1000), BodySizeLimitMB: envIntClamped("BODY_SIZE_LIMIT_MB", 10, 1, 100), ShutdownTimeout: envDuration("SHUTDOWN_TIMEOUT", 15*time.Second), TaskTTL: envDuration("TASK_TTL", 30*time.Minute), MaxTrackedTasks: envIntClamped("MAX_TRACKED_TASKS", 100, 10, 10000), DownloadDir: strings.TrimSpace(os.Getenv("DOWNLOAD_DIR")), MinDiskSpaceGB: envIntClamped("MIN_DISK_SPACE_GB", 0, 0, 1000),
 		DatabaseURL: envOr("DATABASE_URL", ""), DatabaseMaxConns: envIntClamped("DATABASE_MAX_CONNS", 10, 1, 100), DatabaseMinConns: envIntClamped("DATABASE_MIN_CONNS", 0, 0, 100), AccountsEnabled: envBool("ACCOUNTS_ENABLED", false), AllowRegistration: envBool("ALLOW_REGISTRATION", true), AccountLinkCodeTTL: envDuration("ACCOUNT_LINK_CODE_TTL", 10*time.Minute), AccountTelemetryPepper: envOr("ACCOUNT_TELEMETRY_PEPPER", ""),
 		Environment: envOr("APP_ENV", ""), TelegramBotToken: envOr("TELEGRAM_BOT_TOKEN", ""), TelegramWebhookURL: envOr("TELEGRAM_WEBHOOK_URL", ""), TelegramWebhookSecret: envOr("TELEGRAM_WEBHOOK_SECRET", ""), TelegramRedisURL: envOr("TELEGRAM_REDIS_URL", ""), TelegramAdminIDs: envInt64List("TELEGRAM_ADMIN_IDS"), TelegramMaxBodyBytes: int64(envIntClamped("TELEGRAM_MAX_BODY_BYTES", 1048576, 1, 4194304)),
-		RedisURL: envOr("REDIS_URL", ""), RedisMaxConns: envIntClamped("REDIS_MAX_CONNS", 10, 1, 100), RedisMinConns: envIntClamped("REDIS_MIN_CONNS", 0, 0, 100), HMACKeyring: hmacKeyring, HMACActiveKID: strings.TrimSpace(os.Getenv("HMAC_ACTIVE_KID")), AllowedOrigin: envOr("ALLOWED_ORIGIN", ""), HMACMaxAge: envDuration("HMAC_MAX_AGE", 5*time.Minute), ReadHeaderTimeout: envDuration("READ_HEADER_TIMEOUT", 10*time.Second), ReadTimeout: envDuration("READ_TIMEOUT", 30*time.Second), WriteTimeout: envDuration("WRITE_TIMEOUT", 60*time.Second), IdleTimeout: envDuration("IDLE_TIMEOUT", 60*time.Second),
+		RedisURL: envOr("REDIS_URL", ""), RedisMaxConns: envIntClamped("REDIS_MAX_CONNS", 10, 1, 100), RedisMinConns: envIntClamped("REDIS_MIN_CONNS", 0, 0, 100), HMACKeyring: hmacKeyring, HMACActiveKID: hmacKID, AllowedOrigin: envOr("ALLOWED_ORIGIN", ""), HMACMaxAge: envDuration("HMAC_MAX_AGE", 5*time.Minute), ReadHeaderTimeout: envDuration("READ_HEADER_TIMEOUT", 10*time.Second), ReadTimeout: envDuration("READ_TIMEOUT", 30*time.Second), WriteTimeout: envDuration("WRITE_TIMEOUT", 60*time.Second), IdleTimeout: envDuration("IDLE_TIMEOUT", 60*time.Second),
 	}
-	if err := ensureHMACKeyring(&cfg); err != nil {
+	if err := ensureHMACSecret(&cfg); err != nil {
 		return Config{}, err
 	}
 	if err := cfg.validate(); err != nil {
@@ -112,13 +102,10 @@ func Load() (Config, error) {
 }
 
 func (c Config) Addr() string { return net.JoinHostPort(c.Host, c.Port) }
-func ensureHMACKeyring(cfg *Config) error {
+func ensureHMACSecret(cfg *Config) error {
 	keyringErr := httptransport.ValidateHMACKeyring(cfg.HMACKeyring, cfg.HMACActiveKID)
 	if len(cfg.HMACKeyring) > 0 && keyringErr != nil {
-		return fmt.Errorf("server: invalid HMAC_KEYRING: %w", keyringErr)
-	}
-	if len(cfg.HMACKeyring) == 0 && cfg.HMACActiveKID != "" {
-		return fmt.Errorf("server: HMAC_ACTIVE_KID requires HMAC_KEYRING")
+		return fmt.Errorf("server: invalid HMAC_SECRET: %w", keyringErr)
 	}
 	if len(cfg.HMACKeyring) == 0 {
 		// Auto-generate a runtime HMAC key for BFF ↔ Go communication.
@@ -136,13 +123,10 @@ func ensureHMACKeyring(cfg *Config) error {
 func (c Config) validate() error {
 	keyringErr := httptransport.ValidateHMACKeyring(c.HMACKeyring, c.HMACActiveKID)
 	if len(c.HMACKeyring) > 0 && keyringErr != nil {
-		return fmt.Errorf("server: invalid HMAC_KEYRING: %w", keyringErr)
-	}
-	if len(c.HMACKeyring) == 0 && c.HMACActiveKID != "" {
-		return fmt.Errorf("server: HMAC_ACTIVE_KID requires HMAC_KEYRING")
+		return fmt.Errorf("server: invalid HMAC_SECRET: %w", keyringErr)
 	}
 	if keyringErr != nil && !isLoopbackBind(c.Host) {
-		return fmt.Errorf("server: HMAC_KEYRING and HMAC_ACTIVE_KID are required when HOST=%q is reachable beyond loopback", c.Host)
+		return fmt.Errorf("server: HMAC_SECRET is required when HOST=%q is reachable beyond loopback", c.Host)
 	}
 	if c.AccountsEnabled {
 		if c.DatabaseURL == "" {
@@ -163,7 +147,7 @@ func (c Config) validate() error {
 			return fmt.Errorf("server: ACCOUNTS_ENABLED=true is required in production")
 		}
 		if keyringErr != nil {
-			return fmt.Errorf("server: HMAC_KEYRING and HMAC_ACTIVE_KID are required in production")
+			return fmt.Errorf("server: HMAC_SECRET is required in production")
 		}
 		if c.RedisURL == "" {
 			return fmt.Errorf("server: REDIS_URL is required in production")
@@ -195,7 +179,7 @@ type Server struct {
 }
 
 func New(cfg Config) (*Server, error) {
-	if err := ensureHMACKeyring(&cfg); err != nil {
+	if err := ensureHMACSecret(&cfg); err != nil {
 		return nil, err
 	}
 	if err := cfg.validate(); err != nil {

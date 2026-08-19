@@ -52,7 +52,7 @@ go vet ./...
 
 Production requires
 `ACCOUNTS_ENABLED=true`, `DATABASE_URL`, `ACCOUNT_TELEMETRY_PEPPER`,
-`HMAC_KEYRING` with `HMAC_ACTIVE_KID`, and `REDIS_URL`. Enabling Telegram production mode additionally
+`HMAC_SECRET`, and `REDIS_URL`. Enabling Telegram production mode additionally
 requires `TELEGRAM_REDIS_URL`, `TELEGRAM_WEBHOOK_URL`, and
 `TELEGRAM_WEBHOOK_SECRET`.
 

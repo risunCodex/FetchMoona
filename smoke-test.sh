@@ -18,8 +18,7 @@ export HOST=127.0.0.1
 export PORT=18080  # Use non-standard port for testing
 export APP_ENV=development
 export TELEGRAM_BOT_TOKEN=test:123
-export HMAC_KEYRING='{"active":"MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="}'
-export HMAC_ACTIVE_KID=active
+export HMAC_SECRET=3031323334353637383961626364656630313233343536373839616263646566
 export ACCOUNTS_ENABLED=false
 
 /tmp/fetchmoona-test &
